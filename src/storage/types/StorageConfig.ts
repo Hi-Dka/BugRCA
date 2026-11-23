@@ -20,3 +20,10 @@ export interface StorageConfig {
      */
     busyTimeout?: number | undefined;
 }
+
+export interface ResolvedStorageConfig {
+    dbPath: string;
+    wal: boolean;
+    foreignKeys: boolean;
+    busyTimeout: number;
+}

@@ -1,6 +1,23 @@
-export type SortDirection = 'ASC' | 'DESC' | 'asc' | 'desc';
+export const SORT_DIRECTIONS = ['ASC', 'DESC', 'asc', 'desc'] as const;
+export type SortDirection = (typeof SORT_DIRECTIONS)[number];
 
-export type WhereClause = Record<string, unknown>;
+export type PrimitiveValue = string | number | bigint | boolean | null | Uint8Array;
+
+export type SqlValue = PrimitiveValue | Date | NodeJS.ArrayBufferView;
+
+export type SqlRecord = Record<string, SqlValue>;
+
+type IsOptionalProperty<T, K extends keyof T> = string extends K
+    ? false
+    : Record<never, never> extends Pick<T, K>
+      ? true
+      : false;
+
+export type ValidSqlRecord<T> = {
+    [K in keyof T]: IsOptionalProperty<T, K> extends true ? SqlValue | undefined : SqlValue;
+};
+
+export type WhereClause = Record<string, SqlValue>;
 
 export interface QueryOptions {
     /**
@@ -22,7 +39,7 @@ export interface QueryOptions {
     /**
      * Specific column names to select. Defaults to '*' if omitted.
      */
-    columns?: string[] | undefined;
+    columns?: readonly string[] | undefined;
 }
 
 export interface RunResult {
@@ -35,5 +52,3 @@ export interface RunResult {
      */
     lastInsertRowid: number | bigint;
 }
-
-export type PrimitiveValue = string | number | bigint | boolean | null | undefined | Uint8Array;

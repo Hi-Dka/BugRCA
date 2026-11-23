@@ -1,3 +1,16 @@
+import { isRecord } from '../../utils';
+
+function extractErrorCode(err: Record<string, unknown>): string | number | undefined {
+    const rawCode = err['code'] ?? err['errcode'];
+    if (typeof rawCode === 'string') {
+        return rawCode;
+    }
+    if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
+        return rawCode;
+    }
+    return undefined;
+}
+
 export class StorageError extends Error {
     constructor(
         message: string,
@@ -12,18 +25,12 @@ export class StorageError extends Error {
         if (err instanceof StorageError) {
             return err;
         }
-        if (typeof err === 'object' && err !== null) {
-            const code = 'code' in err ? (err as Record<string, unknown>)['code'] : undefined;
-            const message =
-                'message' in err
-                    ? String((err as Record<string, unknown>)['message'])
-                    : 'Storage operation failed';
-            return new StorageError(
-                message,
-                typeof code === 'string' || typeof code === 'number' ? code : undefined,
-                err,
-            );
+        if (!isRecord(err)) {
+            return new StorageError(String(err));
         }
-        return new StorageError(String(err));
+        const code = extractErrorCode(err);
+        const message =
+            err['message'] !== undefined ? String(err['message']) : 'Storage operation failed';
+        return new StorageError(message, code, err);
     }
 }
