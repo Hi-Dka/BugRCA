@@ -327,3 +327,21 @@ function handleResult(res: ParseResult<number>) {
   }
 }
 ```
+
+## 冒号 : 的解构陷阱
+
+``` TypeScript
+// 看着像给参数 a 标了 number 类型，实际它完全活在 JS 值世界！
+// 它的意思是：把入参对象的 a 属性解构出来，重命名成一个叫 number 的局部变量
+function bad({ a: number }) {}
+
+// 正确写法：先写完值世界的解构，再在外面用冒号切进类型世界
+function good({ a }: { a: number }) {}
+
+```
+
+## 运算符重载般的视觉错觉
+
+| 和 & 在值世界是位运算，在类型世界是集合的并集与交集；in 在值世界是检查对象运行时有没有某个属性，在类型世界（[K in keyof T]）则是遍历键名集合的循环语法。
+
+## 原型链和原型对象
