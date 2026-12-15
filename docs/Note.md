@@ -265,7 +265,6 @@ ShapeOf<T></t> 算出目标结构：
       extra: parseString, // 先存变量再传参时，多出来的属性通常不会报错
   };
   parseShape<User>(shape);
-
   ```
 
 ## ??
@@ -312,7 +311,8 @@ type ChatType = 'p2p' | 'group' | string;
 ## 联合类型和可辨识联合类型
 
 联合类型真正强大的地方之一，是可以把多个不同结构的对象类型拼在一起，通过一个共同的字面量字段（比如 type 或 kind）来区分：
-``` TypeScript
+
+```TypeScript
 type ParseResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: string };
@@ -330,14 +330,13 @@ function handleResult(res: ParseResult<number>) {
 
 ## 冒号 : 的解构陷阱
 
-``` TypeScript
+```TypeScript
 // 看着像给参数 a 标了 number 类型，实际它完全活在 JS 值世界！
 // 它的意思是：把入参对象的 a 属性解构出来，重命名成一个叫 number 的局部变量
 function bad({ a: number }) {}
 
 // 正确写法：先写完值世界的解构，再在外面用冒号切进类型世界
 function good({ a }: { a: number }) {}
-
 ```
 
 ## 运算符重载般的视觉错觉
