@@ -340,6 +340,18 @@ function good({ a }: { a: number }) {}
 ```
 在函数参数列表里，花括号 {} 里面永远是 JS 的地盘（只能写默认值 = 或重命名 :），整个 {} 结束之后的冒号 : 才是 TS 类型的入口。
 
+### 冒号 : 的三副面孔（类型标注 / 对象构造 / 解构重命名）
+
+跟上面的 `...`（展开 vs 剩余）一样，花括号 `{ key: x }` 也要先分清**类型世界还是值世界**，再分清**给出数据还是接收数据**：
+
+| 写法示例 | 所在世界 / 位置 | 本质 | 含义与数据流向 |
+| :--- | :--- | :--- | :--- |
+| `function fn(): { siteBaseUrl: URL }` | 类型世界（函数签名、变量声明、`interface`） | TS 类型标注 | `URL` 是**类型**，约束对象必须有 `siteBaseUrl` 属性 |
+| `return { normalized, siteBaseUrl: parsed }` | 值世界 · 给出端（`=` 右边、`return` 后面） | 构造新对象 | **从右往左装**：把已有变量 `parsed` 的值，放进新对象的 `siteBaseUrl` 属性 |
+| `const { siteBaseUrl: parsed } = obj` | 值世界 · 接收端（`=` 左边、函数形参） | 解构重命名 | **从左往右拆**：取出 `obj.siteBaseUrl`，存进新建的局部变量 `parsed` |
+
+一句记忆：在 `return { ... }` 或 `const obj = { ... }` 里创建对象时，里面永远是 JS 值世界（只能写 `属性名: 值`）；如果把变量本身直接改名成 `siteBaseUrl`，就可以和 `normalized` 一样简写成 `return { normalized, siteBaseUrl }`。
+
 ## 运算符重载般的视觉错觉
 
 | 和 & 在值世界是位运算，在类型世界是集合的并集与交集；in 在值世界是检查对象运行时有没有某个属性，在类型世界（[K in keyof T]）则是遍历键名集合的循环语法。
@@ -350,3 +362,54 @@ function good({ a }: { a: number }) {}
 原型链其实就是对象通过 [[Prototype]] 链接起来的一条链路，JS 引擎在访问对象属性时，会沿着这条链路向上查找，直到找到属性或到达原型链顶端（null）。
 访问路径是先从隐式原型找到构造函数的显示原型，再从显示原型找到它的隐式原型，依次类推。
 函数本身也是一个对象，所以这样就串起来了。
+
+## 条件展开 `...(cond ? { key } : {})` 与可选属性陷阱
+
+当 `tsconfig.json` 开启 `exactOptionalPropertyTypes: true` 时，对于可选属性（如 `RequestInit` 的 `body?: BodyInit | null`），**“不传这个 key”** 和 **“传了 key 但值为 `undefined`”** 是两回事：后者会触发 TS 报错。
+
+由于 JS 的对象字面量 `{ ... }` 内部不能直接写 `if`，可以用三目运算符配合对象展开 `...` 实现“条件属性”：
+
+```TypeScript
+// ✅ 条件成立时展开 { body }（加入 1 个 key）；不成立时展开 {}（加入 0 个 key）
+const response = await fetch(url, {
+    method,
+    headers,
+    ...(body !== undefined && body !== null ? { body } : {}),
+});
+```
+
+- 必须套 `{ body }` 和 `{}`：因为对象字面量里的 `...` 后面只能跟对象；如果直接写 `...body` 会把字符串按字符索引拆开。
+- 如果觉得一行三目太绕，完全等价的直白写法是先建对象再 `if` 赋值：
+  ```TypeScript
+  const init: RequestInit = { method, headers };
+  if (body !== undefined && body !== null) {
+      init.body = body;
+  }
+  ```
+
+## `=>` 在值世界和类型世界的区别
+
+1. **值世界：箭头函数（Lambda 函数）**
+   - **表达式体（无 `{}`）**：`() => timeoutController.abort()` 自带隐式 `return`，执行 `abort()` 并返回它的返回值（`undefined`）；**注意带括号 `()` 才会调用，不带括号只是返回方法本身**。
+   - **代码块体（有 `{}`）**：`(): void => { clearTimeout(timer); }` 不自动 `return`，只执行语句，适合返回 `void` 的纯副作用操作。
+   - 传给 `setTimeout(() => timeoutController.abort(), ms)` 时不能省略外层箭头函数：加括号直接传会立刻执行，不加括号直接传 `timeoutController.abort` 会丢失 `this` 指向。
+
+2. **类型世界：函数类型签名**
+   ```TypeScript
+   private readonly getToken: (() => string | undefined) | undefined;
+   ```
+   - 冒号 `:` 右边全是 TS 类型：`() => string | undefined` 表示“无参且返回 `string | undefined` 的函数类型”；
+   - 外层括号 `(...) | undefined` 表示 `getToken` 这个字段**本身**也可能是 `undefined`（如果不加外层括号，会变成“一定是函数，返回值多了一个 `| undefined`”）；
+   - 所以使用时要用可选链调用：`this.getToken?.()`。
+
+## `Number.isFinite` 与全局 `isFinite`
+
+在校验超时时间等数字参数时，只写 `timeoutMs <= 0` 拦不住 `NaN` 和 `Infinity`（`NaN <= 0` 和 `Infinity <= 0` 结果都是 `false`，传进 `setTimeout` 会变成 `0ms`/`1ms` 立即触发）。
+
+- `Number.isFinite(x)`：**不做隐式类型转换**，只有实实在在的有限数字返回 `true`，遇到 `NaN`、`Infinity`、`-Infinity` 或非数字（如 `'123'`）一律返回 `false`。
+- 全局 `isFinite('123')`：会先把字符串转成数字再判断并返回 `true`，不如 `Number.isFinite` 严格安全。
+
+## `setTimeout` 与 `AbortSignal.any`
+
+1. **`setTimeout(fn, ms)` 的执行时机**：调用 `setTimeout` 本身是**同步**的（立刻登记闹钟并返回 `timer` ID，不会阻塞后续 `fetch`）；传入的回调 `fn` 是**异步**的（至少等待 `ms` 后在主线程空闲时执行；若中途调用 `clearTimeout(timer)` 则永远不会执行）。
+2. **`AbortSignal.any([...])`**：用于把多个取消源合并成一个 `AbortSignal`（类似 `Promise.race` 的“逻辑或”合并）。例如同时需要“内部超时 `timeoutController.signal`”和“外部手动取消 `options.signal`”时，只要其中任意一个触发 `abort`，合成后的信号就会立即中断请求或流。
