@@ -61,6 +61,7 @@ export interface ZenTaoBugAction {
     action: string;
     date: string;
     comment: string;
+    files: Record<string, ZenTaoBugFile>;
     history: ZenTaoBugActionHistory[];
 }
 

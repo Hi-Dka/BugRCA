@@ -1,10 +1,17 @@
-import { type RequestOptions, type HttpMethod, type HttpClientConfig } from '../types/HttpTypes';
+import {
+    type RequestOptions,
+    type RawRequestOptions,
+    type RawStreamResponse,
+    type HttpMethod,
+    type HttpClientConfig,
+} from '../types/HttpTypes';
 import { logger } from '../../utils/logger';
 import { ZenTaoError } from '../errors/ZenTaoError';
 
 const log = logger.tag('HttpClient');
 
-const DefaultTimeout = 15000;
+const DefaultTimeout = 15_000;
+const DefaultDownloadTimeout = 300_000;
 
 export class HttpClient {
     private readonly baseUrl: string;
@@ -34,6 +41,77 @@ export class HttpClient {
         return this.request('POST', path, { ...options, data });
     }
 
+    async getStream(target: string | URL, options?: RawRequestOptions): Promise<RawStreamResponse> {
+        const url =
+            target instanceof URL
+                ? target
+                : new URL(`${this.baseUrl}/${target.replace(/^\/+/, '')}`);
+
+        const timeoutMs = options?.timeoutMs ?? DefaultDownloadTimeout;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw new ZenTaoError('timeoutMs must be greater than 0');
+        }
+
+        const headers = new Headers(options?.headers ?? {});
+        if (!headers.has('Accept')) {
+            headers.set('Accept', '*/*');
+        }
+        this.applyAuthHeader(headers, options?.auth);
+
+        const timeoutController = new AbortController();
+        const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+        const release = (): void => {
+            clearTimeout(timer);
+        };
+
+        const signal = options?.signal
+            ? AbortSignal.any([timeoutController.signal, options.signal])
+            : timeoutController.signal;
+
+        try {
+            const response = await fetch(url, {
+                method: 'GET',
+                headers,
+                signal,
+            });
+
+            if (!response.ok) {
+                const errorPayload = await this.readPayload(response);
+                throw new ZenTaoError(
+                    `Request failed with status ${response.status}`,
+                    response.status,
+                    errorPayload,
+                );
+            }
+
+            if (!response.body) {
+                throw new ZenTaoError('Response body is empty', response.status);
+            }
+
+            log.info(`Stream request to ${url} opened`);
+            return {
+                response,
+                signal,
+                release,
+                mapError: (error: unknown) =>
+                    this.normalizeFetchError(
+                        error,
+                        timeoutController.signal,
+                        options?.signal,
+                        timeoutMs,
+                    ),
+            };
+        } catch (error) {
+            release();
+            throw this.normalizeFetchError(
+                error,
+                timeoutController.signal,
+                options?.signal,
+                timeoutMs,
+            );
+        }
+    }
+
     private async request(
         method: HttpMethod,
         path: string,
@@ -51,13 +129,7 @@ export class HttpClient {
 
         const headers = new Headers(options?.headers ?? {});
         headers.set('Accept', 'application/json');
-
-        if (options?.auth !== false) {
-            const token = this.getToken?.();
-            if (token) {
-                headers.set('Token', token);
-            }
-        }
+        this.applyAuthHeader(headers, options?.auth);
 
         let body: BodyInit | undefined;
         if (options?.data !== undefined) {
@@ -66,9 +138,9 @@ export class HttpClient {
             log.info(`Request body: ${body}`);
         }
 
+        const timeoutMs = options?.timeout ?? this.timeout;
         const controller = new AbortController();
-
-        const timeout = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
         try {
             const response = await fetch(url, {
@@ -78,16 +150,7 @@ export class HttpClient {
                 ...(body !== undefined && body !== null ? { body } : {}),
             });
 
-            const contentType = response.headers.get('Content-Type') ?? '';
-            let result: unknown;
-
-            if (response.status === 204) {
-                result = undefined;
-            } else if (contentType.includes('application/json')) {
-                result = await response.json();
-            } else {
-                result = await response.text();
-            }
+            const result = await this.readPayload(response);
 
             if (!response.ok) {
                 throw new ZenTaoError(
@@ -99,20 +162,48 @@ export class HttpClient {
 
             return result;
         } catch (error) {
-            if (error instanceof ZenTaoError) {
-                throw error;
-            }
-
-            if (controller.signal.aborted) {
-                throw new ZenTaoError(
-                    `Request timeout after ${options?.timeout ?? this.timeout}ms`,
-                );
-            }
-
-            throw new ZenTaoError(error instanceof Error ? error.message : String(error));
+            throw this.normalizeFetchError(error, controller.signal, undefined, timeoutMs);
         } finally {
             log.info(`Request to ${url} completed`);
             clearTimeout(timeout);
         }
+    }
+
+    private applyAuthHeader(headers: Headers, auth?: boolean): void {
+        if (auth === false) {
+            return;
+        }
+        const token = this.getToken?.();
+        if (token) {
+            headers.set('Token', token);
+            headers.set('cookie', `zentaosid=${token}`);
+        }
+    }
+
+    private async readPayload(response: Response): Promise<unknown> {
+        if (response.status === 204) return undefined;
+
+        const contentType = response.headers.get('Content-Type') ?? '';
+        if (contentType.includes('application/json')) return response.json();
+
+        return response.text();
+    }
+
+    private normalizeFetchError(
+        error: unknown,
+        timeoutSignal: AbortSignal,
+        externalSignal: AbortSignal | undefined,
+        timeoutMs: number,
+    ): ZenTaoError {
+        if (error instanceof ZenTaoError) {
+            return error;
+        }
+        if (timeoutSignal.aborted) {
+            return new ZenTaoError(`Request timeout after ${timeoutMs}ms`);
+        }
+        if (externalSignal?.aborted) {
+            return new ZenTaoError('Request aborted');
+        }
+        return new ZenTaoError(error instanceof Error ? error.message : String(error));
     }
 }

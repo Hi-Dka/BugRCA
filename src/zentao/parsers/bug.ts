@@ -73,6 +73,16 @@ export const parseBugFiles: Parser<Record<string, ZenTaoBugFile>> = (
     return files;
 };
 
+const parseOptionalBugFiles: Parser<Record<string, ZenTaoBugFile>> = (
+    value: unknown,
+    path: string,
+): Record<string, ZenTaoBugFile> => {
+    if (value === undefined) {
+        return {};
+    }
+    return parseBugFiles(value, path);
+};
+
 export const parseBugActionHistory = parseShape<ZenTaoBugActionHistory>({
     field: parseString,
     old: parseString,
@@ -88,6 +98,7 @@ const parseBugAction = parseShape<ZenTaoBugAction>({
     action: parseString,
     date: parseString,
     comment: parseString,
+    files: parseOptionalBugFiles,
     history: parseArray(parseBugActionHistory),
 });
 
