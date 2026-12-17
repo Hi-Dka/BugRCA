@@ -11,6 +11,8 @@ import {
     type ActiveOpenSessionResult,
     type BugSessionRecord,
     type CloseSessionResult,
+    type CreateFeishuBindingInput,
+    type FeishuBindingRecord,
     type OpenSessionOptions,
     type OpenSessionResult,
     type PromptSessionOptions,
@@ -35,6 +37,7 @@ export interface FeishuNotificationAdapter {
  */
 export interface FeishuSessionStore {
     getSession(bugId: BugId | number): BugSessionRecord | undefined;
+    bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
 }
 
 /**

@@ -16,6 +16,7 @@ export default defineConfig({
         appSecret: 'your_feishu_app_secret',
         // defaultChatId: 'oc_optional_default_chat_id',
         // maxCardMarkdownLength: 4000,
+        // permissionApproval: { enabled: true, timeoutMs: 180_000 },
     },
     session: {
         repoPath: '/path/to/your/main-git-repo',

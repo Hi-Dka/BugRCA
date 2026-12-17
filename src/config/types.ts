@@ -13,10 +13,21 @@ export interface ZenTaoAppConfig {
 }
 
 /**
+ * Interactive Feishu card permission approval settings for non-whitelisted agent actions.
+ */
+export interface FeishuPermissionApprovalConfig {
+    /** Whether non-whitelisted tool permission requests ask the user via Feishu cards (default: true). */
+    enabled?: boolean | undefined;
+    /** Timeout in milliseconds before an unanswered approval card fails closed (default: 180000). */
+    timeoutMs?: number | undefined;
+}
+
+/**
  * Feishu bot transport and card rendering settings.
  */
 export interface FeishuAppConfig extends NotificationConfig {
     maxCardMarkdownLength?: number | undefined;
+    permissionApproval?: FeishuPermissionApprovalConfig | undefined;
 }
 
 /**

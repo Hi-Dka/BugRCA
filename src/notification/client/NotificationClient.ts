@@ -68,6 +68,14 @@ export class NotificationClient {
         return this.messageApi.replyCard(messageId, payload, options);
     }
 
+    async patchCard(
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ): Promise<void> {
+        const payload = card instanceof CardBuilder ? card.build() : card;
+        await this.messageApi.patchCard(messageId, payload);
+    }
+
     onMessage(handler: MessageHandler): () => void {
         return this.eventReceiver.onMessage(handler);
     }

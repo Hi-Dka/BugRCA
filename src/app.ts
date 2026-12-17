@@ -1,6 +1,15 @@
+import {
+    createReadOnlyExecutePermissionHandler,
+    isDefaultReadOnlyExecuteHandler,
+} from './agent';
 import { type ResolvedBugRcaConfig } from './config';
 import { NotificationClient } from './notification';
-import { BugSessionStore, FeishuRouter, SessionManager } from './session';
+import {
+    BugSessionStore,
+    FeishuPermissionCoordinator,
+    FeishuRouter,
+    SessionManager,
+} from './session';
 import { logger } from './utils';
 import { ZenTaoClient } from './zentao';
 
@@ -14,7 +23,8 @@ export type BugRcaAppZenTao = Pick<
 export type BugRcaAppNotification = Pick<
     NotificationClient,
     'onMessage' | 'replyCard' | 'createCard' | 'start' | 'stop'
->;
+> &
+    Partial<Pick<NotificationClient, 'sendCard' | 'patchCard' | 'onCardAction'>>;
 
 export interface BugRcaAppDeps {
     createZenTaoClient?: ((baseUrl: string) => BugRcaAppZenTao) | undefined;
@@ -49,6 +59,42 @@ export function createBugRcaApp(
         ? deps.createZenTaoClient(config.zentao.baseUrl)
         : new ZenTaoClient({ baseUrl: config.zentao.baseUrl });
 
+    const notification = deps.createNotificationClient
+        ? deps.createNotificationClient(config.feishu)
+        : new NotificationClient(config.feishu);
+
+    const approvalEnabled = config.feishu.permissionApproval?.enabled !== false;
+    const canPromptFeishu =
+        approvalEnabled &&
+        typeof notification.onCardAction === 'function' &&
+        typeof notification.sendCard === 'function';
+    const shouldAttachFeishuApproval =
+        canPromptFeishu &&
+        (config.agent.onPermissionRequest === undefined ||
+            isDefaultReadOnlyExecuteHandler(config.agent.onPermissionRequest));
+
+    const permissionCoordinator = shouldAttachFeishuApproval
+        ? new FeishuPermissionCoordinator({
+              notification: {
+                  replyCard: notification.replyCard.bind(notification),
+                  sendCard: notification.sendCard!.bind(notification),
+                  ...(typeof notification.patchCard === 'function' && {
+                      patchCard: notification.patchCard.bind(notification),
+                  }),
+                  createCard: notification.createCard.bind(notification),
+                  onCardAction: notification.onCardAction!.bind(notification),
+              },
+              store,
+              zentaoBaseUrl: config.zentao.baseUrl,
+              ...(config.feishu.defaultChatId !== undefined && {
+                  defaultChatId: config.feishu.defaultChatId,
+              }),
+              ...(config.feishu.permissionApproval?.timeoutMs !== undefined && {
+                  approvalTimeoutMs: config.feishu.permissionApproval.timeoutMs,
+              }),
+          })
+        : undefined;
+
     const sessionManager = new SessionManager({
         repoPath: config.session.repoPath,
         worktreeRootDir: config.session.worktreeRootDir,
@@ -72,14 +118,16 @@ export function createBugRcaApp(
         agent: config.agent,
         zentao,
         store,
+        ...(permissionCoordinator !== undefined && {
+            createPermissionRequestHandler: (approvalContext) =>
+                createReadOnlyExecutePermissionHandler(
+                    permissionCoordinator.createHandler(approvalContext),
+                ),
+        }),
         ...(deps.agentClientFactory !== undefined && {
             agentClientFactory: deps.agentClientFactory,
         }),
     });
-
-    const notification = deps.createNotificationClient
-        ? deps.createNotificationClient(config.feishu)
-        : new NotificationClient(config.feishu);
 
     const router = new FeishuRouter({
         notification,
@@ -157,6 +205,7 @@ export function createBugRcaApp(
             log.info(`Logging into ZenTao at ${config.zentao.baseUrl}`);
             await zentao.login(config.zentao.account, config.zentao.password);
 
+            permissionCoordinator?.start();
             router.start();
             log.info('Starting Feishu WebSocket receiver');
             await notification.start();
@@ -188,6 +237,7 @@ export function createBugRcaApp(
                 pollerAbortController?.abort();
 
                 router.stop();
+                permissionCoordinator?.stop();
                 await Promise.allSettled([
                     router.waitForIdle(),
                     activePollerPromise ?? Promise.resolve(),

@@ -521,3 +521,130 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('FeishuRouter surfaces cancelled stopReason warnings and isolates card delivery errors from analysis failure cards', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-edge-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `ZenTao Bug ${bugId}`,
+                    status: 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-cancel-1',
+                    prompt: async () => ({
+                        sessionId: 'acp-cancel-1',
+                        stopReason: 'cancelled',
+                        text: 'Partial opening output',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'cancelled' },
+                    }),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => ({
+                        sessionId,
+                        stopReason: 'cancelled',
+                        text: '',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'cancelled' },
+                    }),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        let failCompletionCardFor59102 = true;
+        const backgroundErrors: unknown[] = [];
+        const notification = new FakeNotificationAdapter();
+        const origReplyCard = notification.replyCard.bind(notification);
+        notification.replyCard = async (messageId, card) => {
+            if (messageId === 'm_59102_ana' && failCompletionCardFor59102) {
+                const serialized = JSON.stringify(
+                    card instanceof CardBuilder ? card.build() : card,
+                );
+                if (!serialized.includes('已收到分析指令')) {
+                    failCompletionCardFor59102 = false;
+                    throw new Error('socket hang up');
+                }
+            }
+            return origReplyCard(messageId, card);
+        };
+
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentaoBaseUrl: 'https://zd.example.com',
+            onBackgroundError: (err) => {
+                backgroundErrors.push(err);
+            },
+        });
+        router.start();
+
+        try {
+            // 1. Cancelled stopReason renders orange warning card on both initial open and follow-up chat
+            await notification.emit(
+                makeMessageEvent({ messageId: 'm_59101_ana', text: '/59101 analysis' }),
+            );
+            await router.waitForIdle();
+            const r59101 = notification.repliesFor('m_59101_ana');
+            assert.equal(r59101.length, 2);
+            assert.equal(r59101[1]?.payload.header?.template, 'orange');
+            assert.match(cardText(r59101[1]!.payload), /Partial opening output/);
+            assert.match(cardText(r59101[1]!.payload), /stopReason=cancelled/);
+
+            await notification.emit(
+                makeMessageEvent({ messageId: 'm_59101_chat', text: '/59101 continue' }),
+            );
+            await router.waitForIdle();
+            const chat59101 = notification.repliesFor('m_59101_chat');
+            assert.equal(chat59101.length, 1);
+            assert.equal(chat59101[0]?.payload.header?.template, 'orange');
+            assert.match(cardText(chat59101[0]!.payload), /中断前未输出正文/);
+            assert.match(cardText(chat59101[0]!.payload), /stopReason=cancelled/);
+
+            // 2. Reply failure after openSession succeeds does NOT trigger a bogus red "分析失败" card
+            await notification.emit(
+                makeMessageEvent({ messageId: 'm_59102_ana', text: '/59102 analysis' }),
+            );
+            await router.waitForIdle();
+            assert.equal(store.getSession(59102)?.status, 'active');
+            assert.equal(notification.repliesFor('m_59102_ana').length, 1);
+            assert.equal(backgroundErrors.length, 1);
+        } finally {
+            router.stop();
+        }
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

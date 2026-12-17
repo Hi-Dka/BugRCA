@@ -1,0 +1,557 @@
+import { randomUUID } from 'node:crypto';
+import { type PermissionDecision, type PermissionRequestContext, type PermissionRequestHandler } from '../../agent';
+import {
+    type CardActionEvent,
+    type CardActionHandler,
+    type CardBuilder,
+    type CardColorTheme,
+    type FeishuCardPayload,
+    type ReceiverTarget,
+    type ReplyOptions,
+    type SendCardOptions,
+    type SendMessageResult,
+} from '../../notification';
+import { isRecord, logger } from '../../utils';
+import { type BugId } from '../../zentao';
+import { type BugSessionRecord, type FeishuBindingRecord, type PermissionApprovalContext } from '../types/SessionTypes';
+import { buildZenTaoBugUrl } from './cardFormatter';
+
+const log = logger.tag('FeishuPermission');
+
+const DEFAULT_APPROVAL_TIMEOUT_MS = 180_000;
+const MAX_INPUT_PREVIEW_CHARS = 1500;
+const PERMISSION_ACTION_KIND = 'bugrca_permission';
+
+type InteractiveApprovalDecision = 'allow_once' | 'allow_always' | 'reject_once';
+type ResolutionReason = InteractiveApprovalDecision | 'timeout' | 'aborted';
+
+export interface FeishuPermissionNotificationAdapter {
+    replyCard(
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+        options?: ReplyOptions,
+    ): Promise<SendMessageResult>;
+    sendCard(
+        target: ReceiverTarget | undefined,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+        options?: SendCardOptions,
+    ): Promise<SendMessageResult>;
+    patchCard?: (
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ) => Promise<void>;
+    createCard(): CardBuilder;
+    onCardAction(handler: CardActionHandler): () => void;
+}
+
+export interface FeishuPermissionStore {
+    getSession?(bugId: BugId | number): BugSessionRecord | undefined;
+    listFeishuBindingsByBugId(bugId: BugId | number): FeishuBindingRecord[];
+}
+
+export interface FeishuPermissionCoordinatorConfig {
+    notification: FeishuPermissionNotificationAdapter;
+    store?: FeishuPermissionStore | undefined;
+    zentaoBaseUrl?: string | undefined;
+    defaultChatId?: string | undefined;
+    approvalTimeoutMs?: number | undefined;
+    fallbackDecision?: PermissionDecision | undefined;
+}
+
+interface CardRenderSnapshot {
+    bugId: BugId;
+    bugTitle?: string | undefined;
+    bugUrl?: string | undefined;
+    toolKind: string;
+    toolLabel?: string | undefined;
+    inputPreview?: { lang: 'bash' | 'json'; content: string } | undefined;
+    allowAlwaysOffered: boolean;
+}
+
+interface PendingApprovalEntry {
+    requestId: string;
+    snapshot: CardRenderSnapshot;
+    sentMessageId: string;
+    settle: (decision: PermissionDecision, reason: ResolutionReason) => void;
+}
+
+function escapeMarkdownLinkLabel(text: string): string {
+    return text.replace(/[\r\n]+/g, ' ').replace(/\[/g, '\\[').replace(/\]/g, '\\]').trim();
+}
+
+function sanitizeFencedCode(text: string): string {
+    return text.replace(/```/g, '``\u200b`');
+}
+
+function truncatePreview(text: string, maxChars: number = MAX_INPUT_PREVIEW_CHARS): string {
+    if (text.length <= maxChars) {
+        return text;
+    }
+    return `${text.slice(0, maxChars)}\n... (truncated)`;
+}
+
+function formatInputPreview(
+    context: PermissionRequestContext,
+): { lang: 'bash' | 'json'; content: string } | undefined {
+    const raw = context.rawInput;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        return {
+            lang: context.kind === 'execute' ? 'bash' : 'json',
+            content: sanitizeFencedCode(truncatePreview(raw.trim())),
+        };
+    }
+
+    if (isRecord(raw)) {
+        for (const key of ['command', 'cmd', 'input']) {
+            const val = raw[key];
+            if (typeof val === 'string' && val.trim().length > 0) {
+                return {
+                    lang: 'bash',
+                    content: sanitizeFencedCode(truncatePreview(val.trim())),
+                };
+            }
+        }
+        try {
+            const serialized = JSON.stringify(raw, null, 2);
+            if (serialized && serialized !== '{}') {
+                return {
+                    lang: 'json',
+                    content: sanitizeFencedCode(truncatePreview(serialized)),
+                };
+            }
+        } catch {
+            // Fall through when rawInput cannot be serialized cleanly.
+        }
+    }
+
+    if (typeof context.title === 'string' && context.title.trim().length > 0) {
+        return {
+            lang: context.kind === 'execute' ? 'bash' : 'json',
+            content: sanitizeFencedCode(truncatePreview(context.title.trim())),
+        };
+    }
+
+    return undefined;
+}
+
+function resolveToolLabel(
+    context: PermissionRequestContext,
+    inputPreview: { lang: 'bash' | 'json'; content: string } | undefined,
+): string | undefined {
+    const name = context.name?.trim();
+    if (name && name.length > 0 && name !== inputPreview?.content) {
+        return name;
+    }
+
+    const title = context.title?.trim();
+    if (
+        title &&
+        title.length > 0 &&
+        title.length <= 60 &&
+        !title.includes('\n') &&
+        title !== inputPreview?.content
+    ) {
+        return title;
+    }
+
+    return undefined;
+}
+
+function formatTimeoutLabel(ms: number): string {
+    if (ms >= 60_000 && ms % 60_000 === 0) {
+        return `${ms / 60_000} 分钟`;
+    }
+    return `${Math.max(1, Math.ceil(ms / 1000))} 秒`;
+}
+
+function isInteractiveDecision(value: unknown): value is InteractiveApprovalDecision {
+    return value === 'allow_once' || value === 'allow_always' || value === 'reject_once';
+}
+
+function resolutionMeta(reason: ResolutionReason): {
+    color: CardColorTheme;
+    statusLine: string;
+    toastType: 'success' | 'info';
+    toastContent: string;
+} {
+    switch (reason) {
+        case 'allow_once':
+            return {
+                color: 'green',
+                statusLine: '✅ **审批结果：已允许本次执行**',
+                toastType: 'success',
+                toastContent: '已允许本次执行',
+            };
+        case 'allow_always':
+            return {
+                color: 'green',
+                statusLine: '✅ **审批结果：已允许（本会话记住）**',
+                toastType: 'success',
+                toastContent: '已允许此类操作',
+            };
+        case 'reject_once':
+            return {
+                color: 'red',
+                statusLine: '🚫 **审批结果：已拒绝执行**',
+                toastType: 'info',
+                toastContent: '已拒绝本次执行',
+            };
+        case 'timeout':
+            return {
+                color: 'grey',
+                statusLine: '⏰ **审批结果：等待超时，已自动拒绝**',
+                toastType: 'info',
+                toastContent: '审批超时已自动拒绝',
+            };
+        case 'aborted':
+            return {
+                color: 'grey',
+                statusLine: '⏹️ **审批结果：会话已中止，审批已取消**',
+                toastType: 'info',
+                toastContent: '会话已中止',
+            };
+    }
+}
+
+/**
+ * Bridges ACP `session/request_permission` prompts to interactive Feishu approval cards
+ * and `card.action.trigger` callbacks, pausing the requesting agent turn until the user
+ * approves, denies, times out, or aborts the session.
+ */
+export class FeishuPermissionCoordinator {
+    private readonly approvalTimeoutMs: number;
+    private readonly fallbackDecision: PermissionDecision;
+    private readonly pending = new Map<string, PendingApprovalEntry>();
+    private unsubscribe: (() => void) | undefined;
+
+    constructor(private readonly config: FeishuPermissionCoordinatorConfig) {
+        const timeoutMs = config.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+        this.approvalTimeoutMs =
+            Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS;
+        this.fallbackDecision = config.fallbackDecision ?? 'reject_once';
+    }
+
+    /**
+     * Subscribes to inbound Feishu `card.action.trigger` events.
+     */
+    start(): void {
+        if (this.unsubscribe) {
+            return;
+        }
+        this.unsubscribe = this.config.notification.onCardAction((event) =>
+            this.handleCardAction(event),
+        );
+    }
+
+    /**
+     * Unsubscribes from card callbacks and fails closed on any pending approval requests.
+     */
+    stop(): void {
+        if (this.unsubscribe) {
+            this.unsubscribe();
+            this.unsubscribe = undefined;
+        }
+        for (const entry of [...this.pending.values()]) {
+            entry.settle(this.fallbackDecision, 'aborted');
+        }
+    }
+
+    /**
+     * Returns the number of currently awaiting Feishu permission approvals.
+     */
+    get pendingCount(): number {
+        return this.pending.size;
+    }
+
+    /**
+     * Creates a turn-scoped {@link PermissionRequestHandler} bound to `turnContext`.
+     */
+    createHandler(turnContext: PermissionApprovalContext): PermissionRequestHandler {
+        return async (permContext: PermissionRequestContext): Promise<PermissionDecision> => {
+            if (turnContext.signal?.aborted) {
+                return 'cancel';
+            }
+
+            const bugTitle =
+                turnContext.bugTitle ?? this.config.store?.getSession?.(turnContext.bugId)?.title;
+            const bugUrl = buildZenTaoBugUrl(this.config.zentaoBaseUrl, turnContext.bugId);
+            const allowAlwaysOffered = permContext.options.some(
+                (opt) => opt.kind === 'allow_always',
+            );
+
+            const inputPreview = formatInputPreview(permContext);
+            const toolLabel = resolveToolLabel(permContext, inputPreview);
+            const snapshot: CardRenderSnapshot = {
+                bugId: turnContext.bugId,
+                ...(bugTitle !== undefined && { bugTitle }),
+                ...(bugUrl !== undefined && { bugUrl }),
+                toolKind: permContext.kind ?? 'unknown',
+                ...(toolLabel !== undefined && { toolLabel }),
+                ...(inputPreview !== undefined && { inputPreview }),
+                allowAlwaysOffered,
+            };
+
+            const requestId = randomUUID();
+            const card = this.buildPendingCard(snapshot, requestId);
+
+            return new Promise<PermissionDecision>((resolve) => {
+                let settled = false;
+                let timer: ReturnType<typeof setTimeout> | undefined;
+
+                const onAbort = (): void => {
+                    entry.settle('cancel', 'aborted');
+                };
+
+                const entry: PendingApprovalEntry = {
+                    requestId,
+                    snapshot,
+                    sentMessageId: '',
+                    settle: (decision: PermissionDecision, reason: ResolutionReason) => {
+                        if (settled) {
+                            return;
+                        }
+                        settled = true;
+                        this.pending.delete(requestId);
+                        if (timer !== undefined) {
+                            clearTimeout(timer);
+                            timer = undefined;
+                        }
+                        turnContext.signal?.removeEventListener('abort', onAbort);
+
+                        if (
+                            (reason === 'timeout' || reason === 'aborted') &&
+                            entry.sentMessageId.trim().length > 0 &&
+                            this.config.notification.patchCard
+                        ) {
+                            const updatedCard = this.buildResolvedCard(snapshot, reason);
+                            void this.config.notification
+                                .patchCard(entry.sentMessageId, updatedCard)
+                                .catch((patchErr: unknown) => {
+                                    log.warn(
+                                        `Failed patching expired/aborted approval card ${entry.sentMessageId}: ${String(patchErr)}`,
+                                    );
+                                });
+                        }
+
+                        resolve(decision);
+                    },
+                };
+
+                this.pending.set(requestId, entry);
+
+                if (turnContext.signal) {
+                    if (turnContext.signal.aborted) {
+                        entry.settle('cancel', 'aborted');
+                        return;
+                    }
+                    turnContext.signal.addEventListener('abort', onAbort, { once: true });
+                }
+
+                timer = setTimeout(() => {
+                    log.warn(
+                        `Permission approval timed out after ${this.approvalTimeoutMs}ms for bug ${turnContext.bugId} (toolCallId=${permContext.toolCallId})`,
+                    );
+                    entry.settle(this.fallbackDecision, 'timeout');
+                }, this.approvalTimeoutMs);
+                timer.unref?.();
+
+                void this.dispatchApprovalCard(turnContext, card)
+                    .then((sent) => {
+                        if (!sent) {
+                            log.warn(
+                                `No Feishu destination available for bug ${turnContext.bugId} permission request (${permContext.toolCallId}); failing closed`,
+                            );
+                            entry.settle(this.fallbackDecision, 'reject_once');
+                            return;
+                        }
+                        entry.sentMessageId = sent.messageId;
+                    })
+                    .catch((sendErr: unknown) => {
+                        log.error(
+                            `Failed sending Feishu permission approval card for bug ${turnContext.bugId}: ${String(sendErr)}`,
+                        );
+                        entry.settle(this.fallbackDecision, 'reject_once');
+                    });
+            });
+        };
+    }
+
+    /**
+     * Handles inbound `card.action.trigger` events matching BugRCA permission buttons.
+     */
+    handleCardAction(event: CardActionEvent): Record<string, unknown> | undefined {
+        const value = event.actionValue;
+        if (!value || value['kind'] !== PERMISSION_ACTION_KIND) {
+            return undefined;
+        }
+
+        const requestId = value['requestId'];
+        const decision = value['decision'];
+        if (typeof requestId !== 'string' || !isInteractiveDecision(decision)) {
+            return {
+                toast: {
+                    type: 'warning',
+                    content: '无效的审批操作参数',
+                },
+            };
+        }
+
+        const entry = this.pending.get(requestId);
+        if (!entry) {
+            return {
+                toast: {
+                    type: 'info',
+                    content: '该权限请求已处理或已过期',
+                },
+            };
+        }
+
+        entry.settle(decision, decision);
+        const meta = resolutionMeta(decision);
+        const updatedCard = this.buildResolvedCard(entry.snapshot, decision);
+
+        return {
+            toast: {
+                type: meta.toastType,
+                content: meta.toastContent,
+            },
+            card: {
+                type: 'raw',
+                data: updatedCard.build(),
+            },
+        };
+    }
+
+    private async dispatchApprovalCard(
+        turnContext: PermissionApprovalContext,
+        card: CardBuilder,
+    ): Promise<SendMessageResult | undefined> {
+        const replyMessageId = turnContext.replyTarget?.messageId?.trim();
+        if (replyMessageId) {
+            try {
+                return await this.config.notification.replyCard(replyMessageId, card);
+            } catch (replyErr) {
+                log.warn(
+                    `Failed replying permission card to message ${replyMessageId}, trying chat fallback: ${String(replyErr)}`,
+                );
+            }
+        }
+
+        const chatId = this.resolveTargetChatId(turnContext);
+        if (!chatId) {
+            return undefined;
+        }
+        return this.config.notification.sendCard({ type: 'chat_id', id: chatId }, card);
+    }
+
+    private resolveTargetChatId(turnContext: PermissionApprovalContext): string | undefined {
+        const directChatId = turnContext.replyTarget?.chatId?.trim();
+        if (directChatId) {
+            return directChatId;
+        }
+
+        const bindings = this.config.store?.listFeishuBindingsByBugId(turnContext.bugId) ?? [];
+        const latestBinding = bindings[bindings.length - 1];
+        if (latestBinding?.chatId) {
+            return latestBinding.chatId;
+        }
+
+        const defaultChatId = this.config.defaultChatId?.trim();
+        return defaultChatId && defaultChatId.length > 0 ? defaultChatId : undefined;
+    }
+
+    private createBaseCard(
+        snapshot: CardRenderSnapshot,
+        color: CardColorTheme,
+    ): CardBuilder {
+        const card = this.config.notification
+            .createCard()
+            .setTitle(`Bug #${snapshot.bugId} 权限审批`, color);
+
+        const trimmedTitle = snapshot.bugTitle?.trim();
+        const trimmedUrl = snapshot.bugUrl?.trim();
+        if (trimmedTitle && trimmedUrl) {
+            card.addMarkdown(`**[${escapeMarkdownLinkLabel(trimmedTitle)}](${trimmedUrl})**`);
+        } else if (trimmedUrl) {
+            card.addMarkdown(`**[点击查看禅道 Bug #${snapshot.bugId}](${trimmedUrl})**`);
+        } else if (trimmedTitle) {
+            card.addMarkdown(`**${trimmedTitle}**`);
+        }
+
+        const fields: Array<{ label: string; value: string }> = [
+            { label: '工具类型', value: snapshot.toolKind },
+        ];
+        if (snapshot.toolLabel) {
+            fields.push({ label: '工具名称', value: snapshot.toolLabel });
+        }
+        card.addFields(fields);
+        card.addDivider();
+
+        return card;
+    }
+
+    private buildPendingCard(snapshot: CardRenderSnapshot, requestId: string): CardBuilder {
+        const card = this.createBaseCard(snapshot, 'orange');
+        const bodyParts = ['Agent 请求执行未命中只读白名单的操作，请确认是否放行：'];
+
+        if (snapshot.inputPreview) {
+            bodyParts.push(
+                '',
+                `\`\`\`${snapshot.inputPreview.lang}\n${snapshot.inputPreview.content}\n\`\`\``,
+            );
+        }
+
+        bodyParts.push(
+            '',
+            `> 请在 ${formatTimeoutLabel(this.approvalTimeoutMs)} 内点击下方按钮；超时或会话中止将自动拒绝。`,
+        );
+
+        card.addMarkdown(bodyParts.join('\n'));
+        card.addButton('允许本次', {
+            type: 'primary',
+            value: {
+                kind: PERMISSION_ACTION_KIND,
+                requestId,
+                decision: 'allow_once',
+            },
+        });
+
+        if (snapshot.allowAlwaysOffered) {
+            card.addButton('总是允许', {
+                type: 'default',
+                value: {
+                    kind: PERMISSION_ACTION_KIND,
+                    requestId,
+                    decision: 'allow_always',
+                },
+            });
+        }
+
+        card.addButton('拒绝', {
+            type: 'danger',
+            value: {
+                kind: PERMISSION_ACTION_KIND,
+                requestId,
+                decision: 'reject_once',
+            },
+        });
+
+        return card;
+    }
+
+    private buildResolvedCard(snapshot: CardRenderSnapshot, reason: ResolutionReason): CardBuilder {
+        const meta = resolutionMeta(reason);
+        const card = this.createBaseCard(snapshot, meta.color);
+        const bodyParts = [meta.statusLine];
+
+        if (snapshot.inputPreview) {
+            bodyParts.push(
+                '',
+                `\`\`\`${snapshot.inputPreview.lang}\n${snapshot.inputPreview.content}\n\`\`\``,
+            );
+        }
+
+        card.addMarkdown(bodyParts.join('\n'));
+        return card;
+    }
+}

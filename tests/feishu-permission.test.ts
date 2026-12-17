@@ -1,0 +1,320 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { type PermissionRequestContext } from '../src/agent';
+import {
+    CardBuilder,
+    type CardActionEvent,
+    type CardActionHandler,
+    type FeishuCardPayload,
+    type ReceiverTarget,
+} from '../src/notification';
+import { FeishuPermissionCoordinator, type FeishuPermissionNotificationAdapter } from '../src/session/feishu';
+import { toBugId } from '../src/zentao';
+
+class FakePermissionNotification implements FeishuPermissionNotificationAdapter {
+    private cardActionHandler: CardActionHandler | undefined;
+    public readonly sentCards: Array<{
+        kind: 'reply' | 'send';
+        target: string;
+        payload: FeishuCardPayload;
+        assignedMessageId: string;
+    }> = [];
+    public readonly patchedCards: Array<{ messageId: string; payload: FeishuCardPayload }> = [];
+    public failReply = false;
+    private seq = 0;
+
+    createCard(): CardBuilder {
+        return new CardBuilder();
+    }
+
+    onCardAction(handler: CardActionHandler): () => void {
+        this.cardActionHandler = handler;
+        return () => {
+            if (this.cardActionHandler === handler) {
+                this.cardActionHandler = undefined;
+            }
+        };
+    }
+
+    async replyCard(
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ) {
+        if (this.failReply) {
+            throw new Error('reply unavailable');
+        }
+        const payload = (
+            card instanceof CardBuilder ? card.build() : card
+        ) as FeishuCardPayload;
+        const assignedMessageId = `om_perm_${++this.seq}`;
+        this.sentCards.push({ kind: 'reply', target: messageId, payload, assignedMessageId });
+        return { messageId: assignedMessageId };
+    }
+
+    async sendCard(
+        target: ReceiverTarget | undefined,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ) {
+        const payload = (
+            card instanceof CardBuilder ? card.build() : card
+        ) as FeishuCardPayload;
+        const assignedMessageId = `om_perm_${++this.seq}`;
+        this.sentCards.push({
+            kind: 'send',
+            target: target ? `${target.type}:${target.id}` : 'default',
+            payload,
+            assignedMessageId,
+        });
+        return { messageId: assignedMessageId };
+    }
+
+    async patchCard(
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ): Promise<void> {
+        const payload = (
+            card instanceof CardBuilder ? card.build() : card
+        ) as FeishuCardPayload;
+        this.patchedCards.push({ messageId, payload });
+    }
+
+    async triggerAction(event: CardActionEvent): Promise<Record<string, unknown> | void> {
+        if (!this.cardActionHandler) {
+            return undefined;
+        }
+        return this.cardActionHandler(event);
+    }
+}
+
+function makePermissionContext(
+    overrides: Partial<PermissionRequestContext> = {},
+): PermissionRequestContext {
+    return {
+        sessionId: 'acp-ses-1',
+        toolCallId: 'tc-1',
+        kind: 'execute',
+        title: 'Run shell loop',
+        rawInput: { command: 'for f in *.log; do echo "$f"; done' },
+        options: [
+            { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'always', name: 'Allow always', kind: 'allow_always' },
+            { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+        ],
+        rawRequest: {
+            sessionId: 'acp-ses-1',
+            toolCall: { toolCallId: 'tc-1' },
+            options: [],
+        },
+        ...overrides,
+    };
+}
+
+function extractButtonValues(payload: FeishuCardPayload): Array<Record<string, unknown>> {
+    const values: Array<Record<string, unknown>> = [];
+    for (const el of payload.elements) {
+        if (el.tag === 'action' && Array.isArray(el['actions'])) {
+            for (const action of el['actions'] as Array<{ value?: Record<string, unknown> }>) {
+                if (action.value) {
+                    values.push(action.value);
+                }
+            }
+        }
+    }
+    return values;
+}
+
+test('FeishuPermissionCoordinator sends approval cards and resolves decisions on button clicks', async () => {
+    const notification = new FakePermissionNotification();
+    const coordinator = new FeishuPermissionCoordinator({
+        notification,
+        zentaoBaseUrl: 'https://zd.example.com',
+        approvalTimeoutMs: 5000,
+    });
+    coordinator.start();
+
+    try {
+        const handler = coordinator.createHandler({
+            bugId: toBugId(463845),
+            bugTitle: 'Radio fails',
+            replyTarget: { messageId: 'om_user_1', chatId: 'oc_1' },
+        });
+
+        // 1. User approves with allow_once
+        const decisionPromise = handler(makePermissionContext());
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        assert.equal(notification.sentCards.length, 1);
+        const firstCard = notification.sentCards[0]!;
+        assert.equal(firstCard.kind, 'reply');
+        assert.equal(firstCard.target, 'om_user_1');
+        assert.equal(firstCard.payload.header?.title.content, 'Bug #463845 权限审批');
+        const buttons = extractButtonValues(firstCard.payload);
+        assert.equal(buttons.length, 3);
+        const allowValue = buttons.find((b) => b['decision'] === 'allow_once');
+        assert.ok(allowValue);
+
+        const callbackResp = await notification.triggerAction({
+            messageId: firstCard.assignedMessageId,
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.equal(await decisionPromise, 'allow_once');
+        assert.equal(coordinator.pendingCount, 0);
+        assert.equal(
+            (callbackResp?.['toast'] as { type?: string })?.type,
+            'success',
+        );
+        const updatedCard = (callbackResp?.['card'] as { data?: FeishuCardPayload })?.data;
+        assert.equal(updatedCard?.header?.template, 'green');
+        assert.equal(extractButtonValues(updatedCard!).length, 0);
+
+        // Duplicate click after resolution returns expired/handled toast
+        const duplicateResp = await notification.triggerAction({
+            messageId: firstCard.assignedMessageId,
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.match(
+            String((duplicateResp?.['toast'] as { content?: string })?.content),
+            /已处理或已过期/,
+        );
+
+        // 2. User rejects when allow_always is not offered -> 2 buttons only, resolves reject_once
+        const rejectPromise = handler(
+            makePermissionContext({
+                toolCallId: 'tc-2',
+                options: [
+                    { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+                ],
+            }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const secondCard = notification.sentCards[1]!;
+        const secondButtons = extractButtonValues(secondCard.payload);
+        assert.equal(secondButtons.length, 2);
+        const rejectValue = secondButtons.find((b) => b['decision'] === 'reject_once');
+        assert.ok(rejectValue);
+
+        const rejectResp = await notification.triggerAction({
+            messageId: secondCard.assignedMessageId,
+            actionTag: 'button',
+            actionValue: rejectValue,
+            raw: {},
+        });
+        assert.equal(await rejectPromise, 'reject_once');
+        assert.equal(
+            ((rejectResp?.['card'] as { data?: FeishuCardPayload })?.data)?.header?.template,
+            'red',
+        );
+
+        // 3. When title duplicates rawInput.command, omit redundant 工具名称 field
+        const dupCmd =
+            'cd /tmp/very/long/worktree/path && grep -n "foo" 20250618.log | awk -F: \'$0 ~ /bar/\'';
+        const dupPromise = handler(
+            makePermissionContext({
+                toolCallId: 'tc-dup',
+                title: dupCmd,
+                rawInput: { command: dupCmd },
+                options: [
+                    { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+                    { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+                ],
+            }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const dupCard = notification.sentCards[2]!;
+        const dupSerialized = JSON.stringify(dupCard.payload);
+        assert.doesNotMatch(dupSerialized, /工具名称/);
+        const dupAllow = extractButtonValues(dupCard.payload).find(
+            (b) => b['decision'] === 'allow_once',
+        );
+        assert.ok(dupAllow);
+        await notification.triggerAction({
+            messageId: dupCard.assignedMessageId,
+            actionTag: 'button',
+            actionValue: dupAllow,
+            raw: {},
+        });
+        assert.equal(await dupPromise, 'allow_once');
+    } finally {
+        coordinator.stop();
+    }
+});
+
+test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and missing target fail-closed', async () => {
+    const notification = new FakePermissionNotification();
+    const coordinator = new FeishuPermissionCoordinator({
+        notification,
+        defaultChatId: 'oc_default',
+        store: {
+            listFeishuBindingsByBugId: (id) =>
+                id === 463845
+                    ? [
+                          {
+                              messageId: 'om_hist',
+                              chatId: 'oc_from_binding',
+                              chatType: 'p2p',
+                              bugId: toBugId(463845),
+                              createdAt: '2026-12-17T00:00:00.000Z',
+                          },
+                      ]
+                    : [],
+        },
+        approvalTimeoutMs: 30,
+    });
+    coordinator.start();
+
+    try {
+        // 1. Timeout patches card to grey expired state and returns reject_once
+        const bindingHandler = coordinator.createHandler({ bugId: toBugId(463845) });
+        const timeoutDecision = await bindingHandler(makePermissionContext({ toolCallId: 'tc-to' }));
+        assert.equal(timeoutDecision, 'reject_once');
+        assert.equal(notification.sentCards[0]?.kind, 'send');
+        assert.equal(notification.sentCards[0]?.target, 'chat_id:oc_from_binding');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(notification.patchedCards.length, 1);
+        assert.equal(notification.patchedCards[0]?.payload.header?.template, 'grey');
+        assert.match(JSON.stringify(notification.patchedCards[0]?.payload), /等待超时/);
+
+        // 2. AbortSignal immediately cancels pending approval and patches card
+        const abortController = new AbortController();
+        const abortHandler = coordinator.createHandler({
+            bugId: toBugId(463846),
+            replyTarget: { messageId: 'om_msg_2', chatId: 'oc_2' },
+            signal: abortController.signal,
+        });
+        const longCoordinator = new FeishuPermissionCoordinator({
+            notification,
+            approvalTimeoutMs: 5000,
+        });
+        longCoordinator.start();
+        const longHandler = longCoordinator.createHandler({
+            bugId: toBugId(463846),
+            replyTarget: { messageId: 'om_msg_2', chatId: 'oc_2' },
+            signal: abortController.signal,
+        });
+        void abortHandler;
+        const abortPromise = longHandler(makePermissionContext({ toolCallId: 'tc-abort' }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        abortController.abort();
+        assert.equal(await abortPromise, 'cancel');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.match(JSON.stringify(notification.patchedCards[1]?.payload), /会话已中止/);
+        longCoordinator.stop();
+    } finally {
+        coordinator.stop();
+    }
+
+    // 3. No target available -> immediate fail-closed without sending cards
+    const isolatedNotification = new FakePermissionNotification();
+    const isolatedCoordinator = new FeishuPermissionCoordinator({
+        notification: isolatedNotification,
+        approvalTimeoutMs: 5000,
+    });
+    const noTargetHandler = isolatedCoordinator.createHandler({ bugId: toBugId(999) });
+    assert.equal(await noTargetHandler(makePermissionContext()), 'reject_once');
+    assert.equal(isolatedNotification.sentCards.length, 0);
+});

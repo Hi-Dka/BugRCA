@@ -83,9 +83,21 @@ const parseRawCardOperator = parseShape<RawCardOperator>({
     user_id: optional(parseString),
 });
 
+function parseActionValue(value: unknown, path: string): Record<string, unknown> {
+    if (typeof value === 'string') {
+        try {
+            const parsed: unknown = JSON.parse(value);
+            return asRecord(parsed, path);
+        } catch {
+            return asRecord(value, path);
+        }
+    }
+    return asRecord(value, path);
+}
+
 const parseRawCardActionBlock = parseShape<RawCardActionBlock>({
     tag: optional(parseString),
-    value: optional(asRecord),
+    value: optional(parseActionValue),
 });
 
 const parseRawCardActionTrigger = parseShape<RawCardActionTrigger>({

@@ -5,6 +5,7 @@ import {
     type CreateSessionOptions,
     type InitializeResponse,
     type LoadSessionOptions,
+    type PermissionRequestHandler,
     type PromptOptions,
     type PromptResult,
 } from '../../agent';
@@ -138,6 +139,24 @@ export interface FallbackPromptContext {
 }
 
 /**
+ * Target Feishu message/chat context used for interactive replies or permission prompts.
+ */
+export interface FeishuReplyTarget {
+    messageId?: string | undefined;
+    chatId?: string | undefined;
+}
+
+/**
+ * Per-turn context passed to {@link SessionConfig.createPermissionRequestHandler}.
+ */
+export interface PermissionApprovalContext {
+    bugId: BugId;
+    bugTitle?: string | undefined;
+    replyTarget?: FeishuReplyTarget | undefined;
+    signal?: AbortSignal | undefined;
+}
+
+/**
  * Configuration for constructing {@link SessionManager}.
  */
 export interface SessionConfig {
@@ -157,6 +176,10 @@ export interface SessionConfig {
     store: BugSessionStore;
     /** Optional factory for creating `AgentClient` instances (defaults to `new AgentClient(...)`). */
     agentClientFactory?: ((cwd: string, config: Omit<AgentConfig, 'cwd'>) => SessionAgentClient) | undefined;
+    /** Optional per-turn permission handler factory (overrides `agent.onPermissionRequest` when returned). */
+    createPermissionRequestHandler?:
+        | ((context: PermissionApprovalContext) => PermissionRequestHandler | undefined)
+        | undefined;
     /** Optional builder for the first RCA prompt sent when opening a session. */
     buildInitialPrompt?: ((context: InitialPromptContext) => string) | undefined;
     /** Optional builder when falling back from `loadSession` to `newSession`. */
@@ -186,6 +209,7 @@ export interface OpenSessionOptions {
     trackAssigntome?: boolean | undefined;
     startPoint?: string | undefined;
     initialPrompt?: string | undefined;
+    replyTarget?: FeishuReplyTarget | undefined;
     signal?: AbortSignal | undefined;
 }
 
@@ -220,6 +244,7 @@ export type OpenSessionResult =
  */
 export interface PromptSessionOptions {
     timeoutMs?: number | undefined;
+    replyTarget?: FeishuReplyTarget | undefined;
     signal?: AbortSignal | undefined;
 }
 

@@ -4,9 +4,15 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import { createReadOnlyExecutePermissionHandler } from '../src/agent';
 import { createBugRcaApp, type BugRcaAppNotification, type BugRcaAppZenTao } from '../src/app';
 import { ConfigError, loadBugRcaConfig, resolveConfigPath, validateBugRcaConfig } from '../src/config';
-import { CardBuilder, type MessageEvent, type MessageHandler } from '../src/notification';
+import {
+    CardBuilder,
+    type CardActionHandler,
+    type MessageEvent,
+    type MessageHandler,
+} from '../src/notification';
 import { type SessionAgentClient } from '../src/session';
 import { execGit } from '../src/utils';
 import { toBugId } from '../src/zentao';
@@ -265,6 +271,187 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
         // Concurrent/repeated stop calls cleanly terminate without error
         await Promise.all([app.stop(), app.stop()]);
         assert.equal(notificationStopped, true);
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp composes Feishu interactive permission approval when notification supports card actions', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-perm-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        await mkdir(repoDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const config = validateBugRcaConfig(
+            {
+                zentao: {
+                    baseUrl: 'https://zd.example.com',
+                    account: 'alice',
+                    password: 'secret',
+                },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    permissionApproval: {
+                        enabled: true,
+                        timeoutMs: 10_000,
+                    },
+                },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                },
+                agent: {
+                    provider: 'opencode',
+                    onPermissionRequest: createReadOnlyExecutePermissionHandler(),
+                },
+                storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
+                poller: { enabled: false },
+            },
+            tmpRoot,
+        );
+
+        let messageHandler: MessageHandler | undefined;
+        let cardActionHandler: CardActionHandler | undefined;
+        const sentPermCards: Array<{ messageId: string; card: unknown }> = [];
+
+        const mockNotification: BugRcaAppNotification = {
+            onMessage: (handler) => {
+                messageHandler = handler;
+                return () => {
+                    messageHandler = undefined;
+                };
+            },
+            onCardAction: (handler) => {
+                cardActionHandler = handler;
+                return () => {
+                    cardActionHandler = undefined;
+                };
+            },
+            replyCard: async (messageId, card) => {
+                const payload = card instanceof CardBuilder ? card.build() : card;
+                if (JSON.stringify(payload).includes('权限审批')) {
+                    sentPermCards.push({ messageId, card: payload });
+                }
+                return { messageId: `reply-${sentPermCards.length}` };
+            },
+            sendCard: async () => ({ messageId: 'send-1' }),
+            patchCard: async () => undefined,
+            createCard: () => new CardBuilder(),
+            start: async () => undefined,
+            stop: async () => undefined,
+        };
+
+        let receivedDecision: unknown;
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () => [],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'Permission escalation bug',
+                        status: 'active',
+                        steps: 'Reproduce',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => mockNotification,
+            agentClientFactory: (_cwd, agentCfg): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-perm-1',
+                    prompt: async () => {
+                        const handler = agentCfg.onPermissionRequest;
+                        assert.ok(handler);
+                        const decisionPromise = Promise.resolve(
+                            handler({
+                                sessionId: 'acp-perm-1',
+                                toolCallId: 'tc-loop',
+                                kind: 'execute',
+                                title: 'Loop logs',
+                                rawInput: { command: 'for f in *.log; do echo "$f"; done' },
+                                options: [
+                                    { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+                                    { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+                                ],
+                                rawRequest: {
+                                    sessionId: 'acp-perm-1',
+                                    toolCall: { toolCallId: 'tc-loop' },
+                                    options: [],
+                                },
+                            }),
+                        );
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                        assert.equal(sentPermCards.length, 1);
+                        const serialized = JSON.stringify(sentPermCards[0]?.card);
+                        const match = /"requestId":"([^"]+)"/.exec(serialized);
+                        assert.ok(match?.[1]);
+                        await cardActionHandler!({
+                            actionTag: 'button',
+                            actionValue: {
+                                kind: 'bugrca_permission',
+                                requestId: match[1],
+                                decision: 'allow_once',
+                            },
+                            raw: {},
+                        });
+                        receivedDecision = await decisionPromise;
+                        return {
+                            sessionId: 'acp-perm-1',
+                            stopReason: 'end_turn',
+                            text: 'Completed after user approval',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => ({
+                        sessionId,
+                        stopReason: 'end_turn',
+                        text: 'ok',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'end_turn' },
+                    }),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        await messageHandler!({
+            messageId: 'om_trigger_perm',
+            chatId: 'oc_trigger',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/463845 analysis',
+            content: '{"text":"/463845 analysis"}',
+            raw: {},
+        });
+        await app.router.waitForIdle();
+
+        assert.equal(receivedDecision, 'allow_once');
+        assert.equal(app.store.getSession(toBugId(463845))?.status, 'active');
+        await app.stop();
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

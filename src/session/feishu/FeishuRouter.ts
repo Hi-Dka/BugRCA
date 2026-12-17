@@ -2,7 +2,12 @@ import { type MessageEvent } from '../../notification';
 import { logger } from '../../utils/logger';
 import { type BugId } from '../../zentao';
 import { SessionError } from '../errors/SessionError';
-import { type BugSessionRecord } from '../types/SessionTypes';
+import {
+    type ActiveOpenSessionResult,
+    type BugSessionRecord,
+    type OpenSessionResult,
+    type PromptSessionResult,
+} from '../types/SessionTypes';
 import {
     DEFAULT_MAX_CARD_MARKDOWN_LENGTH,
     buildBugCard,
@@ -148,50 +153,14 @@ export class FeishuRouter {
         }
 
         this.enqueueBackground(event, async () => {
+            const replyTarget = { messageId: event.messageId, chatId: event.chatId };
+            let outcome: OpenSessionResult;
             try {
-                const outcome = await this.config.sessionManager.openSession(bugId, {
+                outcome = await this.config.sessionManager.openSession(bugId, {
                     source: 'feishu',
                     mode: 'normal',
                     skipIfZenTaoTerminal: true,
-                });
-
-                if (outcome.action === 'skipped_terminal') {
-                    const detail = outcome.zentaoDetail.bug;
-                    await this.replyWithBugCard(event.messageId, {
-                        bugId,
-                        color: 'grey',
-                        bugTitle: detail.title,
-                        fields: [{ label: '禅道状态', value: detail.status }],
-                        markdown: `该 Bug 在禅道中已处于 \`${detail.status}\` 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 \`/${bugId} force\`。`,
-                    });
-                    return;
-                }
-
-                if (outcome.action === 'reused') {
-                    await this.replyForReusedSession(event.messageId, outcome.session);
-                    return;
-                }
-
-                const summaryText =
-                    outcome.promptResult?.text ??
-                    outcome.session.summary ??
-                    '初始分析已完成。';
-                await this.replyWithBugCard(event.messageId, {
-                    bugId,
-                    color: 'green',
-                    bugTitle: outcome.session.title,
-                    fields: [
-                        { label: '会话状态', value: outcome.session.status },
-                        ...(outcome.session.zentaoStatus !== undefined
-                            ? [{ label: '禅道状态', value: outcome.session.zentaoStatus }]
-                            : []),
-                    ],
-                    bugLogDir: outcome.session.bugLogDir,
-                    markdown: [
-                        summaryText,
-                        '',
-                        `> 后续可发送 \`/${bugId} <你的问题>\` 继续与 Agent 对话，或发送 \`/${bugId} force\` 锁定会话防止后台自动关闭。`,
-                    ].join('\n'),
+                    replyTarget,
                 });
             } catch (err) {
                 if (this.isAbortedError(err)) {
@@ -206,9 +175,31 @@ export class FeishuRouter {
                     bugTitle: latestSession?.title ?? session?.title,
                     markdown: `分析失败：${message}\n\n可发送 \`/${bugId} analysis\` 重试，或发送 \`/${bugId} force\` 强制重新分析。`,
                 });
+                return;
             } finally {
                 this.pendingOpenBugs.delete(bugId);
             }
+
+            if (outcome.action === 'skipped_terminal') {
+                const detail = outcome.zentaoDetail.bug;
+                await this.replyWithBugCard(event.messageId, {
+                    bugId,
+                    color: 'grey',
+                    bugTitle: detail.title,
+                    fields: [{ label: '禅道状态', value: detail.status }],
+                    markdown: `该 Bug 在禅道中已处于 \`${detail.status}\` 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 \`/${bugId} force\`。`,
+                });
+                return;
+            }
+
+            if (outcome.action === 'reused') {
+                this.recordFeishuBinding(event, bugId);
+                await this.replyForReusedSession(event.messageId, outcome.session);
+                return;
+            }
+
+            this.recordFeishuBinding(event, bugId);
+            await this.replyOpenCompletionCard(event.messageId, outcome, 'normal');
         });
     }
 
@@ -276,43 +267,12 @@ export class FeishuRouter {
         }
 
         this.enqueueBackground(event, async () => {
+            const replyTarget = { messageId: event.messageId, chatId: event.chatId };
+            let outcome: ActiveOpenSessionResult;
             try {
-                const outcome = await this.config.sessionManager.forceOpenSession(bugId, {
+                outcome = await this.config.sessionManager.forceOpenSession(bugId, {
                     source: 'feishu',
-                });
-
-                if (outcome.action === 'promoted') {
-                    await this.replyWithBugCard(event.messageId, {
-                        bugId,
-                        color: 'green',
-                        bugTitle: outcome.session.title,
-                        fields: [{ label: '会话状态', value: outcome.session.status }],
-                        bugLogDir: outcome.session.bugLogDir,
-                        markdown: `已将 Bug #${bugId} 锁定为 \`force\` 状态。`,
-                    });
-                    return;
-                }
-
-                if (outcome.action === 'reused') {
-                    await this.replyForReusedSession(event.messageId, outcome.session);
-                    return;
-                }
-
-                const summaryText =
-                    outcome.promptResult?.text ??
-                    outcome.session.summary ??
-                    '强制分析已完成。';
-                await this.replyWithBugCard(event.messageId, {
-                    bugId,
-                    color: 'green',
-                    bugTitle: outcome.session.title,
-                    fields: [{ label: '会话状态', value: outcome.session.status }],
-                    bugLogDir: outcome.session.bugLogDir,
-                    markdown: [
-                        summaryText,
-                        '',
-                        `> 会话已锁定为 \`force\` 状态：可直接发送 \`/${bugId} <问题>\` 对话，需显式发送 \`/${bugId} close\` 才会关闭。`,
-                    ].join('\n'),
+                    replyTarget,
                 });
             } catch (err) {
                 if (this.isAbortedError(err)) {
@@ -327,9 +287,32 @@ export class FeishuRouter {
                     bugTitle: latestSession?.title ?? session?.title,
                     markdown: `强制分析失败：${message}`,
                 });
+                return;
             } finally {
                 this.pendingOpenBugs.delete(bugId);
             }
+
+            if (outcome.action === 'promoted') {
+                this.recordFeishuBinding(event, bugId);
+                await this.replyWithBugCard(event.messageId, {
+                    bugId,
+                    color: 'green',
+                    bugTitle: outcome.session.title,
+                    fields: [{ label: '会话状态', value: outcome.session.status }],
+                    bugLogDir: outcome.session.bugLogDir,
+                    markdown: `已将 Bug #${bugId} 锁定为 \`force\` 状态。`,
+                });
+                return;
+            }
+
+            if (outcome.action === 'reused') {
+                this.recordFeishuBinding(event, bugId);
+                await this.replyForReusedSession(event.messageId, outcome.session);
+                return;
+            }
+
+            this.recordFeishuBinding(event, bugId);
+            await this.replyOpenCompletionCard(event.messageId, outcome, 'force');
         });
     }
 
@@ -417,20 +400,12 @@ export class FeishuRouter {
         }
 
         this.enqueueBackground(event, async () => {
+            const replyTarget = { messageId: event.messageId, chatId: event.chatId };
+            this.recordFeishuBinding(event, bugId);
+            let turn: PromptSessionResult;
             try {
-                const turn = await this.config.sessionManager.promptSession(bugId, prompt);
-                const replyBody =
-                    turn.promptResult.text.trim().length > 0
-                        ? turn.promptResult.text
-                        : '（Agent 本轮未返回文本内容）';
-
-                await this.replyWithBugCard(event.messageId, {
-                    bugId,
-                    color: 'blue',
-                    bugTitle: turn.session.title,
-                    fields: [{ label: '会话状态', value: turn.session.status }],
-                    bugLogDir: turn.session.bugLogDir,
-                    markdown: replyBody,
+                turn = await this.config.sessionManager.promptSession(bugId, prompt, {
+                    replyTarget,
                 });
             } catch (err) {
                 if (this.isAbortedError(err)) {
@@ -444,7 +419,81 @@ export class FeishuRouter {
                     bugTitle: session.title,
                     markdown: `对话执行失败：${message}`,
                 });
+                return;
             }
+
+            const stopReason = turn.promptResult.stopReason;
+            const isInterrupted = stopReason !== 'end_turn';
+            const rawText = turn.promptResult.text.trim();
+            const replyBody =
+                rawText.length > 0
+                    ? turn.promptResult.text
+                    : isInterrupted
+                      ? '（Agent 本轮中断前未输出正文）'
+                      : '（Agent 本轮未返回文本内容）';
+
+            const markdown = isInterrupted
+                ? [
+                      replyBody,
+                      '',
+                      `> ⚠️ 本轮对话未正常完成（\`stopReason=${stopReason}\`），可能是某条命令触发了只读权限限制。当前会话已保留，可直接发送 \`/${bugId} 请换用只读命令继续刚才的分析\` 接着执行。`,
+                  ].join('\n')
+                : replyBody;
+
+            await this.replyWithBugCard(event.messageId, {
+                bugId,
+                color: isInterrupted ? 'orange' : 'blue',
+                bugTitle: turn.session.title,
+                fields: [{ label: '会话状态', value: turn.session.status }],
+                bugLogDir: turn.session.bugLogDir,
+                markdown,
+            });
+        });
+    }
+
+    private async replyOpenCompletionCard(
+        messageId: string,
+        outcome: {
+            session: BugSessionRecord;
+            promptResult?: { text: string; stopReason: string } | undefined;
+        },
+        mode: 'normal' | 'force',
+    ): Promise<void> {
+        const bugId = outcome.session.bugId;
+        const stopReason = outcome.promptResult?.stopReason;
+        const isInterrupted = stopReason !== undefined && stopReason !== 'end_turn';
+        const rawText = outcome.promptResult?.text?.trim() ?? '';
+        const summaryText =
+            rawText.length > 0
+                ? outcome.promptResult!.text
+                : outcome.session.summary?.trim()
+                  ? outcome.session.summary
+                  : isInterrupted
+                    ? '（Agent 本轮中断前未输出正文）'
+                    : mode === 'force'
+                      ? '强制分析已完成。'
+                      : '初始分析已完成。';
+
+        const footerNote = isInterrupted
+            ? `> ⚠️ 本轮分析被中断（\`stopReason=${stopReason}\`），以上仅为中断前已生成的部分输出。现有工作区与上下文已保留，可直接发送 \`/${bugId} 请继续完成分析\` 接着往下查，或发送 \`/${bugId} close\` 后重跑。`
+            : mode === 'force'
+              ? `> 会话已锁定为 \`force\` 状态：可直接发送 \`/${bugId} <问题>\` 对话，需显式发送 \`/${bugId} close\` 才会关闭。`
+              : `> 后续可发送 \`/${bugId} <你的问题>\` 继续与 Agent 对话，或发送 \`/${bugId} force\` 锁定会话防止后台自动关闭。`;
+
+        const fields = [
+            { label: '会话状态', value: outcome.session.status },
+            ...(mode === 'normal' && outcome.session.zentaoStatus !== undefined
+                ? [{ label: '禅道状态', value: outcome.session.zentaoStatus }]
+                : []),
+        ];
+
+        await this.replyWithBugCard(messageId, {
+            bugId,
+            color: isInterrupted ? 'orange' : 'green',
+            bugTitle: outcome.session.title,
+            fields,
+            bugLogDir: outcome.session.bugLogDir,
+            markdown: [summaryText, '', footerNote].join('\n'),
         });
     }
 
@@ -537,6 +586,22 @@ export class FeishuRouter {
             }),
         });
         await this.config.notification.replyCard(messageId, card);
+    }
+
+    private recordFeishuBinding(event: MessageEvent, bugId: BugId): void {
+        if (!this.config.store.bindFeishuMessage) {
+            return;
+        }
+        try {
+            this.config.store.bindFeishuMessage({
+                messageId: event.messageId,
+                chatId: event.chatId,
+                chatType: event.chatType,
+                bugId,
+            });
+        } catch (err) {
+            log.debug(`Skipping Feishu binding update for bug ${bugId}: ${String(err)}`);
+        }
     }
 
     private isAbortedError(err: unknown): boolean {

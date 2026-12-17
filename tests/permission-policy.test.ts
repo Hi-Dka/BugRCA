@@ -4,7 +4,9 @@ import { PROTOCOL_VERSION, type RequestPermissionRequest } from '@agentclientpro
 import {
     PermissionPolicy,
     createReadOnlyExecutePermissionHandler,
+    isDefaultReadOnlyExecuteHandler,
     isSafeReadOnlyCommand,
+    type PermissionDecision,
 } from '../src/agent';
 
 function makePermissionRequest(
@@ -41,12 +43,45 @@ test('isSafeReadOnlyCommand allows safe read-only log inspection pipelines and b
     assert.equal(isSafeReadOnlyCommand("sed -n '100,200p' 20250618-000043.log"), true);
     assert.equal(isSafeReadOnlyCommand('find ./BugLog -name "*.log" | sort'), true);
     assert.equal(isSafeReadOnlyCommand('git -C ./repo log -n 10 --oneline'), true);
+    assert.equal(
+        isSafeReadOnlyCommand(
+            'cd /tmp/repo && grep -rn "_waitHWStatus_\\|waitHWStatus" a.h b 2>/dev/null; grep -rn "waitHWStatus" c --include=*.h | head -20',
+        ),
+        true,
+    );
+    assert.equal(isSafeReadOnlyCommand('grep -rn "foo" ./BugLog 2> /dev/null || true'), true);
+    assert.equal(isSafeReadOnlyCommand('grep -rn "foo" ./BugLog 2>&1 | head -n 10'), true);
+    assert.equal(isSafeReadOnlyCommand('rg "foo" ./src >/dev/null'), true);
+    assert.equal(
+        isSafeReadOnlyCommand(
+            'cd /tmp/logs && grep -nE "dab-module|broadcastradio" 20250618.log | awk -F: \'$0 ~ /00:0[01]:[0-9]/\' | sed -n \'1,80p\'',
+        ),
+        true,
+    );
+    assert.equal(
+        isSafeReadOnlyCommand(
+            "awk -F: '$0 ~ /openTuner|STATUS_ERROR/ && NR >= 10 { if ($3 > 100) print $1, $2 }' app.log",
+        ),
+        true,
+    );
 
     // Blocked mutating / unsafe commands
     assert.equal(isSafeReadOnlyCommand('rm -rf ./BugLog'), false);
     assert.equal(isSafeReadOnlyCommand('rg foo . && rm -rf /tmp/x'), false);
     assert.equal(isSafeReadOnlyCommand('rg foo .; id'), false);
+    assert.equal(isSafeReadOnlyCommand('rg foo . || rm -rf /tmp/x'), false);
     assert.equal(isSafeReadOnlyCommand('rg foo > out.txt'), false);
+    assert.equal(isSafeReadOnlyCommand('rg foo 2>/tmp/err.txt'), false);
+    assert.equal(isSafeReadOnlyCommand('rg foo >> /dev/null'), false);
+    assert.equal(isSafeReadOnlyCommand('rg foo 2>/dev/null2'), false);
+    assert.equal(isSafeReadOnlyCommand('2>/dev/null'), false);
+    assert.equal(isSafeReadOnlyCommand('awk \'BEGIN { system("rm -rf /") }\''), false);
+    assert.equal(isSafeReadOnlyCommand('awk \'{ print $0 > "/tmp/out.txt" }\' app.log'), false);
+    assert.equal(isSafeReadOnlyCommand('awk \'{ print $0 >> "/tmp/out.txt" }\' app.log'), false);
+    assert.equal(isSafeReadOnlyCommand('awk \'{ print $0 | "sh" }\' app.log'), false);
+    assert.equal(isSafeReadOnlyCommand('awk \'BEGIN { "id" | getline x }\''), false);
+    assert.equal(isSafeReadOnlyCommand("awk -i inplace '{ print }' app.log"), false);
+    assert.equal(isSafeReadOnlyCommand('awk -f evil.awk app.log'), false);
     assert.equal(isSafeReadOnlyCommand('echo $(touch /tmp/pwn)'), false);
     assert.equal(isSafeReadOnlyCommand('echo `id`'), false);
     assert.equal(isSafeReadOnlyCommand('rg --pre=evil foo .'), false);
@@ -78,4 +113,47 @@ test('createReadOnlyExecutePermissionHandler approves read-only execute calls an
         makePermissionRequest('edit', { filePath: 'README.md' }, 'Edit README.md'),
     );
     assert.deepEqual(deniedEdit, { outcome: { outcome: 'selected', optionId: 'reject' } });
+});
+
+test('createReadOnlyExecutePermissionHandler delegates non-whitelisted requests to fallback when provided', async () => {
+    const defaultHandler = createReadOnlyExecutePermissionHandler();
+    assert.equal(isDefaultReadOnlyExecuteHandler(defaultHandler), true);
+    assert.equal(isDefaultReadOnlyExecuteHandler(undefined), false);
+    assert.equal(isDefaultReadOnlyExecuteHandler(() => 'reject_once'), false);
+
+    const escalatedTitles: string[] = [];
+    const composedHandler = createReadOnlyExecutePermissionHandler(
+        async (context): Promise<PermissionDecision> => {
+            escalatedTitles.push(String(context.title ?? context.kind));
+            return 'allow_once';
+        },
+    );
+    assert.equal(isDefaultReadOnlyExecuteHandler(composedHandler), false);
+
+    const policy = new PermissionPolicy(undefined, composedHandler);
+
+    // Safe read-only execute skips fallback
+    const safeRes = await policy.evaluate(
+        makePermissionRequest('execute', { command: 'rg -n "openTuner" ./BugLog' }, 'Safe grep'),
+    );
+    assert.deepEqual(safeRes, { outcome: { outcome: 'selected', optionId: 'once' } });
+    assert.deepEqual(escalatedTitles, []);
+
+    // Non-whitelisted execute escalates to fallback
+    const loopRes = await policy.evaluate(
+        makePermissionRequest(
+            'execute',
+            { command: 'for f in *.log; do echo "$f"; done' },
+            'Shell loop',
+        ),
+    );
+    assert.deepEqual(loopRes, { outcome: { outcome: 'selected', optionId: 'once' } });
+    assert.deepEqual(escalatedTitles, ['Shell loop']);
+
+    // Non-execute request escalates to fallback
+    const editRes = await policy.evaluate(
+        makePermissionRequest('edit', { filePath: 'README.md' }, 'Edit README.md'),
+    );
+    assert.deepEqual(editRes, { outcome: { outcome: 'selected', optionId: 'once' } });
+    assert.deepEqual(escalatedTitles, ['Shell loop', 'Edit README.md']);
 });

@@ -107,6 +107,22 @@ export function validateBugRcaConfig(
         'feishu.maxCardMarkdownLength',
         configPath,
     );
+    const rawPermissionApproval = rawFeishu['permissionApproval'];
+    if (rawPermissionApproval !== undefined && !isRecord(rawPermissionApproval)) {
+        throw new ConfigError('feishu.permissionApproval must be an object when provided', configPath);
+    }
+    const permissionApprovalEnabled = rawPermissionApproval?.['enabled'];
+    if (
+        permissionApprovalEnabled !== undefined &&
+        typeof permissionApprovalEnabled !== 'boolean'
+    ) {
+        throw new ConfigError('feishu.permissionApproval.enabled must be a boolean', configPath);
+    }
+    const permissionApprovalTimeoutMs = assertOptionalPositiveNumber(
+        rawPermissionApproval?.['timeoutMs'],
+        'feishu.permissionApproval.timeoutMs',
+        configPath,
+    );
 
     const rawSession = raw['session'];
     if (!isRecord(rawSession)) {
@@ -174,6 +190,16 @@ export function validateBugRcaConfig(
         appId: feishuAppId,
         appSecret: feishuAppSecret,
         ...(maxCardMarkdownLength !== undefined && { maxCardMarkdownLength }),
+        ...(rawPermissionApproval !== undefined && {
+            permissionApproval: {
+                ...(permissionApprovalEnabled !== undefined && {
+                    enabled: permissionApprovalEnabled,
+                }),
+                ...(permissionApprovalTimeoutMs !== undefined && {
+                    timeoutMs: permissionApprovalTimeoutMs,
+                }),
+            },
+        }),
     };
 
     const sessionConfig: ResolvedBugRcaConfig['session'] = {

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { isRecord } from '../../utils';
 import { logger } from '../../utils/logger';
 import { type LarkManager } from '../client/LarkManager';
 import { type ReceiverTarget } from '../types/ReceiverTypes';
@@ -25,8 +27,93 @@ interface LarkMessageResponse {
         | undefined;
 }
 
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 150;
+
+const TRANSIENT_ERROR_CODES = new Set([
+    'ECONNRESET',
+    'ECONNABORTED',
+    'ETIMEDOUT',
+    'EPIPE',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+    'UND_ERR_SOCKET',
+]);
+
+const TRANSIENT_MESSAGE_PATTERN =
+    /socket hang up|econnreset|network error|tls|client network socket disconnected/i;
+
+export interface MessageRetryOptions {
+    maxRetries?: number | undefined;
+    retryDelayMs?: number | undefined;
+}
+
+function readErrorCode(err: unknown): string | undefined {
+    if (!isRecord(err)) {
+        return undefined;
+    }
+    const direct = err['code'];
+    if (typeof direct === 'string' && direct.length > 0) {
+        return direct;
+    }
+    const cause = err['cause'];
+    if (isRecord(cause) && typeof cause['code'] === 'string' && cause['code'].length > 0) {
+        return cause['code'];
+    }
+    return undefined;
+}
+
+function readHttpStatus(err: unknown): number | undefined {
+    if (!isRecord(err)) {
+        return undefined;
+    }
+    const response = err['response'];
+    if (!isRecord(response)) {
+        return undefined;
+    }
+    const status = response['status'];
+    return typeof status === 'number' && Number.isFinite(status) ? status : undefined;
+}
+
+function isTransientTransportError(err: unknown): boolean {
+    if (err instanceof NotificationError) {
+        return false;
+    }
+    const status = readHttpStatus(err);
+    if (status !== undefined && status < 500) {
+        return false;
+    }
+    const code = readErrorCode(err);
+    if (code !== undefined && TRANSIENT_ERROR_CODES.has(code)) {
+        return true;
+    }
+    if (status !== undefined && status >= 500) {
+        return true;
+    }
+    const message = err instanceof Error ? err.message : isRecord(err) ? String(err['message'] ?? '') : String(err);
+    return TRANSIENT_MESSAGE_PATTERN.test(message);
+}
+
+function sleep(ms: number): Promise<void> {
+    if (ms <= 0) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
+
 export class MessageApi {
-    constructor(private readonly larkManager: LarkManager) {}
+    private readonly maxRetries: number;
+    private readonly retryDelayMs: number;
+
+    constructor(
+        private readonly larkManager: LarkManager,
+        retryOptions?: MessageRetryOptions,
+    ) {
+        this.maxRetries = retryOptions?.maxRetries ?? DEFAULT_MAX_RETRIES;
+        this.retryDelayMs = retryOptions?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    }
 
     private resolveTarget(target?: ReceiverTarget): ReceiverTarget {
         if (target) {
@@ -88,6 +175,29 @@ export class MessageApi {
         return this.replyMessage(messageId, 'interactive', content, options?.uuid);
     }
 
+    async patchCard(
+        messageId: string,
+        card: FeishuCardPayload | Record<string, unknown> | string,
+    ): Promise<void> {
+        if (!messageId) {
+            throw new NotificationError('messageId must be provided to patchCard');
+        }
+        const content = typeof card === 'string' ? card : JSON.stringify(card);
+        const client = this.larkManager.getClient();
+        log.debug(`Patching interactive card for message_id: ${messageId}`);
+
+        await this.executeMessageRequest('patch card', randomUUID(), () =>
+            client.im.message.patch({
+                path: {
+                    message_id: messageId,
+                },
+                data: {
+                    content,
+                },
+            }),
+        );
+    }
+
     private async createMessage(
         target: ReceiverTarget,
         msgType: MessageType,
@@ -95,9 +205,10 @@ export class MessageApi {
         uuid?: string | undefined,
     ): Promise<SendMessageResult> {
         const client = this.larkManager.getClient();
+        const requestUuid = uuid ?? randomUUID();
         log.debug(`Sending ${msgType} message to ${target.type}:${target.id}`);
 
-        return this.executeMessageRequest('send message', () =>
+        return this.executeMessageRequest('send message', requestUuid, () =>
             client.im.message.create({
                 params: {
                     receive_id_type: target.type,
@@ -106,7 +217,7 @@ export class MessageApi {
                     receive_id: target.id,
                     msg_type: msgType,
                     content,
-                    ...(uuid !== undefined && { uuid }),
+                    uuid: requestUuid,
                 },
             }),
         );
@@ -119,9 +230,10 @@ export class MessageApi {
         uuid?: string | undefined,
     ): Promise<SendMessageResult> {
         const client = this.larkManager.getClient();
+        const requestUuid = uuid ?? randomUUID();
         log.debug(`Replying ${msgType} to message_id: ${messageId}`);
 
-        return this.executeMessageRequest('reply message', () =>
+        return this.executeMessageRequest('reply message', requestUuid, () =>
             client.im.message.reply({
                 path: {
                     message_id: messageId,
@@ -129,7 +241,7 @@ export class MessageApi {
                 data: {
                     msg_type: msgType,
                     content,
-                    ...(uuid !== undefined && { uuid }),
+                    uuid: requestUuid,
                 },
             }),
         );
@@ -137,33 +249,48 @@ export class MessageApi {
 
     private async executeMessageRequest(
         action: string,
+        requestUuid: string,
         send: () => Promise<LarkMessageResponse>,
     ): Promise<SendMessageResult> {
-        try {
-            const res = await send();
+        const maxAttempts = this.maxRetries + 1;
 
-            if (res.code !== 0 && res.code !== undefined) {
-                throw new NotificationError(
-                    res.msg || `Failed to ${action} (code ${res.code})`,
-                    res.code,
-                    res,
-                );
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                const res = await send();
+
+                if (res.code !== 0 && res.code !== undefined) {
+                    throw new NotificationError(
+                        res.msg || `Failed to ${action} (code ${res.code})`,
+                        res.code,
+                        res,
+                    );
+                }
+
+                const messageId = res.data?.message_id ?? '';
+                const chatId = res.data?.chat_id;
+                const createTime = res.data?.create_time;
+
+                log.info(`${action} succeeded, message_id: ${messageId}`);
+                return {
+                    messageId,
+                    ...(chatId !== undefined && { chatId }),
+                    ...(createTime !== undefined && { createTime }),
+                    raw: res,
+                };
+            } catch (err) {
+                if (attempt < maxAttempts && isTransientTransportError(err)) {
+                    const delayMs = this.retryDelayMs * attempt;
+                    log.warn(
+                        `Transient error during ${action} (attempt ${attempt}/${maxAttempts}, uuid=${requestUuid}): ${String(err)}; retrying in ${delayMs}ms`,
+                    );
+                    await sleep(delayMs);
+                    continue;
+                }
+                log.error(`Failed to ${action}: ${String(err)}`);
+                throw NotificationError.fromLarkError(err);
             }
-
-            const messageId = res.data?.message_id ?? '';
-            const chatId = res.data?.chat_id;
-            const createTime = res.data?.create_time;
-
-            log.info(`${action} succeeded, message_id: ${messageId}`);
-            return {
-                messageId,
-                ...(chatId !== undefined && { chatId }),
-                ...(createTime !== undefined && { createTime }),
-                raw: res,
-            };
-        } catch (err) {
-            log.error(`Failed to ${action}: ${String(err)}`);
-            throw NotificationError.fromLarkError(err);
         }
+
+        throw new NotificationError(`Failed to ${action}`);
     }
 }

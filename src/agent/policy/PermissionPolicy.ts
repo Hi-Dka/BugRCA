@@ -289,6 +289,50 @@ const FIND_UNSAFE_FLAGS = new Set([
 
 const SED_PRINT_SCRIPT_REGEX = /^\d+(?:,(?:\d+|\$))?p$/;
 
+function consumeSafeRedirection(
+    trimmed: string,
+    gtIndex: number,
+    hasToken: boolean,
+    currentToken: string,
+    tokenQuoted: boolean,
+): number | undefined {
+    // Reject append redirections (`>>`).
+    if (trimmed[gtIndex + 1] === '>') {
+        return undefined;
+    }
+
+    const isValidFdPrefix =
+        !hasToken ||
+        (!tokenQuoted &&
+            (currentToken === '1' || currentToken === '2' || currentToken === '&'));
+    if (!isValidFdPrefix) {
+        return undefined;
+    }
+
+    let cursor = gtIndex + 1;
+    if (!tokenQuoted && currentToken === '2' && trimmed.startsWith('&1', cursor)) {
+        const after = trimmed[cursor + 2];
+        if (after === undefined || /[\s;|&]/.test(after)) {
+            return cursor + 2;
+        }
+        return undefined;
+    }
+
+    while (cursor < trimmed.length && (trimmed[cursor] === ' ' || trimmed[cursor] === '\t')) {
+        cursor += 1;
+    }
+
+    if (!trimmed.startsWith('/dev/null', cursor)) {
+        return undefined;
+    }
+    const endCursor = cursor + '/dev/null'.length;
+    const after = trimmed[endCursor];
+    if (after === undefined || /[\s;|&]/.test(after)) {
+        return endCursor;
+    }
+    return undefined;
+}
+
 function splitSafeShellChain(command: string): string[][] | undefined {
     const trimmed = command.trim();
     if (trimmed.length === 0 || /[\r\n\0]/.test(trimmed)) {
@@ -299,6 +343,7 @@ function splitSafeShellChain(command: string): string[][] | undefined {
     let currentTokens: string[] = [];
     let currentToken = '';
     let hasToken = false;
+    let tokenQuoted = false;
     let quote: "'" | '"' | undefined;
     let escaped = false;
 
@@ -307,6 +352,7 @@ function splitSafeShellChain(command: string): string[][] | undefined {
             currentTokens.push(currentToken);
             currentToken = '';
             hasToken = false;
+            tokenQuoted = false;
         }
     };
 
@@ -338,6 +384,7 @@ function splitSafeShellChain(command: string): string[][] | undefined {
                 currentToken += ch;
             }
             hasToken = true;
+            tokenQuoted = true;
             continue;
         }
 
@@ -345,6 +392,7 @@ function splitSafeShellChain(command: string): string[][] | undefined {
             if (ch === '\\') {
                 escaped = true;
                 hasToken = true;
+                tokenQuoted = true;
                 continue;
             }
             if (ch === '`') {
@@ -359,25 +407,44 @@ function splitSafeShellChain(command: string): string[][] | undefined {
                 currentToken += ch;
             }
             hasToken = true;
+            tokenQuoted = true;
             continue;
         }
 
         if (ch === '\\') {
             escaped = true;
             hasToken = true;
+            tokenQuoted = true;
             continue;
         }
         if (ch === "'" || ch === '"') {
             quote = ch;
             hasToken = true;
+            tokenQuoted = true;
+            continue;
+        }
+
+        if (ch === '>') {
+            const nextCursor = consumeSafeRedirection(
+                trimmed,
+                i,
+                hasToken,
+                currentToken,
+                tokenQuoted,
+            );
+            if (nextCursor === undefined) {
+                return undefined;
+            }
+            currentToken = '';
+            hasToken = false;
+            tokenQuoted = false;
+            i = nextCursor - 1;
             continue;
         }
 
         if (
             ch === '`' ||
-            ch === ';' ||
             ch === '<' ||
-            ch === '>' ||
             ch === '(' ||
             ch === ')' ||
             ch === '{' ||
@@ -389,9 +456,20 @@ function splitSafeShellChain(command: string): string[][] | undefined {
             return undefined;
         }
 
+        if (ch === ';') {
+            if (!pushSegment()) {
+                return undefined;
+            }
+            continue;
+        }
+
         if (ch === '|') {
             if (next === '|') {
-                return undefined;
+                if (!pushSegment()) {
+                    return undefined;
+                }
+                i += 1;
+                continue;
             }
             if (!pushSegment()) {
                 return undefined;
@@ -492,6 +570,192 @@ function isAllowedSedCommand(args: readonly string[]): boolean {
     return hasQuietFlag && hasPrintScript;
 }
 
+const AWK_REGEX_PREFIX_CHARS = new Set([
+    '',
+    '(',
+    '{',
+    ';',
+    ',',
+    '~',
+    '!',
+    '=',
+    '&',
+    '|',
+    '?',
+    ':',
+    '[',
+]);
+
+function isSafeAwkScript(script: string): boolean {
+    let inPrintStatement = false;
+    let prevSigChar = '';
+
+    for (let i = 0; i < script.length; i++) {
+        const ch = script[i]!;
+        if (/\s/.test(ch)) {
+            continue;
+        }
+
+        if (ch === '"') {
+            i += 1;
+            let closed = false;
+            while (i < script.length) {
+                const c = script[i]!;
+                if (c === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c === '"') {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed) {
+                return false;
+            }
+            prevSigChar = '"';
+            continue;
+        }
+
+        if (ch === '/' && AWK_REGEX_PREFIX_CHARS.has(prevSigChar)) {
+            i += 1;
+            let closed = false;
+            while (i < script.length) {
+                const c = script[i]!;
+                if (c === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c === '/') {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed) {
+                return false;
+            }
+            prevSigChar = '/';
+            continue;
+        }
+
+        if (/[A-Za-z_]/.test(ch)) {
+            let end = i + 1;
+            while (end < script.length && /[A-Za-z0-9_]/.test(script[end]!)) {
+                end += 1;
+            }
+            const ident = script.slice(i, end);
+            if (ident === 'getline') {
+                return false;
+            }
+            if (ident === 'system') {
+                let lookahead = end;
+                while (lookahead < script.length && /\s/.test(script[lookahead]!)) {
+                    lookahead += 1;
+                }
+                if (script[lookahead] === '(') {
+                    return false;
+                }
+            }
+            if (ident === 'print' || ident === 'printf') {
+                inPrintStatement = true;
+            }
+            prevSigChar = script[end - 1]!;
+            i = end - 1;
+            continue;
+        }
+
+        if (ch === ';' || ch === '{' || ch === '}') {
+            inPrintStatement = false;
+            prevSigChar = ch;
+            continue;
+        }
+
+        const next = script[i + 1];
+        if (ch === '>') {
+            if (next === '>') {
+                return false;
+            }
+            if (next === '=') {
+                prevSigChar = '=';
+                i += 1;
+                continue;
+            }
+            if (inPrintStatement) {
+                return false;
+            }
+            prevSigChar = '>';
+            continue;
+        }
+
+        if (ch === '|') {
+            if (next === '|') {
+                prevSigChar = '|';
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+
+        prevSigChar = ch;
+    }
+
+    return true;
+}
+
+function isAllowedAwkCommand(args: readonly string[]): boolean {
+    let sawEndOfOptions = false;
+    let sawScript = false;
+
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (!sawEndOfOptions && !sawScript) {
+            if (arg === '--') {
+                sawEndOfOptions = true;
+                continue;
+            }
+            if (arg === '-F' || arg === '-v') {
+                if (args[i + 1] === undefined) {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if (
+                (arg.startsWith('-F') && arg.length > 2) ||
+                (arg.startsWith('-v') && arg.length > 2) ||
+                arg.startsWith('--field-separator=') ||
+                arg.startsWith('--assign=')
+            ) {
+                continue;
+            }
+            if (arg.startsWith('-') && arg !== '-') {
+                return false;
+            }
+            if (!isSafeAwkScript(arg)) {
+                return false;
+            }
+            sawScript = true;
+            continue;
+        }
+
+        if (!sawScript) {
+            if (!isSafeAwkScript(arg)) {
+                return false;
+            }
+            sawScript = true;
+            continue;
+        }
+
+        if (arg.startsWith('-') && arg !== '-') {
+            return false;
+        }
+    }
+
+    return sawScript;
+}
+
 function isAllowedSingleCommand(tokens: readonly string[]): boolean {
     const cmd = tokens[0];
     if (!cmd || cmd.includes('/')) {
@@ -501,6 +765,9 @@ function isAllowedSingleCommand(tokens: readonly string[]): boolean {
 
     if (UNCONDITIONAL_READONLY_COMMANDS.has(cmd)) {
         return true;
+    }
+    if (cmd === 'true') {
+        return args.length === 0;
     }
     if (cmd === 'cd') {
         return args.length <= 1 && (args[0] === undefined || !args[0].startsWith('-'));
@@ -531,6 +798,9 @@ function isAllowedSingleCommand(tokens: readonly string[]): boolean {
     if (cmd === 'sed') {
         return isAllowedSedCommand(args);
     }
+    if (cmd === 'awk') {
+        return isAllowedAwkCommand(args);
+    }
     if (cmd === 'git') {
         return isAllowedGitCommand(args);
     }
@@ -541,7 +811,8 @@ function isAllowedSingleCommand(tokens: readonly string[]): boolean {
 /**
  * Checks whether a shell command string consists solely of read-only inspection commands
  * (such as `rg`, `grep`, `ls`, `find`, `head`, `tail`, `cat`, `sed -n '<range>p'`, or
- * read-only `git` subcommands) chained via `|` or `&&`, without redirections, subshells,
+ * read-only `git` subcommands) chained via `|`, `||`, `&&`, or `;`, with optional safe
+ * `/dev/null` or `2>&1` redirections, and without file-writing redirections, subshells,
  * or command substitutions.
  */
 export function isSafeReadOnlyCommand(command: string): boolean {
@@ -572,14 +843,31 @@ function extractCommandText(context: PermissionRequestContext): string | undefin
     return undefined;
 }
 
+const DEFAULT_READONLY_EXECUTE_HANDLERS = new WeakSet<PermissionRequestHandler>();
+
+/**
+ * Checks whether `handler` was created by {@link createReadOnlyExecutePermissionHandler}
+ * without a custom fallback handler (so higher-level orchestrators can compose interactive approval).
+ */
+export function isDefaultReadOnlyExecuteHandler(
+    handler: PermissionRequestHandler | undefined,
+): boolean {
+    return handler !== undefined && DEFAULT_READONLY_EXECUTE_HANDLERS.has(handler);
+}
+
 /**
  * Builds a {@link PermissionRequestHandler} that approves safe read-only `execute` commands
- * (such as `rg`, `grep`, `ls`, `head`, `tail`, `cat`, `sed -n '<range>p'`) while rejecting
- * mutating shell commands and non-readonly tool categories (`edit`, `delete`, `fetch`, etc.).
+ * (such as `rg`, `grep`, `ls`, `head`, `tail`, `cat`, `sed -n '<range>p'`) while delegating
+ * non-whitelisted or non-execute requests to `fallback` (or rejecting with `'reject_once'` when omitted).
  */
-export function createReadOnlyExecutePermissionHandler(): PermissionRequestHandler {
-    return (context: PermissionRequestContext): PermissionDecision => {
+export function createReadOnlyExecutePermissionHandler(
+    fallback?: PermissionRequestHandler,
+): PermissionRequestHandler {
+    const handler: PermissionRequestHandler = (context: PermissionRequestContext) => {
         if (context.kind !== 'execute') {
+            if (fallback) {
+                return fallback(context);
+            }
             log.warn(
                 `Denied non-readonly tool call ${context.toolCallId} (kind=${String(context.kind ?? 'none')}, title=${String(context.title ?? '')})`,
             );
@@ -588,6 +876,9 @@ export function createReadOnlyExecutePermissionHandler(): PermissionRequestHandl
 
         const command = extractCommandText(context);
         if (!command || !isSafeReadOnlyCommand(command)) {
+            if (fallback) {
+                return fallback(context);
+            }
             log.warn(
                 `Denied unsafe or mutating execute command for ${context.toolCallId}: ${String(command ?? context.title ?? '(unknown)')}`,
             );
@@ -597,4 +888,9 @@ export function createReadOnlyExecutePermissionHandler(): PermissionRequestHandl
         log.debug(`Approved read-only execute command for ${context.toolCallId}: ${command}`);
         return 'allow_once';
     };
+
+    if (!fallback) {
+        DEFAULT_READONLY_EXECUTE_HANDLERS.add(handler);
+    }
+    return handler;
 }

@@ -24,6 +24,7 @@ import {
     type InitialPromptContext,
     type OpenSessionOptions,
     type OpenSessionResult,
+    type PermissionApprovalContext,
     type PromptSessionOptions,
     type PromptSessionResult,
     type SessionAgentClient,
@@ -123,7 +124,8 @@ function defaultInitialPrompt(ctx: InitialPromptContext): string {
         'Instructions:',
         '1. Read bug.md first to understand the bug summary, circulation actions, inline screenshots (./media/), and extracted log paths.',
         '2. For large logs (especially timestamped files under logcat/tmp/), DO NOT read entire log directories or giant files into context; pick only timestamped .log files around the fault time or filter with grep/rg.',
-        '3. Inspect relevant repository source code and summarize the root cause.',
+        '3. Prefer built-in read/grep/glob/list tools whenever possible. When using shell commands, run ONLY simple read-only commands (ls, grep, rg, head, tail, sed -n \'<start>,<end>p\', find, git log/show/diff/status/blame) joined by &&, ;, ||, or |. NEVER use for/while loops, subshells, $(), backticks, or output redirection to files (only 2>/dev/null and 2>&1 are permitted), otherwise the permission guard will reject the command and abort the turn.',
+        '4. Inspect relevant repository source code and summarize the root cause.',
     );
 
     return sections.join('\n');
@@ -151,7 +153,7 @@ interface ResolvedSessionConfig {
     agent: SessionConfig['agent'];
     zentao: SessionConfig['zentao'];
     store: BugSessionStore;
-    createAgentClient: (cwd: string) => SessionAgentClient;
+    createAgentClient: (cwd: string, approvalContext: PermissionApprovalContext) => SessionAgentClient;
     buildInitialPrompt: (ctx: InitialPromptContext) => string;
     buildFallbackPrompt: (ctx: FallbackPromptContext) => string;
     formatBranchName: (bugId: BugId) => string;
@@ -173,11 +175,20 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
         agent: config.agent,
         zentao: config.zentao,
         store: config.store,
-        createAgentClient: (cwd: string): SessionAgentClient => {
+        createAgentClient: (
+            cwd: string,
+            approvalContext: PermissionApprovalContext,
+        ): SessionAgentClient => {
+            const customPermissionHandler = config.createPermissionRequestHandler?.(approvalContext);
+            const effectiveAgentConfig =
+                customPermissionHandler !== undefined
+                    ? { ...config.agent, onPermissionRequest: customPermissionHandler }
+                    : config.agent;
+
             if (config.agentClientFactory) {
-                return config.agentClientFactory(cwd, config.agent);
+                return config.agentClientFactory(cwd, effectiveAgentConfig);
             }
-            return new AgentClient({ ...config.agent, cwd });
+            return new AgentClient({ ...effectiveAgentConfig, cwd });
         },
         buildInitialPrompt: config.buildInitialPrompt ?? defaultInitialPrompt,
         buildFallbackPrompt: config.buildFallbackPrompt ?? defaultFallbackPrompt,
@@ -384,7 +395,12 @@ export class SessionManager {
                     });
 
                     this.throwIfAborted(signal, bugId);
-                    client = this.config.createAgentClient(wtInfo.path);
+                    client = this.config.createAgentClient(wtInfo.path, {
+                        bugId,
+                        bugTitle: detail.bug.title,
+                        ...(options.replyTarget !== undefined && { replyTarget: options.replyTarget }),
+                        signal,
+                    });
                     await client.connect();
                     this.throwIfAborted(signal, bugId);
                     const acpSession = await client.newSession({ cwd: wtInfo.path });
@@ -540,7 +556,12 @@ export class SessionManager {
                 }
 
                 const worktreePath = session.worktreePath;
-                const client = this.config.createAgentClient(worktreePath);
+                const client = this.config.createAgentClient(worktreePath, {
+                    bugId,
+                    bugTitle: session.title,
+                    ...(options.replyTarget !== undefined && { replyTarget: options.replyTarget }),
+                    signal,
+                });
 
                 try {
                     await client.connect();
@@ -583,6 +604,15 @@ export class SessionManager {
                         ...(timeoutMs !== undefined && { timeoutMs }),
                         signal,
                     });
+                    if (promptResult.stopReason !== 'end_turn') {
+                        log.warn(
+                            `Prompt turn for bug ${bugId} finished with stopReason=${promptResult.stopReason}`,
+                        );
+                    } else {
+                        log.debug(
+                            `Prompt turn for bug ${bugId} finished (stopReason=end_turn, chars=${promptResult.text.length})`,
+                        );
+                    }
 
                     this.throwIfAborted(signal, bugId);
                     const nextSummary =
