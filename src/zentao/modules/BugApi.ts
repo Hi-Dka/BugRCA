@@ -11,9 +11,13 @@ export class BugApi {
         log.info('BugApi initialized');
     }
 
-    async getBugsByProductId(productId: ProductId): Promise<ZenTaoBugListItem[]> {
+    async getBugsByProductId(
+        productId: ProductId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugListItem[]> {
         const raw = await this.httpClient.get(`/products/${productId}/bugs`, {
             params: { browseType: 'assigntome' },
+            ...(options?.signal !== undefined && { signal: options.signal }),
         });
         const bugs = parseBugListData(parseEnvelope(raw));
         log.info(`Fetched ${bugs.length} bugs for product with ID ${productId}`);

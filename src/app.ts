@@ -57,7 +57,12 @@ export function createBugRcaApp(
     const store = new BugSessionStore(config.storage);
     const zentao = deps.createZenTaoClient
         ? deps.createZenTaoClient(config.zentao.baseUrl)
-        : new ZenTaoClient({ baseUrl: config.zentao.baseUrl });
+        : new ZenTaoClient({
+              baseUrl: config.zentao.baseUrl,
+              ...(config.zentao.productConcurrency !== undefined && {
+                  productConcurrency: config.zentao.productConcurrency,
+              }),
+          });
 
     const notification = deps.createNotificationClient
         ? deps.createNotificationClient(config.feishu)

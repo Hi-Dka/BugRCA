@@ -10,6 +10,7 @@ export interface RequestOptions {
     headers?: Record<string, string>;
     timeout?: number;
     auth?: boolean;
+    signal?: AbortSignal | undefined;
 }
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';

@@ -11,9 +11,10 @@ export class ProductApi {
         log.info('ProductApi initialized');
     }
 
-    async getProducts(): Promise<ZenTaoProduct[]> {
+    async getProducts(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoProduct[]> {
         const raw = await this.httpClient.get('/products', {
             params: { browseType: 'noclosed' },
+            ...(options?.signal !== undefined && { signal: options.signal }),
         });
         const products = parseProductListData(parseEnvelope(raw));
         log.info(`Fetched ${products.length} products`);

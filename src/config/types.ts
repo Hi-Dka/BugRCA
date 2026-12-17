@@ -10,6 +10,7 @@ export interface ZenTaoAppConfig {
     baseUrl: string;
     account: string;
     password: string;
+    productConcurrency?: number | undefined;
 }
 
 /**

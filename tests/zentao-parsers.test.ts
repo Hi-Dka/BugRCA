@@ -19,6 +19,7 @@ import {
 import { parseProductListData } from '../src/zentao/parsers/product';
 import { parseLoginData } from '../src/zentao/parsers/auth';
 import { HttpClient } from '../src/zentao/client/HttpClient';
+import { ZenTaoClient } from '../src/zentao/client/ZenTaoClient';
 import { BugApi } from '../src/zentao/modules/BugApi';
 
 test('branded ID constructors accept positive integers and reject invalid values', () => {
@@ -312,4 +313,112 @@ test('BugApi.getBugDetail issues a single GET request and returns validated deta
     assert.equal(getCalls, 1);
     assert.equal(detail.bug.id, 101);
     assert.deepEqual(detail.bug.files, {});
+});
+
+test('ZenTaoClient.getAllBugs defaults to concurrency 2, retries transient failures, and respects AbortSignal', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const product402Attempts = { count: 0 };
+        const productIds = [400, 401, 402, 403, 404, 405];
+
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes('/products?')) {
+                return new Response(
+                    JSON.stringify({
+                        status: 'success',
+                        products: productIds.map((id) => ({ id, name: `Product ${id}` })),
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+
+            const match = /\/products\/(\d+)\/bugs/.exec(url);
+            if (!match) {
+                throw new Error(`Unexpected URL: ${url}`);
+            }
+            const productId = Number(match[1]);
+            inFlight += 1;
+            if (inFlight > maxInFlight) {
+                maxInFlight = inFlight;
+            }
+            try {
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                if (init?.signal?.aborted) {
+                    const abortErr = new Error('The operation was aborted');
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
+                if (productId === 402) {
+                    product402Attempts.count += 1;
+                    if (product402Attempts.count === 1) {
+                        const netErr = new TypeError('fetch failed') as TypeError & {
+                            cause?: Error & { code?: string };
+                        };
+                        const cause = new Error('read ECONNRESET') as Error & { code?: string };
+                        cause.code = 'ECONNRESET';
+                        netErr.cause = cause;
+                        throw netErr;
+                    }
+                }
+                return new Response(
+                    JSON.stringify({
+                        status: 'success',
+                        bugs: [
+                            {
+                                id: productId * 10,
+                                title: `Bug on ${productId}`,
+                                status: 'active',
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            } finally {
+                inFlight -= 1;
+            }
+        }) as typeof fetch;
+
+        const client = new ZenTaoClient({ baseUrl: 'https://zentao.example.com' });
+        const bugs = await client.getAllBugs({ retryDelayMs: 5 });
+
+        assert.equal(maxInFlight, 2);
+        assert.equal(product402Attempts.count, 2);
+        assert.equal(bugs.length, productIds.length);
+        assert.deepEqual(
+            bugs.map((b) => Number(b.id)),
+            productIds.map((id) => id * 10),
+        );
+
+        // HttpClient surfaces fetch error cause instead of swallowing it into "fetch failed"
+        const rawHttp = new HttpClient({ baseUrl: 'https://zentao.example.com' });
+        globalThis.fetch = (async () => {
+            const netErr = new TypeError('fetch failed') as TypeError & {
+                cause?: Error & { code?: string };
+            };
+            const cause = new Error('read ECONNRESET') as Error & { code?: string };
+            cause.code = 'ECONNRESET';
+            netErr.cause = cause;
+            throw netErr;
+        }) as typeof fetch;
+        await assert.rejects(
+            () => rawHttp.get('/products/435/bugs'),
+            (err: unknown) =>
+                err instanceof ZenTaoError &&
+                err.message.includes('fetch failed') &&
+                err.message.includes('ECONNRESET'),
+        );
+
+        // AbortSignal cancels getAllBugs without retrying
+        const abortController = new AbortController();
+        abortController.abort();
+        await assert.rejects(
+            () => client.getAllBugs({ signal: abortController.signal }),
+            (err: unknown) => err instanceof ZenTaoError && /aborted/i.test(err.message),
+        );
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
 });

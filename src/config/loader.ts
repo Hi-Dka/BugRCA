@@ -91,6 +91,14 @@ export function validateBugRcaConfig(
         'zentao.password',
         configPath,
     );
+    const zentaoProductConcurrency = assertOptionalPositiveNumber(
+        rawZenTao['productConcurrency'],
+        'zentao.productConcurrency',
+        configPath,
+    );
+    if (zentaoProductConcurrency !== undefined && !Number.isInteger(zentaoProductConcurrency)) {
+        throw new ConfigError('zentao.productConcurrency must be a positive integer', configPath);
+    }
 
     const rawFeishu = raw['feishu'];
     if (!isRecord(rawFeishu)) {
@@ -236,6 +244,9 @@ export function validateBugRcaConfig(
             baseUrl: zentaoBaseUrl,
             account: zentaoAccount,
             password: zentaoPassword,
+            ...(zentaoProductConcurrency !== undefined && {
+                productConcurrency: zentaoProductConcurrency,
+            }),
         },
         feishu: feishuConfig,
         session: sessionConfig,

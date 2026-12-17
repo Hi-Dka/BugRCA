@@ -802,7 +802,9 @@ export class SessionManager {
     async syncWithZenTao(options: { signal?: AbortSignal | undefined } = {}): Promise<SyncResult> {
         let assignedList: ZenTaoBugListItem[];
         try {
-            assignedList = await this.config.zentao.getAllBugs();
+            assignedList = await this.config.zentao.getAllBugs(
+                options.signal !== undefined ? { signal: options.signal } : undefined,
+            );
         } catch (err) {
             throw SessionError.fromError(err, {
                 prefix: 'ZenTao diff-sync failed fetching assigned bugs',

@@ -138,15 +138,22 @@ export class HttpClient {
             log.info(`Request body: ${body}`);
         }
 
+        if (options?.signal?.aborted) {
+            throw new ZenTaoError('Request aborted');
+        }
+
         const timeoutMs = options?.timeout ?? this.timeout;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), timeoutMs);
+        const signal = options?.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal;
 
         try {
             const response = await fetch(url, {
                 method,
                 headers,
-                signal: controller.signal,
+                signal,
                 ...(body !== undefined && body !== null ? { body } : {}),
             });
 
@@ -160,11 +167,18 @@ export class HttpClient {
                 );
             }
 
+            log.info(`Request to ${url} completed`);
             return result;
         } catch (error) {
-            throw this.normalizeFetchError(error, controller.signal, undefined, timeoutMs);
+            const normalized = this.normalizeFetchError(
+                error,
+                controller.signal,
+                options?.signal,
+                timeoutMs,
+            );
+            log.warn(`Request to ${url} failed: ${normalized.message}`);
+            throw normalized;
         } finally {
-            log.info(`Request to ${url} completed`);
             clearTimeout(timeout);
         }
     }
@@ -204,6 +218,23 @@ export class HttpClient {
         if (externalSignal?.aborted) {
             return new ZenTaoError('Request aborted');
         }
-        return new ZenTaoError(error instanceof Error ? error.message : String(error));
+        if (error instanceof Error) {
+            const cause = (error as { cause?: unknown }).cause;
+            if (cause !== undefined) {
+                const causeCode = (cause as { code?: unknown }).code;
+                const causeMsg = cause instanceof Error ? cause.message : String(cause);
+                const detail =
+                    typeof causeCode === 'string' &&
+                    causeCode.length > 0 &&
+                    !causeMsg.includes(causeCode)
+                        ? `${causeCode}: ${causeMsg}`
+                        : causeMsg;
+                if (detail && detail !== error.message) {
+                    return new ZenTaoError(`${error.message} (${detail})`);
+                }
+            }
+            return new ZenTaoError(error.message);
+        }
+        return new ZenTaoError(String(error));
     }
 }

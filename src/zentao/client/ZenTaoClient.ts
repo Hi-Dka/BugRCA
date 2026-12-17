@@ -199,10 +199,124 @@ async function inspectAndPrepareStream(
     return () => toNodeReadable(body, buffer, remainingReader);
 }
 
+const DEFAULT_PRODUCT_CONCURRENCY = 2;
+const DEFAULT_PRODUCT_MAX_RETRIES = 2;
+const DEFAULT_PRODUCT_RETRY_DELAY_MS = 250;
+
+export interface GetAllBugsOptions {
+    signal?: AbortSignal | undefined;
+    concurrency?: number | undefined;
+    maxRetries?: number | undefined;
+    retryDelayMs?: number | undefined;
+}
+
+function validatePositiveInt(value: number, fieldName: string): number {
+    if (!Number.isInteger(value) || value <= 0) {
+        throw new ZenTaoError(`${fieldName} must be a positive integer`);
+    }
+    return value;
+}
+
+function isRetryableZenTaoError(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) {
+        return false;
+    }
+    if (!(error instanceof ZenTaoError)) {
+        return false;
+    }
+    if (error.message === 'Request aborted') {
+        return false;
+    }
+    if (error.code === undefined) {
+        return true;
+    }
+    return error.code === 429 || error.code >= 500;
+}
+
+async function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+        throw new ZenTaoError('Request aborted');
+    }
+    if (ms <= 0) {
+        return;
+    }
+    await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            reject(new ZenTaoError('Request aborted'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+async function runWithTransientRetry<T>(
+    operation: () => Promise<T>,
+    maxRetries: number,
+    baseDelayMs: number,
+    signal?: AbortSignal,
+    label?: string,
+): Promise<T> {
+    let attempt = 0;
+    while (true) {
+        if (signal?.aborted) {
+            throw new ZenTaoError('Request aborted');
+        }
+        try {
+            return await operation();
+        } catch (error) {
+            if (attempt >= maxRetries || !isRetryableZenTaoError(error, signal)) {
+                throw error;
+            }
+            attempt += 1;
+            const waitMs = baseDelayMs * attempt;
+            log.warn(
+                `Retrying ${label ?? 'ZenTao request'} (attempt ${attempt}/${maxRetries}) after transient error: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            await delayWithSignal(waitMs, signal);
+        }
+    }
+}
+
+async function mapWithConcurrency<T, R>(
+    items: readonly T[],
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+    if (items.length === 0) {
+        return [];
+    }
+    const results = new Array<R>(items.length);
+    const workerCount = Math.min(concurrency, items.length);
+    let nextIndex = 0;
+
+    const runWorker = async (): Promise<void> => {
+        while (true) {
+            if (signal?.aborted) {
+                throw new ZenTaoError('Request aborted');
+            }
+            const currentIndex = nextIndex;
+            nextIndex += 1;
+            if (currentIndex >= items.length) {
+                return;
+            }
+            results[currentIndex] = await worker(items[currentIndex]!, currentIndex);
+        }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    return results;
+}
+
 export class ZenTaoClient {
     private token: string | undefined = undefined;
 
     private readonly siteBaseUrl: URL;
+    private readonly productConcurrency: number;
     private readonly httpClient: HttpClient;
     private readonly authApi: AuthApi;
     private readonly productApi: ProductApi;
@@ -211,6 +325,10 @@ export class ZenTaoClient {
     constructor(config: ZenTaoConfig) {
         const { normalized, siteBaseUrl } = parseSiteBaseUrl(config.baseUrl);
         this.siteBaseUrl = siteBaseUrl;
+        this.productConcurrency =
+            config.productConcurrency !== undefined
+                ? validatePositiveInt(config.productConcurrency, 'productConcurrency')
+                : DEFAULT_PRODUCT_CONCURRENCY;
 
         this.httpClient = new HttpClient({
             baseUrl: `${normalized}/api.php/v2`,
@@ -230,18 +348,56 @@ export class ZenTaoClient {
         this.token = response;
     }
 
-    async getProducts(): Promise<ZenTaoProduct[]> {
-        return this.productApi.getProducts();
+    async getProducts(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoProduct[]> {
+        return this.productApi.getProducts(options);
     }
 
-    async getBugsByProductId(productId: ProductId): Promise<ZenTaoBugListItem[]> {
-        return this.bugApi.getBugsByProductId(productId);
+    async getBugsByProductId(
+        productId: ProductId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugListItem[]> {
+        return this.bugApi.getBugsByProductId(productId, options);
     }
 
-    async getAllBugs(): Promise<ZenTaoBugListItem[]> {
-        const products = await this.getProducts();
-        const bugLists = await Promise.all(
-            products.map((product) => this.bugApi.getBugsByProductId(product.id)),
+    async getAllBugs(options?: GetAllBugsOptions): Promise<ZenTaoBugListItem[]> {
+        const concurrency =
+            options?.concurrency !== undefined
+                ? validatePositiveInt(options.concurrency, 'concurrency')
+                : this.productConcurrency;
+        const maxRetries =
+            options?.maxRetries !== undefined && options.maxRetries >= 0
+                ? Math.floor(options.maxRetries)
+                : DEFAULT_PRODUCT_MAX_RETRIES;
+        const retryDelayMs =
+            options?.retryDelayMs !== undefined && options.retryDelayMs >= 0
+                ? options.retryDelayMs
+                : DEFAULT_PRODUCT_RETRY_DELAY_MS;
+        const signal = options?.signal;
+
+        const products = await runWithTransientRetry(
+            () => this.getProducts(signal !== undefined ? { signal } : undefined),
+            maxRetries,
+            retryDelayMs,
+            signal,
+            'getProducts',
+        );
+
+        const bugLists = await mapWithConcurrency(
+            products,
+            concurrency,
+            signal,
+            (product) =>
+                runWithTransientRetry(
+                    () =>
+                        this.bugApi.getBugsByProductId(
+                            product.id,
+                            signal !== undefined ? { signal } : undefined,
+                        ),
+                    maxRetries,
+                    retryDelayMs,
+                    signal,
+                    `product ${product.id} bugs`,
+                ),
         );
         return bugLists.flat();
     }

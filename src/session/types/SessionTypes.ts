@@ -88,7 +88,7 @@ export interface CreateFeishuBindingInput {
  * Minimal ZenTao client contract required by `SessionManager`.
  */
 export interface SessionZenTaoClient {
-    getAllBugs(): Promise<ZenTaoBugListItem[]>;
+    getAllBugs(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoBugListItem[]>;
     getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData>;
     downloadFile(
         url: string,
