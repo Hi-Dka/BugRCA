@@ -499,11 +499,22 @@ function convertTableBlockToBullets(headers: readonly string[], rows: readonly s
     return out;
 }
 
+function stripInlineBackticks(text: string): string {
+    return text
+        .replace(
+            /```([^\n]+?)```|``([^\n]+?)``|`([^`\n]+?)`/g,
+            (_match, triple?: string, double?: string, single?: string) =>
+                triple ?? double ?? single ?? '',
+        )
+        .replace(/`+/g, '');
+}
+
 /**
  * Converts standard Markdown into Feishu `lark_md`-friendly card markup:
  * - Transforms `#`/`##` headings into bold section titles (`**▸ ...**`) and `###`/`####` into `**• ...**`
  * - Converts Markdown tables into clean bullet lists (Feishu `lark_md` does not render GFM tables)
  * - Strips fenced code delimiters (` ``` `) and renders code/log blocks as quoted lines (`> ...`)
+ * - Strips inline backticks (`` ` `` / ` `` `) because Feishu cards render them literally
  */
 export function formatMarkdownForFeishuCard(markdown: string): string {
     const lines = markdown.replace(/\r\n/g, '\n').split('\n');
@@ -546,7 +557,7 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
             }
             const bullets = convertTableBlockToBullets(headers, tableRows);
             if (bullets.length > 0) {
-                out.push(...bullets);
+                out.push(...bullets.map(stripInlineBackticks));
                 i = rowIdx - 1;
                 continue;
             }
@@ -563,7 +574,7 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
         const headingMatch = ATX_HEADING_LINE_REGEX.exec(trimmed);
         if (headingMatch && headingMatch[1] && headingMatch[2]) {
             const level = headingMatch[1].length;
-            const title = headingMatch[2].replace(/#+$/, '').trim();
+            const title = stripInlineBackticks(headingMatch[2].replace(/#+$/, '').trim());
             if (level <= 2) {
                 if (out.length > 0 && out[out.length - 1] !== '') {
                     out.push('');
@@ -575,7 +586,7 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
             continue;
         }
 
-        out.push(line);
+        out.push(stripInlineBackticks(line));
     }
 
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();

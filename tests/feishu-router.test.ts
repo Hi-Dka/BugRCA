@@ -957,7 +957,9 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     assert.doesNotMatch(formattedFull, /\| :--- \|/);
     assert.match(formattedFull, /\*\*▸ 关键证据\*\*/);
     assert.match(formattedFull, /\*\*• 日志证据\*\*/);
-    assert.match(formattedFull, /\*\*`20250618-004404\.log`\*\*/);
+    assert.match(formattedFull, /\*\*20250618-004404\.log\*\*/);
+    assert.doesNotMatch(formattedFull, /`/);
+    assert.doesNotMatch(brief.summary, /`/);
     assert.match(formattedFull, /^> int ret = wait_first_cts\(\);$/m);
 
     // Structured report.md omits redundant "## 根因分析" wrapper and strips cleanly on reload
@@ -1192,5 +1194,110 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
     assert.equal(brief.collapsible, true);
     assert.match(brief.summary, /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/);
     assert.doesNotMatch(brief.summary, /免责长句/);
+    assert.doesNotMatch(brief.summary, /`/);
     assert.match(brief.summary, /展开查看/);
+});
+
+test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-no-backticks-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        // Format-error and truncated card templates contain no backticks
+        const formatErr = buildFormatErrorCard(() => new CardBuilder(), {
+            kind: 'invalid',
+            reason: 'missing_action',
+            bugId: toBugId(59301),
+        });
+        assert.doesNotMatch(JSON.stringify(formatErr.build()), /`/);
+        assert.doesNotMatch(
+            truncateCardMarkdown('a'.repeat(400), 120, '/tmp/BugLog/59301/run1').text,
+            /`/,
+        );
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            store,
+            zentao: {
+                getAllBugs: async () => [],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'Radio CTS Hang',
+                        status: 'active',
+                        steps: 'Steps',
+                        assignedTo: 'alice',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            },
+            agent: { provider: 'opencode' },
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-nobt-1',
+                    prompt: async () =>
+                        makePromptResult(
+                            'acp-nobt-1',
+                            '## 结论摘要\n`digital_module.cpp:169` 未检查 `open()` 返回值导致 `EBADF`。',
+                        ),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () =>
+                        makePromptResult(
+                            sessionId,
+                            '### `open()` 详情\n在 `digital_module.cpp:190` 会调用 ```close(mFd)``` 并返回 -1。\n\n```cpp\nclose(mFd);\n```',
+                        ),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentaoBaseUrl: 'https://zd.example.com',
+        });
+        router.start();
+
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_nobt_ana', text: '/59301 analysis' }),
+        );
+        await router.waitForIdle();
+
+        const openText = cardText(notification.repliesFor('m_nobt_ana')[1]!.payload);
+        assert.match(openText, /digital_module\.cpp:169/);
+        assert.doesNotMatch(openText, /`/);
+
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_nobt_q', text: '/59301 open 做了什么？' }),
+        );
+        await router.waitForIdle();
+
+        const qaText = cardText(notification.repliesFor('m_nobt_q')[0]!.payload);
+        assert.match(qaText, /digital_module\.cpp:190 会调用 close\(mFd\)/);
+        assert.doesNotMatch(qaText, /`/);
+
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_nobt_close', text: '/59301 close' }),
+        );
+        await router.waitForIdle();
+        const closeText = cardText(notification.repliesFor('m_nobt_close')[0]!.payload);
+        assert.doesNotMatch(closeText, /`/);
+        assert.doesNotMatch(closeText, /##\s/);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
 });

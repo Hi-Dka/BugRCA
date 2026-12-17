@@ -186,8 +186,7 @@ export class FeishuRouter {
             await this.replyClosedCard(
                 event.messageId,
                 session,
-                '该 Bug 会话已关闭，默认不重新开启分析。如需强行重新分析，请发送 `/' +
-                    `${bugId} force\`。`,
+                `该 Bug 会话已关闭，默认不重新开启分析。如需强行重新分析，请发送 /${bugId} force。`,
             );
             return;
         }
@@ -226,7 +225,7 @@ export class FeishuRouter {
                     bugId,
                     color: 'red',
                     bugTitle: latestSession?.title ?? session?.title,
-                    markdown: `分析失败：${message}\n\n可发送 \`/${bugId} analysis\` 重试，或发送 \`/${bugId} force\` 强制重新分析。`,
+                    markdown: `分析失败：${message}\n\n可发送 /${bugId} analysis 重试，或发送 /${bugId} force 强制重新分析。`,
                 });
                 return;
             } finally {
@@ -240,7 +239,7 @@ export class FeishuRouter {
                     color: 'grey',
                     bugTitle: detail.title,
                     fields: [{ label: '禅道状态', value: detail.status }],
-                    markdown: `该 Bug 在禅道中已处于 \`${detail.status}\` 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 \`/${bugId} force\`。`,
+                    markdown: `该 Bug 在禅道中已处于 ${detail.status} 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 /${bugId} force。`,
                 });
                 return;
             }
@@ -264,7 +263,7 @@ export class FeishuRouter {
                 bugId,
                 color: 'red',
                 bugTitle: session?.title,
-                markdown: `Bug #${bugId} 当前正在初始分析中，禁止执行 \`force\` 强制开启。请等待分析完成，或发送 \`/${bugId} close\` 强行中断。`,
+                markdown: `Bug #${bugId} 当前正在初始分析中，禁止执行 force 强制开启。请等待分析完成，或发送 /${bugId} close 强行中断。`,
             });
             return;
         }
@@ -276,7 +275,7 @@ export class FeishuRouter {
                 bugTitle: session.title,
                 fields: [{ label: '会话状态', value: 'force' }],
                 bugLogDir: session.bugLogDir,
-                markdown: `Bug #${bugId} 当前已处于 \`force\` 锁定状态，可直接发送 \`/${bugId} <问题>\` 对话；如需关闭请发送 \`/${bugId} close\`。`,
+                markdown: `Bug #${bugId} 当前已处于 force 锁定状态，可直接发送 /${bugId} <问题> 对话；如需关闭请发送 /${bugId} close。`,
             });
             return;
         }
@@ -292,7 +291,7 @@ export class FeishuRouter {
                     bugTitle: outcome.session.title,
                     fields: [{ label: '会话状态', value: outcome.session.status }],
                     bugLogDir: outcome.session.bugLogDir,
-                    markdown: `已将 Bug #${bugId} 原地锁定为 \`force\` 状态（保留现有工作区与 Agent 上下文）。后续不会因禅道状态变化自动关闭，需显式发送 \`/${bugId} close\` 才会关闭。`,
+                    markdown: `已将 Bug #${bugId} 原地锁定为 force 状态（保留现有工作区与 Agent 上下文）。后续不会因禅道状态变化自动关闭，需显式发送 /${bugId} close 才会关闭。`,
                 });
             } catch (err) {
                 const message = err instanceof Error ? err.message : String(err);
@@ -312,7 +311,7 @@ export class FeishuRouter {
                 bugId,
                 color: 'blue',
                 bugTitle: session?.title,
-                markdown: `已收到强制分析指令（\`force\`），正在绕过终态拦截并拉起分析，请稍候...`,
+                markdown: '已收到强制分析指令（force），正在绕过终态拦截并拉起分析，请稍候...',
             });
         } catch (err) {
             this.pendingOpenBugs.delete(bugId);
@@ -353,7 +352,7 @@ export class FeishuRouter {
                     bugTitle: outcome.session.title,
                     fields: [{ label: '会话状态', value: outcome.session.status }],
                     bugLogDir: outcome.session.bugLogDir,
-                    markdown: `已将 Bug #${bugId} 锁定为 \`force\` 状态。`,
+                    markdown: `已将 Bug #${bugId} 锁定为 force 状态。`,
                 });
                 return;
             }
@@ -377,7 +376,7 @@ export class FeishuRouter {
                 await this.replyClosedCard(
                     event.messageId,
                     result.session,
-                    `Bug #${bugId} 已处于 \`force_closed\` 状态，后台 Poller 不会自动拉起。如需重开请发送 \`/${bugId} force\`。`,
+                    `Bug #${bugId} 已处于 force_closed 状态，后台 Poller 不会自动拉起。如需重开请发送 /${bugId} force。`,
                 );
                 return;
             }
@@ -400,8 +399,8 @@ export class FeishuRouter {
         }
 
         const note = result.abortedInFlight
-            ? `已强行打断运行中的任务并强制关闭 Bug #${bugId} 会话（状态已置为 \`force_closed\`），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`
-            : `已强制关闭 Bug #${bugId} 会话（状态已置为 \`force_closed\`），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`;
+            ? `已强行打断运行中的任务并强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`
+            : `已强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`;
 
         await this.replyClosedCard(event.messageId, result.session, note);
     }
@@ -427,7 +426,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'orange',
-                markdown: `Bug #${bugId} 尚未开始分析，请先发送 \`/${bugId} analysis\`（或 \`/${bugId} force\`）。`,
+                markdown: `Bug #${bugId} 尚未开始分析，请先发送 /${bugId} analysis（或 /${bugId} force）。`,
             });
             return;
         }
@@ -436,7 +435,7 @@ export class FeishuRouter {
             await this.replyClosedCard(
                 event.messageId,
                 session,
-                `Bug #${bugId} 会话已关闭（当前状态：\`${session.status}\`），无法继续对话。如需重新分析请发送 \`/${bugId} force\`。`,
+                `Bug #${bugId} 会话已关闭（当前状态：${session.status}），无法继续对话。如需重新分析请发送 /${bugId} force。`,
             );
             return;
         }
@@ -447,7 +446,7 @@ export class FeishuRouter {
                 color: 'orange',
                 bugTitle: session.title,
                 fields: [{ label: '会话状态', value: 'failed' }],
-                markdown: `Bug #${bugId} 上次分析失败${session.errorMessage ? `（${session.errorMessage}）` : ''}，请先发送 \`/${bugId} analysis\` 重试或 \`/${bugId} force\` 强制重新分析。`,
+                markdown: `Bug #${bugId} 上次分析失败${session.errorMessage ? `（${session.errorMessage}）` : ''}，请先发送 /${bugId} analysis 重试或 /${bugId} force 强制重新分析。`,
             });
             return;
         }
@@ -833,7 +832,7 @@ export class FeishuRouter {
             bugId: info.bugId,
             color: 'red',
             bugTitle: info.title,
-            markdown: `后台自动分析失败：${info.errorMessage}\n\n可发送 \`/${info.bugId} analysis\` 重试，或发送 \`/${info.bugId} force\` 强制重新分析。`,
+            markdown: `后台自动分析失败：${info.errorMessage}\n\n可发送 /${info.bugId} analysis 重试，或发送 /${info.bugId} force 强制重新分析。`,
         });
         await this.sendProactiveBugCard(info.bugId, card);
     }
@@ -855,7 +854,7 @@ export class FeishuRouter {
                 { label: '会话状态', value: info.session.status },
                 { label: '禅道状态', value: info.zentaoStatus },
             ],
-            markdown: `后台同步检测到禅道状态已变更为 \`${info.zentaoStatus}\`${assigneeText}，已自动关闭 Bug #${info.session.bugId} 的分析会话并清理工作区。如需强制保留，可发送 \`/${info.session.bugId} force\`。`,
+            markdown: `后台同步检测到禅道状态已变更为 ${info.zentaoStatus}${assigneeText}，已自动关闭 Bug #${info.session.bugId} 的分析会话并清理工作区。如需强制保留，可发送 /${info.session.bugId} force。`,
         });
         await this.sendProactiveBugCard(info.session.bugId, card);
     }
@@ -932,7 +931,7 @@ export class FeishuRouter {
             maxMarkdownLength: this.maxCardMarkdownLength,
             markdown: snapshot.collapsible && !expanded
                 ? snapshot.briefMarkdown
-                : formatMarkdownForFeishuCard(snapshot.fullMarkdown) || snapshot.fullMarkdown,
+                : formatMarkdownForFeishuCard(snapshot.fullMarkdown) || snapshot.fullMarkdown.replace(/`+/g, ''),
             ...(snapshot.footerNote !== undefined && { footerNote: snapshot.footerNote }),
             ...(buttons.length > 0 && { buttons }),
         });
@@ -1026,7 +1025,10 @@ export class FeishuRouter {
 
         const parts = [note];
         if (session.summary && session.summary.trim().length > 0) {
-            parts.push('', '**历史摘要：**', session.summary);
+            const formattedSummary =
+                formatMarkdownForFeishuCard(normalizeRcaReportMarkdown(session.summary) || session.summary) ||
+                session.summary.replace(/`+/g, '');
+            parts.push('', '**历史摘要：**', formattedSummary);
         }
 
         await this.replyWithBugCard(messageId, {
@@ -1051,7 +1053,7 @@ export class FeishuRouter {
             await this.replyClosedCard(
                 messageId,
                 session,
-                `Bug #${session.bugId} 已处于 \`${session.status}\` 状态。`,
+                `Bug #${session.bugId} 已处于 ${session.status} 状态。`,
             );
             return;
         }
@@ -1059,7 +1061,7 @@ export class FeishuRouter {
             bugId: session.bugId,
             color: 'blue',
             bugTitle: session.title,
-            markdown: `Bug #${session.bugId} 当前状态为 \`${session.status}\`，请稍候。`,
+            markdown: `Bug #${session.bugId} 当前状态为 ${session.status}，请稍候。`,
         });
     }
 

@@ -522,8 +522,8 @@ export class FeishuPermissionCoordinator {
                 : '请求执行未命中白名单的命令：';
         }
         return snapshot.toolLabel
-            ? `请求执行 \`${snapshot.toolKind}\` 操作（${snapshot.toolLabel}）：`
-            : `请求执行 \`${snapshot.toolKind}\` 操作：`;
+            ? `请求执行 ${snapshot.toolKind} 操作（${snapshot.toolLabel}）：`
+            : `请求执行 ${snapshot.toolKind} 操作：`;
     }
 
     private buildPendingCard(snapshot: CardRenderSnapshot, requestId: string): CardBuilder {

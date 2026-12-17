@@ -96,8 +96,8 @@ export function truncateCardMarkdown(
 
     const suffix =
         bugLogDir !== undefined && bugLogDir.trim().length > 0
-            ? `\n\n...\n\n*内容过长已截断，完整内容请查看本地 BugLog 目录：\`${bugLogDir}\`*`
-            : '\n\n...\n\n*内容过长已截断，完整内容请查看本地 BugLog 目录。*';
+            ? `\n\n...\n\n内容过长已截断，完整内容请查看本地 BugLog 目录：${bugLogDir}`
+            : '\n\n...\n\n内容过长已截断，完整内容请查看本地 BugLog 目录。';
 
     if (normalizedLimit <= suffix.length) {
         return {
@@ -205,14 +205,17 @@ export function buildBriefReportSummary(text: string): {
     const formattedPreview = formatMarkdownForFeishuCard(previewMarkdown);
     if (!collapsible) {
         return {
-            summary: formattedPreview || text,
+            summary: formattedPreview || formatMarkdownForFeishuCard(text) || text.replace(/`+/g, ''),
             collapsible: false,
         };
     }
 
-    const head = formattedPreview || previewMarkdown.trimEnd();
+    const head =
+        formattedPreview ||
+        formatMarkdownForFeishuCard(previewMarkdown.trimEnd()) ||
+        previewMarkdown.trimEnd().replace(/`+/g, '');
     return {
-        summary: `${head}\n\n*（完整报告共 ${totalChars} 字，点击下方按钮展开查看）*`,
+        summary: `${head}\n\n（完整报告共 ${totalChars} 字，点击下方按钮展开查看）`,
         collapsible: true,
     };
 }
@@ -232,20 +235,20 @@ export function buildFormatErrorCard(
             ...(bugUrl !== undefined && { bugUrl }),
             markdown: [
                 '请在 Bug 编号后补充操作指令或对话内容：',
-                `- \`/${invalid.bugId} analysis\`：检查状态并开始分析`,
-                `- \`/${invalid.bugId} force\`：强制开启或锁定会话`,
-                `- \`/${invalid.bugId} close\`：强制中断并关闭会话`,
-                `- \`/${invalid.bugId} <你的问题>\`：与 Agent 继续对话`,
+                `- /${invalid.bugId} analysis：检查状态并开始分析`,
+                `- /${invalid.bugId} force：强制开启或锁定会话`,
+                `- /${invalid.bugId} close：强制中断并关闭会话`,
+                `- /${invalid.bugId} <你的问题>：与 Agent 继续对话`,
             ].join('\n'),
         });
     }
 
     const headline =
         invalid.reason === 'non_text'
-            ? '当前仅支持文本消息，请在消息开头添加 `/<bugId>`。'
+            ? '当前仅支持文本消息，请在消息开头添加 /<bugId>。'
             : invalid.reason === 'invalid_bug_id'
-              ? 'Bug 编号必须为正整数，请以 `/<bugId>` 开头。'
-              : '指令格式错误：所有发送给 BugRCA 的消息都必须以 `/<bugId>` 开头。';
+              ? 'Bug 编号必须为正整数，请以 /<bugId> 开头。'
+              : '指令格式错误：所有发送给 BugRCA 的消息都必须以 /<bugId> 开头。';
 
     return createCard()
         .setTitle('指令格式错误', 'orange')
@@ -254,10 +257,10 @@ export function buildFormatErrorCard(
                 headline,
                 '',
                 '可用示例：',
-                '- `/59888 analysis`：检查状态并开始分析',
-                '- `/59888 force`：强制开启或锁定会话',
-                '- `/59888 close`：强制中断并关闭会话',
-                '- `/59888 这里为什么为空？`：与 Agent 对话',
+                '- /59888 analysis：检查状态并开始分析',
+                '- /59888 force：强制开启或锁定会话',
+                '- /59888 close：强制中断并关闭会话',
+                '- /59888 这里为什么为空？：与 Agent 对话',
             ].join('\n'),
         );
 }
