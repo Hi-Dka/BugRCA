@@ -1,0 +1,208 @@
+import { type ResolvedBugRcaConfig } from './config';
+import { NotificationClient } from './notification';
+import { BugSessionStore, FeishuRouter, SessionManager } from './session';
+import { logger } from './utils';
+import { ZenTaoClient } from './zentao';
+
+const log = logger.tag('BugRcaApp');
+
+export type BugRcaAppZenTao = Pick<
+    ZenTaoClient,
+    'login' | 'getAllBugs' | 'getBugDetail' | 'downloadFile'
+>;
+
+export type BugRcaAppNotification = Pick<
+    NotificationClient,
+    'onMessage' | 'replyCard' | 'createCard' | 'start' | 'stop'
+>;
+
+export interface BugRcaAppDeps {
+    createZenTaoClient?: ((baseUrl: string) => BugRcaAppZenTao) | undefined;
+    createNotificationClient?:
+        | ((config: ResolvedBugRcaConfig['feishu']) => BugRcaAppNotification)
+        | undefined;
+    agentClientFactory?: ConstructorParameters<typeof SessionManager>[0]['agentClientFactory'];
+}
+
+export interface BugRcaApp {
+    readonly config: ResolvedBugRcaConfig;
+    readonly store: BugSessionStore;
+    readonly zentao: BugRcaAppZenTao;
+    readonly sessionManager: SessionManager;
+    readonly notification: BugRcaAppNotification;
+    readonly router: FeishuRouter;
+    start(): Promise<void>;
+    stop(): Promise<void>;
+}
+
+/**
+ * Assembles the BugRCA runtime graph (`BugSessionStore`, `ZenTaoClient`, `SessionManager`,
+ * `NotificationClient`, `FeishuRouter`, and optional background ZenTao poller) from a resolved
+ * configuration object.
+ */
+export function createBugRcaApp(
+    config: ResolvedBugRcaConfig,
+    deps: BugRcaAppDeps = {},
+): BugRcaApp {
+    const store = new BugSessionStore(config.storage);
+    const zentao = deps.createZenTaoClient
+        ? deps.createZenTaoClient(config.zentao.baseUrl)
+        : new ZenTaoClient({ baseUrl: config.zentao.baseUrl });
+
+    const sessionManager = new SessionManager({
+        repoPath: config.session.repoPath,
+        worktreeRootDir: config.session.worktreeRootDir,
+        workspaceFilePath: config.session.workspaceFilePath,
+        ...(config.session.startPoint !== undefined && { startPoint: config.session.startPoint }),
+        ...(config.session.promptTimeoutMs !== undefined && {
+            promptTimeoutMs: config.session.promptTimeoutMs,
+        }),
+        ...(config.session.formatBranchName !== undefined && {
+            formatBranchName: config.session.formatBranchName,
+        }),
+        ...(config.session.formatWorktreeDirName !== undefined && {
+            formatWorktreeDirName: config.session.formatWorktreeDirName,
+        }),
+        ...(config.session.buildInitialPrompt !== undefined && {
+            buildInitialPrompt: config.session.buildInitialPrompt,
+        }),
+        ...(config.session.buildFallbackPrompt !== undefined && {
+            buildFallbackPrompt: config.session.buildFallbackPrompt,
+        }),
+        agent: config.agent,
+        zentao,
+        store,
+        ...(deps.agentClientFactory !== undefined && {
+            agentClientFactory: deps.agentClientFactory,
+        }),
+    });
+
+    const notification = deps.createNotificationClient
+        ? deps.createNotificationClient(config.feishu)
+        : new NotificationClient(config.feishu);
+
+    const router = new FeishuRouter({
+        notification,
+        sessionManager,
+        store,
+        ...(config.feishu.maxCardMarkdownLength !== undefined && {
+            maxCardMarkdownLength: config.feishu.maxCardMarkdownLength,
+        }),
+    });
+
+    let started = false;
+    let stopping = false;
+    let stopPromise: Promise<void> | undefined;
+    let pollerTimer: ReturnType<typeof setTimeout> | undefined;
+    let pollerAbortController: AbortController | undefined;
+    let activePollerPromise: Promise<void> | undefined;
+
+    const scheduleNextPoll = (): void => {
+        if (stopping || !config.poller.enabled) {
+            return;
+        }
+        pollerTimer = setTimeout(() => {
+            pollerTimer = undefined;
+            void runPollCycle();
+        }, config.poller.intervalMs);
+    };
+
+    const runPollCycle = async (): Promise<void> => {
+        if (stopping || !config.poller.enabled) {
+            return;
+        }
+        const controller = new AbortController();
+        pollerAbortController = controller;
+
+        const executeCycle = async (): Promise<void> => {
+            try {
+                const res = await sessionManager.syncWithZenTao({ signal: controller.signal });
+                log.info(
+                    `ZenTao sync complete: opened=${res.opened.length}, reopened=${res.reopened.length}, closed=${res.closed.length}, errors=${res.errors.length}`,
+                );
+            } catch (err) {
+                if (!controller.signal.aborted) {
+                    log.error(`ZenTao sync failed: ${err instanceof Error ? err.message : String(err)}`);
+                }
+            } finally {
+                if (pollerAbortController === controller) {
+                    pollerAbortController = undefined;
+                }
+                if (activePollerPromise === cycle) {
+                    activePollerPromise = undefined;
+                }
+                scheduleNextPoll();
+            }
+        };
+
+        const cycle = executeCycle();
+        activePollerPromise = cycle;
+        await cycle;
+    };
+
+    return {
+        config,
+        store,
+        zentao,
+        sessionManager,
+        notification,
+        router,
+
+        async start(): Promise<void> {
+            if (started) {
+                return;
+            }
+            stopping = false;
+            log.info(`Logging into ZenTao at ${config.zentao.baseUrl}`);
+            await zentao.login(config.zentao.account, config.zentao.password);
+
+            router.start();
+            log.info('Starting Feishu WebSocket receiver');
+            await notification.start();
+
+            started = true;
+            if (config.poller.enabled) {
+                log.info(`Starting ZenTao poller (interval=${config.poller.intervalMs}ms)`);
+                void runPollCycle();
+            }
+            log.info('BugRCA app started');
+        },
+
+        async stop(): Promise<void> {
+            if (stopPromise) {
+                return stopPromise;
+            }
+            if (stopping) {
+                return;
+            }
+            stopping = true;
+
+            stopPromise = (async () => {
+                log.info('Stopping BugRCA app');
+
+                if (pollerTimer !== undefined) {
+                    clearTimeout(pollerTimer);
+                    pollerTimer = undefined;
+                }
+                pollerAbortController?.abort();
+
+                router.stop();
+                await Promise.allSettled([
+                    router.waitForIdle(),
+                    activePollerPromise ?? Promise.resolve(),
+                ]);
+
+                await notification.stop();
+                store.close();
+                started = false;
+                log.info('BugRCA app stopped');
+            })();
+
+            try {
+                await stopPromise;
+            } finally {
+                stopPromise = undefined;
+            }
+        },
+    };
+}

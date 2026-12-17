@@ -5,3 +5,9 @@ node_modules/
 .opencode/
 
 openspec/
+
+bugrca.config.ts
+
+data/
+
+radiohal/
