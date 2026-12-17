@@ -35,6 +35,8 @@ export interface CardActionEvent {
     userId?: string;
     /** Target message ID holding the card */
     messageId?: string;
+    /** Target chat ID holding the card */
+    chatId?: string;
     /** Custom key-value pairs assigned to the clicked button/action */
     actionValue?: Record<string, unknown>;
     /** Tag of the action element (e.g. 'button') */

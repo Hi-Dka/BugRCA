@@ -1,6 +1,9 @@
-import { type MessageEvent } from '../../notification';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { type CardActionEvent, type CardColorTheme, type MessageEvent } from '../../notification';
 import { logger } from '../../utils/logger';
-import { type BugId } from '../../zentao';
+import { type BugId, toBugId } from '../../zentao';
 import { SessionError } from '../errors/SessionError';
 import {
     type ActiveOpenSessionResult,
@@ -9,7 +12,10 @@ import {
     type PromptSessionResult,
 } from '../types/SessionTypes';
 import {
+    type BugCardButton,
+    type BugCardField,
     DEFAULT_MAX_CARD_MARKDOWN_LENGTH,
+    buildBriefReportSummary,
     buildBugCard,
     buildFormatErrorCard,
     buildZenTaoBugUrl,
@@ -19,15 +25,36 @@ import { type FeishuRouterConfig } from './types';
 
 const log = logger.tag('FeishuRouter');
 
+const REPORT_TOGGLE_ACTION_KIND = 'bugrca_report_toggle';
+const CONTINUE_ANALYSIS_ACTION_KIND = 'bugrca_continue';
+const MAX_CACHED_REPORTS = 200;
+
+interface ReportCardSnapshot {
+    reportId: string;
+    bugId: BugId;
+    bugTitle?: string | undefined;
+    color: CardColorTheme;
+    fields: readonly BugCardField[];
+    bugLogDir?: string | undefined;
+    fullMarkdown: string;
+    briefMarkdown: string;
+    collapsible: boolean;
+    footerNote?: string | undefined;
+    showContinueButton: boolean;
+}
+
 /**
  * Routes personal-assistant Feishu `p2p` `/<bugId>` commands and conversations to
  * {@link SessionManager} and replies with standardized `Bug #<bugId>` Markdown cards.
  */
 export class FeishuRouter {
     private readonly maxCardMarkdownLength: number;
-    private unsubscribe: (() => void) | undefined;
+    private unsubscribeMessage: (() => void) | undefined;
+    private unsubscribeCardAction: (() => void) | undefined;
     private readonly backgroundTasks = new Set<Promise<void>>();
     private readonly pendingOpenBugs = new Set<number>();
+    private readonly pendingContinueBugs = new Set<number>();
+    private readonly reportSnapshots = new Map<string, ReportCardSnapshot>();
 
     constructor(private readonly config: FeishuRouterConfig) {
         this.maxCardMarkdownLength =
@@ -35,24 +62,32 @@ export class FeishuRouter {
     }
 
     /**
-     * Subscribes to inbound Feishu messages on the configured notification adapter.
+     * Subscribes to inbound Feishu messages and report-card actions on the notification adapter.
      */
     start(): void {
-        if (this.unsubscribe) {
-            return;
+        if (!this.unsubscribeMessage) {
+            this.unsubscribeMessage = this.config.notification.onMessage(async (event) => {
+                await this.handleMessage(event);
+            });
         }
-        this.unsubscribe = this.config.notification.onMessage(async (event) => {
-            await this.handleMessage(event);
-        });
+        if (!this.unsubscribeCardAction && this.config.notification.onCardAction) {
+            this.unsubscribeCardAction = this.config.notification.onCardAction((event) =>
+                this.handleCardAction(event),
+            );
+        }
     }
 
     /**
-     * Unsubscribes from inbound Feishu messages.
+     * Unsubscribes from inbound Feishu messages and card actions.
      */
     stop(): void {
-        if (this.unsubscribe) {
-            this.unsubscribe();
-            this.unsubscribe = undefined;
+        if (this.unsubscribeMessage) {
+            this.unsubscribeMessage();
+            this.unsubscribeMessage = undefined;
+        }
+        if (this.unsubscribeCardAction) {
+            this.unsubscribeCardAction();
+            this.unsubscribeCardAction = undefined;
         }
     }
 
@@ -422,33 +457,256 @@ export class FeishuRouter {
                 return;
             }
 
-            const stopReason = turn.promptResult.stopReason;
-            const isInterrupted = stopReason !== 'end_turn';
-            const rawText = turn.promptResult.text.trim();
-            const replyBody =
-                rawText.length > 0
-                    ? turn.promptResult.text
-                    : isInterrupted
-                      ? '（Agent 本轮中断前未输出正文）'
-                      : '（Agent 本轮未返回文本内容）';
-
-            const markdown = isInterrupted
-                ? [
-                      replyBody,
-                      '',
-                      `> ⚠️ 本轮对话未正常完成（\`stopReason=${stopReason}\`），可能是某条命令触发了只读权限限制。当前会话已保留，可直接发送 \`/${bugId} 请换用只读命令继续刚才的分析\` 接着执行。`,
-                  ].join('\n')
-                : replyBody;
-
-            await this.replyWithBugCard(event.messageId, {
-                bugId,
-                color: isInterrupted ? 'orange' : 'blue',
-                bugTitle: turn.session.title,
-                fields: [{ label: '会话状态', value: turn.session.status }],
-                bugLogDir: turn.session.bugLogDir,
-                markdown,
-            });
+            await this.replyPromptTurnCard(event.messageId, turn);
         });
+    }
+
+    /**
+     * Handles interactive report-card actions (`bugrca_report_toggle` and `bugrca_continue`).
+     */
+    async handleCardAction(event: CardActionEvent): Promise<Record<string, unknown> | undefined> {
+        const value = event.actionValue;
+        if (!value) {
+            return undefined;
+        }
+
+        const kind = value['kind'];
+        if (kind === REPORT_TOGGLE_ACTION_KIND) {
+            return this.handleReportToggleAction(value);
+        }
+        if (kind === CONTINUE_ANALYSIS_ACTION_KIND) {
+            return this.handleContinueAction(event, value);
+        }
+
+        return undefined;
+    }
+
+    private async handleReportToggleAction(
+        value: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+        const reportId = typeof value['reportId'] === 'string' ? value['reportId'] : undefined;
+        const expanded = value['expanded'] === true;
+        const rawBugId = value['bugId'];
+
+        let snapshot = reportId ? this.reportSnapshots.get(reportId) : undefined;
+        if (!snapshot && typeof rawBugId === 'number') {
+            snapshot = await this.rebuildFallbackSnapshot(rawBugId, reportId);
+        }
+
+        if (!snapshot) {
+            return {
+                toast: {
+                    type: 'info',
+                    content: '该历史报告已过期，请查看本地 BugLog/report.md',
+                },
+            };
+        }
+
+        const card = this.renderReportCard(snapshot, expanded);
+        return {
+            card: {
+                type: 'raw',
+                data: card.build(),
+            },
+        };
+    }
+
+    private handleContinueAction(
+        event: CardActionEvent,
+        value: Record<string, unknown>,
+    ): Record<string, unknown> {
+        const rawBugId = value['bugId'];
+        if (typeof rawBugId !== 'number' || !Number.isInteger(rawBugId) || rawBugId <= 0) {
+            return {
+                toast: {
+                    type: 'warning',
+                    content: '无效的 Bug 编号',
+                },
+            };
+        }
+
+        const bugId = toBugId(rawBugId, 'bugId');
+        const session = this.config.store.getSession(bugId);
+        if (!session || (session.status !== 'active' && session.status !== 'force')) {
+            return {
+                toast: {
+                    type: 'warning',
+                    content: '当前会话状态不可继续，请发送指令重试',
+                },
+            };
+        }
+
+        if (this.pendingOpenBugs.has(bugId) || this.pendingContinueBugs.has(bugId)) {
+            return {
+                toast: {
+                    type: 'info',
+                    content: '正在继续分析中，请稍候...',
+                },
+            };
+        }
+
+        this.pendingContinueBugs.add(bugId);
+        const reportId = typeof value['reportId'] === 'string' ? value['reportId'] : undefined;
+        const snapshot = reportId ? this.reportSnapshots.get(reportId) : undefined;
+        let updatedCardData: Record<string, unknown> | undefined;
+        if (snapshot) {
+            const updatedSnapshot: ReportCardSnapshot = {
+                ...snapshot,
+                showContinueButton: false,
+                footerNote: '⏳ 正在后台继续分析，请稍候...',
+            };
+            this.saveReportSnapshot(updatedSnapshot);
+            updatedCardData = this.renderReportCard(
+                updatedSnapshot,
+                value['expanded'] === true,
+            ).build() as unknown as Record<string, unknown>;
+        }
+
+        const syntheticEvent: MessageEvent = {
+            messageId: event.messageId ?? `card_continue_${bugId}`,
+            chatId: event.chatId ?? this.resolveBindingChatId(bugId) ?? '',
+            chatType: 'p2p',
+            messageType: 'text',
+            content: '',
+            raw: event.raw,
+        };
+
+        this.enqueueBackground(syntheticEvent, async () => {
+            try {
+                const replyTarget = {
+                    ...(event.messageId !== undefined && { messageId: event.messageId }),
+                    ...(syntheticEvent.chatId.length > 0 && { chatId: syntheticEvent.chatId }),
+                };
+                const turn = await this.config.sessionManager.promptSession(
+                    bugId,
+                    '请接着刚才中断的地方继续完成分析，并直接输出完整根因结论。',
+                    { replyTarget },
+                );
+                await this.sendFollowUpCard(event.messageId, syntheticEvent.chatId, turn);
+            } catch (err) {
+                if (this.isAbortedError(err)) {
+                    log.info(`Continue analysis aborted for bug ${bugId}`);
+                    return;
+                }
+                const message = err instanceof Error ? err.message : String(err);
+                await this.sendCardWithFallback(event.messageId, syntheticEvent.chatId, {
+                    bugId,
+                    color: 'red',
+                    bugTitle: session.title,
+                    markdown: `继续分析失败：${message}`,
+                });
+            } finally {
+                this.pendingContinueBugs.delete(bugId);
+            }
+        });
+
+        return {
+            toast: {
+                type: 'info',
+                content: '已开始继续分析...',
+            },
+            ...(updatedCardData !== undefined && {
+                card: {
+                    type: 'raw',
+                    data: updatedCardData,
+                },
+            }),
+        };
+    }
+
+    private async replyPromptTurnCard(
+        messageId: string,
+        turn: PromptSessionResult,
+    ): Promise<void> {
+        const snapshot = this.buildPromptSnapshot(turn);
+        this.saveReportSnapshot(snapshot);
+        const card = this.renderReportCard(snapshot, false);
+        await this.config.notification.replyCard(messageId, card);
+    }
+
+    private async sendFollowUpCard(
+        messageId: string | undefined,
+        chatId: string,
+        turn: PromptSessionResult,
+    ): Promise<void> {
+        const snapshot = this.buildPromptSnapshot(turn);
+        this.saveReportSnapshot(snapshot);
+        const card = this.renderReportCard(snapshot, false);
+
+        if (messageId) {
+            try {
+                await this.config.notification.replyCard(messageId, card);
+                return;
+            } catch (err) {
+                if (!chatId || !this.config.notification.sendCard) {
+                    throw err;
+                }
+            }
+        }
+        if (chatId && this.config.notification.sendCard) {
+            await this.config.notification.sendCard({ type: 'chat_id', id: chatId }, card);
+        }
+    }
+
+    private async sendCardWithFallback(
+        messageId: string | undefined,
+        chatId: string,
+        options: Parameters<typeof buildBugCard>[1],
+    ): Promise<void> {
+        const bugUrl = options.bugUrl ?? this.resolveBugUrl(options.bugId);
+        const card = buildBugCard(() => this.config.notification.createCard(), {
+            ...options,
+            ...(bugUrl !== undefined && { bugUrl }),
+            ...(options.maxMarkdownLength === undefined && {
+                maxMarkdownLength: this.maxCardMarkdownLength,
+            }),
+        });
+
+        if (messageId) {
+            try {
+                await this.config.notification.replyCard(messageId, card);
+                return;
+            } catch (err) {
+                if (!chatId || !this.config.notification.sendCard) {
+                    throw err;
+                }
+            }
+        }
+        if (chatId && this.config.notification.sendCard) {
+            await this.config.notification.sendCard({ type: 'chat_id', id: chatId }, card);
+        }
+    }
+
+    private buildPromptSnapshot(turn: PromptSessionResult): ReportCardSnapshot {
+        const bugId = turn.session.bugId;
+        const stopReason = turn.promptResult.stopReason;
+        const isInterrupted = stopReason !== 'end_turn';
+        const rawText = turn.promptResult.text.trim();
+        const fullMarkdown =
+            rawText.length > 0
+                ? turn.promptResult.text
+                : isInterrupted
+                  ? '（本轮分析在输出正文前被中断）'
+                  : '（Agent 本轮未返回文本内容）';
+
+        const brief = buildBriefReportSummary(fullMarkdown);
+        const footerNote = isInterrupted
+            ? `⚠️ 本轮分析未完成（已中断），上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
+            : `可继续发送 /${bugId} <问题> 追问`;
+
+        return {
+            reportId: randomUUID(),
+            bugId,
+            bugTitle: turn.session.title,
+            color: isInterrupted ? 'orange' : 'blue',
+            fields: [{ label: '会话状态', value: turn.session.status }],
+            bugLogDir: turn.session.bugLogDir,
+            fullMarkdown,
+            briefMarkdown: brief.summary,
+            collapsible: brief.collapsible,
+            footerNote,
+            showContinueButton: isInterrupted,
+        };
     }
 
     private async replyOpenCompletionCard(
@@ -463,60 +721,193 @@ export class FeishuRouter {
         const stopReason = outcome.promptResult?.stopReason;
         const isInterrupted = stopReason !== undefined && stopReason !== 'end_turn';
         const rawText = outcome.promptResult?.text?.trim() ?? '';
-        const summaryText =
+        const fullMarkdown =
             rawText.length > 0
                 ? outcome.promptResult!.text
                 : outcome.session.summary?.trim()
                   ? outcome.session.summary
                   : isInterrupted
-                    ? '（Agent 本轮中断前未输出正文）'
+                    ? '（本轮分析在输出正文前被中断）'
                     : mode === 'force'
                       ? '强制分析已完成。'
                       : '初始分析已完成。';
 
+        const brief = buildBriefReportSummary(fullMarkdown);
         const footerNote = isInterrupted
-            ? `> ⚠️ 本轮分析被中断（\`stopReason=${stopReason}\`），以上仅为中断前已生成的部分输出。现有工作区与上下文已保留，可直接发送 \`/${bugId} 请继续完成分析\` 接着往下查，或发送 \`/${bugId} close\` 后重跑。`
+            ? `⚠️ 本轮分析未完成（已中断），上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
             : mode === 'force'
-              ? `> 会话已锁定为 \`force\` 状态：可直接发送 \`/${bugId} <问题>\` 对话，需显式发送 \`/${bugId} close\` 才会关闭。`
-              : `> 后续可发送 \`/${bugId} <你的问题>\` 继续与 Agent 对话，或发送 \`/${bugId} force\` 锁定会话防止后台自动关闭。`;
+              ? `会话已锁定（force）：可发送 /${bugId} <问题> 对话，发送 /${bugId} close 关闭`
+              : `报告已保存至 report.md · 可发送 /${bugId} <问题> 继续追问，或 /${bugId} force 锁定`;
 
-        const fields = [
+        const fields: BugCardField[] = [
             { label: '会话状态', value: outcome.session.status },
             ...(mode === 'normal' && outcome.session.zentaoStatus !== undefined
                 ? [{ label: '禅道状态', value: outcome.session.zentaoStatus }]
                 : []),
         ];
 
-        await this.replyWithBugCard(messageId, {
+        const snapshot: ReportCardSnapshot = {
+            reportId: randomUUID(),
             bugId,
-            color: isInterrupted ? 'orange' : 'green',
             bugTitle: outcome.session.title,
+            color: isInterrupted ? 'orange' : 'green',
             fields,
             bugLogDir: outcome.session.bugLogDir,
-            markdown: [summaryText, '', footerNote].join('\n'),
-        });
+            fullMarkdown,
+            briefMarkdown: brief.summary,
+            collapsible: brief.collapsible,
+            footerNote,
+            showContinueButton: isInterrupted,
+        };
+        this.saveReportSnapshot(snapshot);
+        await this.config.notification.replyCard(
+            messageId,
+            this.renderReportCard(snapshot, false),
+        );
     }
 
     private async replyAlreadyAnalyzedCard(
         messageId: string,
         session: BugSessionRecord,
     ): Promise<void> {
-        const fields = [{ label: '会话状态', value: session.status }];
         const summary = session.summary?.trim() || '（暂无分析摘要）';
-        await this.replyWithBugCard(messageId, {
+        const fullMarkdown = `Bug #${session.bugId} 已完成分析，无需重复分析。\n\n${summary}`;
+        const brief = buildBriefReportSummary(fullMarkdown);
+
+        const snapshot: ReportCardSnapshot = {
+            reportId: randomUUID(),
             bugId: session.bugId,
-            color: 'green',
             bugTitle: session.title,
-            fields,
+            color: 'green',
+            fields: [{ label: '会话状态', value: session.status }],
             bugLogDir: session.bugLogDir,
-            markdown: [
-                `Bug #${session.bugId} 已完成分析，无需重复分析。`,
-                '',
-                summary,
-                '',
-                `> 如需继续追问，请直接发送 \`/${session.bugId} <你的问题>\`。`,
-            ].join('\n'),
+            fullMarkdown,
+            briefMarkdown: brief.summary,
+            collapsible: brief.collapsible,
+            footerNote: `可继续发送 /${session.bugId} <问题> 追问`,
+            showContinueButton: false,
+        };
+        this.saveReportSnapshot(snapshot);
+        await this.config.notification.replyCard(
+            messageId,
+            this.renderReportCard(snapshot, false),
+        );
+    }
+
+    private renderReportCard(
+        snapshot: ReportCardSnapshot,
+        expanded: boolean,
+    ) {
+        const buttons: BugCardButton[] = [];
+        if (snapshot.collapsible) {
+            buttons.push({
+                text: expanded ? '🔼 收起详细报告' : '📖 展开详细报告',
+                type: 'default',
+                value: {
+                    kind: REPORT_TOGGLE_ACTION_KIND,
+                    reportId: snapshot.reportId,
+                    bugId: snapshot.bugId,
+                    expanded: !expanded,
+                },
+            });
+        }
+        if (snapshot.showContinueButton) {
+            buttons.push({
+                text: '▶️ 继续分析',
+                type: 'primary',
+                value: {
+                    kind: CONTINUE_ANALYSIS_ACTION_KIND,
+                    bugId: snapshot.bugId,
+                    reportId: snapshot.reportId,
+                    expanded,
+                },
+            });
+        }
+
+        const bugUrl = this.resolveBugUrl(snapshot.bugId);
+        return buildBugCard(() => this.config.notification.createCard(), {
+            bugId: snapshot.bugId,
+            color: snapshot.color,
+            bugTitle: snapshot.bugTitle,
+            ...(bugUrl !== undefined && { bugUrl }),
+            fields: snapshot.fields,
+            bugLogDir: snapshot.bugLogDir,
+            maxMarkdownLength: this.maxCardMarkdownLength,
+            markdown: snapshot.collapsible && !expanded
+                ? snapshot.briefMarkdown
+                : snapshot.fullMarkdown,
+            ...(snapshot.footerNote !== undefined && { footerNote: snapshot.footerNote }),
+            ...(buttons.length > 0 && { buttons }),
         });
+    }
+
+    private saveReportSnapshot(snapshot: ReportCardSnapshot): void {
+        if (this.reportSnapshots.has(snapshot.reportId)) {
+            this.reportSnapshots.delete(snapshot.reportId);
+        }
+        this.reportSnapshots.set(snapshot.reportId, snapshot);
+        while (this.reportSnapshots.size > MAX_CACHED_REPORTS) {
+            const oldestKey = this.reportSnapshots.keys().next().value;
+            if (oldestKey === undefined) {
+                break;
+            }
+            this.reportSnapshots.delete(oldestKey);
+        }
+    }
+
+    private async rebuildFallbackSnapshot(
+        rawBugId: number,
+        reportId?: string,
+    ): Promise<ReportCardSnapshot | undefined> {
+        if (!Number.isInteger(rawBugId) || rawBugId <= 0) {
+            return undefined;
+        }
+        const bugId = toBugId(rawBugId, 'bugId');
+        const session = this.config.store.getSession(bugId);
+        if (!session) {
+            return undefined;
+        }
+
+        let fullText = session.summary?.trim() ?? '';
+        if (session.bugLogDir) {
+            try {
+                const diskReport = await readFile(
+                    path.join(session.bugLogDir, 'report.md'),
+                    'utf8',
+                );
+                if (diskReport.trim().length > 0) {
+                    fullText = diskReport.trim();
+                }
+            } catch {
+                // Fall back to stored session summary when report.md is unavailable.
+            }
+        }
+        if (!fullText) {
+            return undefined;
+        }
+
+        const brief = buildBriefReportSummary(fullText);
+        const snapshot: ReportCardSnapshot = {
+            reportId: reportId ?? randomUUID(),
+            bugId: session.bugId,
+            bugTitle: session.title,
+            color: session.status === 'failed' ? 'red' : 'green',
+            fields: [{ label: '会话状态', value: session.status }],
+            bugLogDir: session.bugLogDir,
+            fullMarkdown: fullText,
+            briefMarkdown: brief.summary,
+            collapsible: brief.collapsible,
+            footerNote: `可继续发送 /${session.bugId} <问题> 追问`,
+            showContinueButton: false,
+        };
+        this.saveReportSnapshot(snapshot);
+        return snapshot;
+    }
+
+    private resolveBindingChatId(bugId: BugId): string | undefined {
+        const bindings = this.config.store.listFeishuBindingsByBugId?.(bugId) ?? [];
+        const latest = bindings[bindings.length - 1];
+        return latest?.chatId;
     }
 
     private async replyClosedCard(

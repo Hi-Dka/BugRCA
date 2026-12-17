@@ -79,9 +79,7 @@ function escapeMarkdownLinkLabel(text: string): string {
     return text.replace(/[\r\n]+/g, ' ').replace(/\[/g, '\\[').replace(/\]/g, '\\]').trim();
 }
 
-function sanitizeFencedCode(text: string): string {
-    return text.replace(/```/g, '``\u200b`');
-}
+const GENERIC_EXECUTE_LABELS = new Set(['shell', 'bash', 'sh', 'execute', 'exec']);
 
 function truncatePreview(text: string, maxChars: number = MAX_INPUT_PREVIEW_CHARS): string {
     if (text.length <= maxChars) {
@@ -97,7 +95,7 @@ function formatInputPreview(
     if (typeof raw === 'string' && raw.trim().length > 0) {
         return {
             lang: context.kind === 'execute' ? 'bash' : 'json',
-            content: sanitizeFencedCode(truncatePreview(raw.trim())),
+            content: truncatePreview(raw.trim()),
         };
     }
 
@@ -107,7 +105,7 @@ function formatInputPreview(
             if (typeof val === 'string' && val.trim().length > 0) {
                 return {
                     lang: 'bash',
-                    content: sanitizeFencedCode(truncatePreview(val.trim())),
+                    content: truncatePreview(val.trim()),
                 };
             }
         }
@@ -116,7 +114,7 @@ function formatInputPreview(
             if (serialized && serialized !== '{}') {
                 return {
                     lang: 'json',
-                    content: sanitizeFencedCode(truncatePreview(serialized)),
+                    content: truncatePreview(serialized),
                 };
             }
         } catch {
@@ -127,7 +125,7 @@ function formatInputPreview(
     if (typeof context.title === 'string' && context.title.trim().length > 0) {
         return {
             lang: context.kind === 'execute' ? 'bash' : 'json',
-            content: sanitizeFencedCode(truncatePreview(context.title.trim())),
+            content: truncatePreview(context.title.trim()),
         };
     }
 
@@ -138,20 +136,24 @@ function resolveToolLabel(
     context: PermissionRequestContext,
     inputPreview: { lang: 'bash' | 'json'; content: string } | undefined,
 ): string | undefined {
-    const name = context.name?.trim();
-    if (name && name.length > 0 && name !== inputPreview?.content) {
-        return name;
-    }
-
-    const title = context.title?.trim();
-    if (
-        title &&
-        title.length > 0 &&
-        title.length <= 60 &&
-        !title.includes('\n') &&
-        title !== inputPreview?.content
-    ) {
-        return title;
+    const candidates = [context.name?.trim(), context.title?.trim()];
+    for (const candidate of candidates) {
+        if (!candidate || candidate.length === 0) {
+            continue;
+        }
+        if (candidate.length > 60 || candidate.includes('\n')) {
+            continue;
+        }
+        if (candidate === inputPreview?.content) {
+            continue;
+        }
+        if (
+            context.kind === 'execute' &&
+            GENERIC_EXECUTE_LABELS.has(candidate.toLowerCase())
+        ) {
+            continue;
+        }
+        return candidate;
     }
 
     return undefined;
@@ -478,35 +480,35 @@ export class FeishuPermissionCoordinator {
             card.addMarkdown(`**${trimmedTitle}**`);
         }
 
-        const fields: Array<{ label: string; value: string }> = [
-            { label: '工具类型', value: snapshot.toolKind },
-        ];
-        if (snapshot.toolLabel) {
-            fields.push({ label: '工具名称', value: snapshot.toolLabel });
-        }
-        card.addFields(fields);
         card.addDivider();
 
         return card;
     }
 
+    private formatOperationSummary(snapshot: CardRenderSnapshot): string {
+        if (snapshot.toolKind === 'execute') {
+            return snapshot.toolLabel
+                ? `请求执行终端命令（${snapshot.toolLabel}）：`
+                : '请求执行未命中白名单的命令：';
+        }
+        return snapshot.toolLabel
+            ? `请求执行 \`${snapshot.toolKind}\` 操作（${snapshot.toolLabel}）：`
+            : `请求执行 \`${snapshot.toolKind}\` 操作：`;
+    }
+
     private buildPendingCard(snapshot: CardRenderSnapshot, requestId: string): CardBuilder {
         const card = this.createBaseCard(snapshot, 'orange');
-        const bodyParts = ['Agent 请求执行未命中只读白名单的操作，请确认是否放行：'];
+        card.addMarkdown(this.formatOperationSummary(snapshot));
 
         if (snapshot.inputPreview) {
-            bodyParts.push(
-                '',
-                `\`\`\`${snapshot.inputPreview.lang}\n${snapshot.inputPreview.content}\n\`\`\``,
-            );
+            card.addPlainText(snapshot.inputPreview.content);
         }
 
-        bodyParts.push(
-            '',
-            `> 请在 ${formatTimeoutLabel(this.approvalTimeoutMs)} 内点击下方按钮；超时或会话中止将自动拒绝。`,
+        card.addDivider();
+        card.addNote(
+            `请在 ${formatTimeoutLabel(this.approvalTimeoutMs)} 内点击下方按钮，超时或中止将自动拒绝。`,
+            'plain_text',
         );
-
-        card.addMarkdown(bodyParts.join('\n'));
         card.addButton('允许本次', {
             type: 'primary',
             value: {
@@ -542,16 +544,12 @@ export class FeishuPermissionCoordinator {
     private buildResolvedCard(snapshot: CardRenderSnapshot, reason: ResolutionReason): CardBuilder {
         const meta = resolutionMeta(reason);
         const card = this.createBaseCard(snapshot, meta.color);
-        const bodyParts = [meta.statusLine];
+        card.addMarkdown(`${meta.statusLine}\n${this.formatOperationSummary(snapshot)}`);
 
         if (snapshot.inputPreview) {
-            bodyParts.push(
-                '',
-                `\`\`\`${snapshot.inputPreview.lang}\n${snapshot.inputPreview.content}\n\`\`\``,
-            );
+            card.addPlainText(snapshot.inputPreview.content);
         }
 
-        card.addMarkdown(bodyParts.join('\n'));
         return card;
     }
 }

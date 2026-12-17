@@ -1,13 +1,23 @@
-import { type CardBuilder, type CardColorTheme } from '../../notification';
+import { type CardBuilder, type CardButtonType, type CardColorTheme } from '../../notification';
 import { type BugId } from '../../zentao';
 import { type ParsedFeishuCommand } from './types';
 
 export const DEFAULT_MAX_CARD_MARKDOWN_LENGTH = 12_000;
+export const REPORT_COLLAPSE_MIN_CHARS = 380;
+export const REPORT_COLLAPSE_MIN_LINES = 8;
+const BRIEF_REPORT_MAX_CHARS = 320;
+const BRIEF_REPORT_MAX_LINES = 6;
 
 export interface BugCardField {
     label: string;
     value: string;
     isShort?: boolean | undefined;
+}
+
+export interface BugCardButton {
+    text: string;
+    type?: CardButtonType | undefined;
+    value: Record<string, unknown>;
 }
 
 export interface BugCardOptions {
@@ -19,6 +29,8 @@ export interface BugCardOptions {
     fields?: readonly BugCardField[] | undefined;
     bugLogDir?: string | undefined;
     maxMarkdownLength?: number | undefined;
+    footerNote?: string | undefined;
+    buttons?: readonly BugCardButton[] | undefined;
 }
 
 export interface TruncatedTextResult {
@@ -75,8 +87,8 @@ export function truncateCardMarkdown(
 
     const suffix =
         bugLogDir !== undefined && bugLogDir.trim().length > 0
-            ? `\n\n...\n\n> 内容过长已截断，完整内容请查看本地 BugLog 目录：\`${bugLogDir}\``
-            : '\n\n...\n\n> 内容过长已截断，完整内容请查看本地 BugLog 目录。';
+            ? `\n\n...\n\n*内容过长已截断，完整内容请查看本地 BugLog 目录：\`${bugLogDir}\`*`
+            : '\n\n...\n\n*内容过长已截断，完整内容请查看本地 BugLog 目录。*';
 
     if (normalizedLimit <= suffix.length) {
         return {
@@ -139,7 +151,76 @@ export function buildBugCard(
     );
     card.addMarkdown(text);
 
+    if (options.footerNote && options.footerNote.trim().length > 0) {
+        card.addDivider();
+        card.addNote(options.footerNote.trim());
+    }
+
+    if (options.buttons && options.buttons.length > 0) {
+        for (const button of options.buttons) {
+            card.addButton(button.text, {
+                ...(button.type !== undefined && { type: button.type }),
+                value: button.value,
+            });
+        }
+    }
+
     return card;
+}
+
+/**
+ * Generates a concise preview for oversized RCA reports so cards can default to collapsed mode
+ * and expand on demand via an interactive button.
+ */
+export function buildBriefReportSummary(text: string): {
+    summary: string;
+    collapsible: boolean;
+} {
+    const trimmed = text.trim();
+    const lines = trimmed.split(/\r?\n/);
+    if (
+        trimmed.length <= REPORT_COLLAPSE_MIN_CHARS &&
+        lines.length <= REPORT_COLLAPSE_MIN_LINES
+    ) {
+        return { summary: text, collapsible: false };
+    }
+
+    const previewLines: string[] = [];
+    let totalChars = 0;
+
+    for (const line of lines) {
+        if (previewLines.length >= BRIEF_REPORT_MAX_LINES) {
+            break;
+        }
+        const nextLen = totalChars + (previewLines.length > 0 ? 1 : 0) + line.length;
+        if (nextLen > BRIEF_REPORT_MAX_CHARS) {
+            if (previewLines.length === 0) {
+                previewLines.push(
+                    `${sliceWithoutBrokenSurrogate(line, BRIEF_REPORT_MAX_CHARS).trimEnd()}...`,
+                );
+            }
+            break;
+        }
+        previewLines.push(line);
+        totalChars = nextLen;
+    }
+
+    // Avoid leaving an unclosed Markdown code fence inside the collapsed preview.
+    let fenceCount = 0;
+    for (const line of previewLines) {
+        if (/^\s*```/.test(line)) {
+            fenceCount += 1;
+        }
+    }
+    if (fenceCount % 2 === 1) {
+        previewLines.push('```');
+    }
+
+    const head = previewLines.join('\n').trimEnd();
+    return {
+        summary: `${head}\n\n*（完整报告共 ${trimmed.length} 字，点击下方按钮展开查看）*`,
+        collapsible: true,
+    };
 }
 
 /**

@@ -23,6 +23,22 @@ export interface CardMarkdownElement {
     };
 }
 
+export interface CardPlainTextElement {
+    tag: 'div';
+    text: {
+        tag: 'plain_text';
+        content: string;
+    };
+}
+
+export interface CardNoteElement {
+    tag: 'note';
+    elements: Array<{
+        tag: 'plain_text' | 'lark_md';
+        content: string;
+    }>;
+}
+
 export interface CardFieldsElement {
     tag: 'div';
     fields: Array<{
@@ -44,7 +60,12 @@ export interface CardActionGroupElement {
 }
 
 export type CardElement =
-    CardMarkdownElement | CardFieldsElement | CardDividerElement | CardActionGroupElement;
+    | CardMarkdownElement
+    | CardPlainTextElement
+    | CardFieldsElement
+    | CardDividerElement
+    | CardNoteElement
+    | CardActionGroupElement;
 
 export interface CardCustomElement {
     tag: string;

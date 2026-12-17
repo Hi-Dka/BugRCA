@@ -37,6 +37,32 @@ export class CardBuilder {
         return this;
     }
 
+    addPlainText(text: string): this {
+        this.flushActions();
+        this.elements.push({
+            tag: 'div',
+            text: {
+                tag: 'plain_text',
+                content: text,
+            },
+        });
+        return this;
+    }
+
+    addNote(text: string, format: 'lark_md' | 'plain_text' = 'lark_md'): this {
+        this.flushActions();
+        this.elements.push({
+            tag: 'note',
+            elements: [
+                {
+                    tag: format,
+                    content: text,
+                },
+            ],
+        });
+        return this;
+    }
+
     addField(label: string, value: string): this {
         return this.addMarkdown(`**${label}**\n${value}`);
     }

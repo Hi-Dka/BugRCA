@@ -210,12 +210,13 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
             'red',
         );
 
-        // 3. When title duplicates rawInput.command, omit redundant 工具名称 field
+        // 3. Approval card uses plain_text for raw command without code fences or redundant fields
         const dupCmd =
             'cd /tmp/very/long/worktree/path && grep -n "foo" 20250618.log | awk -F: \'$0 ~ /bar/\'';
         const dupPromise = handler(
             makePermissionContext({
                 toolCallId: 'tc-dup',
+                name: 'shell',
                 title: dupCmd,
                 rawInput: { command: dupCmd },
                 options: [
@@ -227,7 +228,11 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
         await new Promise((resolve) => setTimeout(resolve, 10));
         const dupCard = notification.sentCards[2]!;
         const dupSerialized = JSON.stringify(dupCard.payload);
+        assert.doesNotMatch(dupSerialized, /工具类型/);
         assert.doesNotMatch(dupSerialized, /工具名称/);
+        assert.doesNotMatch(dupSerialized, /```bash/);
+        assert.match(dupSerialized, /"tag":"plain_text"/);
+        assert.match(dupSerialized, /"tag":"note"/);
         const dupAllow = extractButtonValues(dupCard.payload).find(
             (b) => b['decision'] === 'allow_once',
         );

@@ -13,7 +13,12 @@ import {
     removeWorkspaceFolder,
 } from '../utils';
 import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem, toBugId } from '../zentao';
-import { linkBugLogToWorktree, prepareBugLogDirectory } from './bugLog';
+import {
+    appendBugReportFollowUp,
+    linkBugLogToWorktree,
+    prepareBugLogDirectory,
+    writeBugReportMarkdown,
+} from './bugLog';
 import { SessionError } from './errors/SessionError';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
@@ -433,6 +438,21 @@ export class SessionManager {
                     }
 
                     this.throwIfAborted(signal, bugId);
+                    if (promptResult.text.trim().length > 0) {
+                        await writeBugReportMarkdown({
+                            bugLogDir: persistentBugLogDir,
+                            bugId,
+                            title: detail.bug.title,
+                            reportText: promptResult.text,
+                            stopReason: promptResult.stopReason,
+                            createdAt: this.config.now(),
+                        }).catch((reportErr: unknown) => {
+                            log.warn(
+                                `Failed writing report.md for bug ${bugId} in ${persistentBugLogDir}: ${String(reportErr)}`,
+                            );
+                        });
+                    }
+
                     const activeSession = this.config.store.markActive(bugId, {
                         agentSessionId: acpSession.sessionId,
                         status: isForceMode ? 'force' : 'active',
@@ -615,6 +635,22 @@ export class SessionManager {
                     }
 
                     this.throwIfAborted(signal, bugId);
+                    if (session.bugLogDir && promptResult.text.trim().length > 0) {
+                        await appendBugReportFollowUp({
+                            bugLogDir: session.bugLogDir,
+                            bugId,
+                            title: session.title,
+                            prompt,
+                            answer: promptResult.text,
+                            stopReason: promptResult.stopReason,
+                            timestamp: this.config.now(),
+                        }).catch((reportErr: unknown) => {
+                            log.warn(
+                                `Failed appending report.md follow-up for bug ${bugId} in ${session.bugLogDir}: ${String(reportErr)}`,
+                            );
+                        });
+                    }
+
                     const nextSummary =
                         promptResult.text.trim().length > 0 ? promptResult.text : session.summary;
                     const updated = this.config.store.updateTurnResult(bugId, {

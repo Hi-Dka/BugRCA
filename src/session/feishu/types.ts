@@ -1,9 +1,12 @@
 import {
+    type CardActionHandler,
     type CardBuilder,
     type FeishuCardPayload,
     type MessageEvent,
     type MessageHandler,
+    type ReceiverTarget,
     type ReplyOptions,
+    type SendCardOptions,
     type SendMessageResult,
 } from '../../notification';
 import { type BugId } from '../../zentao';
@@ -24,11 +27,19 @@ import {
  */
 export interface FeishuNotificationAdapter {
     onMessage(handler: MessageHandler): () => void;
+    onCardAction?: ((handler: CardActionHandler) => () => void) | undefined;
     replyCard(
         messageId: string,
         card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
         options?: ReplyOptions,
     ): Promise<SendMessageResult>;
+    sendCard?:
+        | ((
+              target: ReceiverTarget | undefined,
+              card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+              options?: SendCardOptions,
+          ) => Promise<SendMessageResult>)
+        | undefined;
     createCard(): CardBuilder;
 }
 
@@ -38,6 +49,7 @@ export interface FeishuNotificationAdapter {
 export interface FeishuSessionStore {
     getSession(bugId: BugId | number): BugSessionRecord | undefined;
     bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
+    listFeishuBindingsByBugId?: ((bugId: BugId | number) => FeishuBindingRecord[]) | undefined;
 }
 
 /**

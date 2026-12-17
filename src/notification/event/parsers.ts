@@ -28,6 +28,7 @@ interface RawMessageEnvelope {
 
 interface RawCardContext {
     open_message_id?: string;
+    open_chat_id?: string;
 }
 
 interface RawCardOperator {
@@ -45,6 +46,7 @@ interface RawCardActionTrigger {
     operator?: RawCardOperator;
     action?: RawCardActionBlock;
     open_message_id?: string;
+    open_chat_id?: string;
     open_id?: string;
     user_id?: string;
 }
@@ -76,6 +78,7 @@ const parseRawMessageEnvelope = parseShape<RawMessageEnvelope>({
 
 const parseRawCardContext = parseShape<RawCardContext>({
     open_message_id: optional(parseString),
+    open_chat_id: optional(parseString),
 });
 
 const parseRawCardOperator = parseShape<RawCardOperator>({
@@ -105,6 +108,7 @@ const parseRawCardActionTrigger = parseShape<RawCardActionTrigger>({
     operator: optional(parseRawCardOperator),
     action: optional(parseRawCardActionBlock),
     open_message_id: optional(parseString),
+    open_chat_id: optional(parseString),
     open_id: optional(parseString),
     user_id: optional(parseString),
 });
@@ -172,12 +176,14 @@ export function parseMessageEvent(raw: unknown): MessageEvent {
 export function parseCardActionEvent(raw: unknown): CardActionEvent {
     const parsed = parseRawCardActionTrigger(raw, 'event');
     const messageId = parsed.context?.open_message_id ?? parsed.open_message_id;
+    const chatId = parsed.context?.open_chat_id ?? parsed.open_chat_id;
     const openId = parsed.operator?.open_id ?? parsed.open_id;
     const userId = parsed.operator?.user_id ?? parsed.user_id;
 
     return {
         raw,
         ...(messageId !== undefined && { messageId }),
+        ...(chatId !== undefined && { chatId }),
         ...(openId !== undefined && { openId }),
         ...(userId !== undefined && { userId }),
         ...(parsed.action?.value !== undefined && { actionValue: parsed.action.value }),

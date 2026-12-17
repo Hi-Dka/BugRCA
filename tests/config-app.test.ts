@@ -319,7 +319,7 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
         );
 
         let messageHandler: MessageHandler | undefined;
-        let cardActionHandler: CardActionHandler | undefined;
+        const cardActionHandlers = new Set<CardActionHandler>();
         const sentPermCards: Array<{ messageId: string; card: unknown }> = [];
 
         const mockNotification: BugRcaAppNotification = {
@@ -330,9 +330,9 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
                 };
             },
             onCardAction: (handler) => {
-                cardActionHandler = handler;
+                cardActionHandlers.add(handler);
                 return () => {
-                    cardActionHandler = undefined;
+                    cardActionHandlers.delete(handler);
                 };
             },
             replyCard: async (messageId, card) => {
@@ -402,15 +402,17 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
                         const serialized = JSON.stringify(sentPermCards[0]?.card);
                         const match = /"requestId":"([^"]+)"/.exec(serialized);
                         assert.ok(match?.[1]);
-                        await cardActionHandler!({
-                            actionTag: 'button',
-                            actionValue: {
-                                kind: 'bugrca_permission',
-                                requestId: match[1],
-                                decision: 'allow_once',
-                            },
-                            raw: {},
-                        });
+                        for (const handler of cardActionHandlers) {
+                            await handler({
+                                actionTag: 'button',
+                                actionValue: {
+                                    kind: 'bugrca_permission',
+                                    requestId: match[1],
+                                    decision: 'allow_once',
+                                },
+                                raw: {},
+                            });
+                        }
                         receivedDecision = await decisionPromise;
                         return {
                             sessionId: 'acp-perm-1',

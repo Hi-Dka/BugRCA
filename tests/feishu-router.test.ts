@@ -1,15 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import { type AgentCapabilities, type InitializeResponse, type PromptResult } from '../src/agent';
 import {
     CardBuilder,
+    type CardActionEvent,
+    type CardActionHandler,
     type FeishuCardPayload,
     type MessageEvent,
     type MessageHandler,
+    type ReceiverTarget,
     type SendMessageResult,
 } from '../src/notification';
 import { execGit, resolveRef } from '../src/utils';
@@ -164,6 +167,7 @@ interface RecordedReply {
 
 class FakeNotificationAdapter implements FeishuNotificationAdapter {
     private readonly handlers = new Set<MessageHandler>();
+    private readonly cardActionHandlers = new Set<CardActionHandler>();
     public readonly replies: RecordedReply[] = [];
     private seq = 0;
 
@@ -171,6 +175,13 @@ class FakeNotificationAdapter implements FeishuNotificationAdapter {
         this.handlers.add(handler);
         return () => {
             this.handlers.delete(handler);
+        };
+    }
+
+    onCardAction(handler: CardActionHandler): () => void {
+        this.cardActionHandlers.add(handler);
+        return () => {
+            this.cardActionHandlers.delete(handler);
         };
     }
 
@@ -193,10 +204,27 @@ class FakeNotificationAdapter implements FeishuNotificationAdapter {
         return { messageId: `om_reply_${++this.seq}` };
     }
 
+    async sendCard(
+        target: ReceiverTarget | undefined,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ): Promise<SendMessageResult> {
+        return this.replyCard(target ? `${target.type}:${target.id}` : 'default', card);
+    }
+
     async emit(event: MessageEvent): Promise<void> {
         for (const handler of this.handlers) {
             await handler(event);
         }
+    }
+
+    async emitCardAction(event: CardActionEvent): Promise<Record<string, unknown> | undefined> {
+        for (const handler of this.cardActionHandlers) {
+            const res = await handler(event);
+            if (res) {
+                return res;
+            }
+        }
+        return undefined;
     }
 
     repliesFor(messageId: string): RecordedReply[] {
@@ -611,7 +639,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
         router.start();
 
         try {
-            // 1. Cancelled stopReason renders orange warning card on both initial open and follow-up chat
+            // 1. Cancelled stopReason renders orange note + continue button on initial open and follow-up chat
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59101_ana', text: '/59101 analysis' }),
             );
@@ -620,7 +648,9 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             assert.equal(r59101.length, 2);
             assert.equal(r59101[1]?.payload.header?.template, 'orange');
             assert.match(cardText(r59101[1]!.payload), /Partial opening output/);
-            assert.match(cardText(r59101[1]!.payload), /stopReason=cancelled/);
+            assert.match(cardText(r59101[1]!.payload), /"tag":"note"/);
+            assert.match(cardText(r59101[1]!.payload), /继续分析/);
+            assert.doesNotMatch(cardText(r59101[1]!.payload), /stopReason=cancelled/);
 
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59101_chat', text: '/59101 continue' }),
@@ -629,8 +659,9 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             const chat59101 = notification.repliesFor('m_59101_chat');
             assert.equal(chat59101.length, 1);
             assert.equal(chat59101[0]?.payload.header?.template, 'orange');
-            assert.match(cardText(chat59101[0]!.payload), /中断前未输出正文/);
-            assert.match(cardText(chat59101[0]!.payload), /stopReason=cancelled/);
+            assert.match(cardText(chat59101[0]!.payload), /输出正文前被中断/);
+            assert.match(cardText(chat59101[0]!.payload), /继续分析/);
+            assert.doesNotMatch(cardText(chat59101[0]!.payload), /stopReason=cancelled/);
 
             // 2. Reply failure after openSession succeeds does NOT trigger a bogus red "分析失败" card
             await notification.emit(
@@ -640,6 +671,224 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             assert.equal(store.getSession(59102)?.status, 'active');
             assert.equal(notification.repliesFor('m_59102_ana').length, 1);
             assert.equal(backgroundErrors.length, 1);
+        } finally {
+            router.stop();
+        }
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+function extractCardButtons(
+    payload: FeishuCardPayload,
+): Array<{ text: string; value?: Record<string, unknown> }> {
+    const out: Array<{ text: string; value?: Record<string, unknown> }> = [];
+    for (const el of payload.elements) {
+        if (el.tag === 'action' && Array.isArray(el['actions'])) {
+            for (const act of el['actions'] as Array<{
+                text?: { content?: string };
+                value?: Record<string, unknown>;
+            }>) {
+                out.push({
+                    text: act.text?.content ?? '',
+                    ...(act.value !== undefined && { value: act.value }),
+                });
+            }
+        }
+    }
+    return out;
+}
+
+test('FeishuRouter persists report.md, supports expand/collapse report toggling, and continues interrupted turns on button click', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-toggle-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const longDetailedReport = [
+            '## 核心结论',
+            'SPI 总线超时导致收音机模块初始化失败。',
+            '',
+            '## 详细排查过程',
+            ...Array.from({ length: 12 }, (_, idx) => `${idx + 1}. 日志时间点 00:0${idx}: 检查 spi_bridge 状态异常细节`),
+            '',
+            '## 修复建议',
+            '调整 digital_module.cpp 初始化超时与重试顺序。',
+        ].join('\n');
+
+        let turnIndex = 0;
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Radio Bug ${bugId}`,
+                    status: 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-toggle-1',
+                    prompt: async () => ({
+                        sessionId: 'acp-toggle-1',
+                        stopReason: 'cancelled',
+                        text: 'Partial interrupted lead-in',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'cancelled' },
+                    }),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => {
+                        turnIndex += 1;
+                        return makePromptResult(
+                            sessionId,
+                            turnIndex === 1 ? longDetailedReport : 'Follow-up short answer',
+                        );
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentaoBaseUrl: 'https://zd.example.com',
+        });
+        router.start();
+
+        try {
+            // 1. Open interrupted session -> card includes "继续分析" button
+            await notification.emit(
+                makeMessageEvent({ messageId: 'm_59201_ana', text: '/59201 analysis' }),
+            );
+            await router.waitForIdle();
+
+            const openReplies = notification.repliesFor('m_59201_ana');
+            assert.equal(openReplies.length, 2);
+            const interruptedCard = openReplies[1]!.payload;
+            const continueBtn = extractCardButtons(interruptedCard).find((b) =>
+                b.text.includes('继续分析'),
+            );
+            assert.ok(continueBtn?.value);
+
+            // 2. Click "继续分析" -> updates card & runs follow-up turn producing long report (collapsed by default)
+            const continueResp = await notification.emitCardAction({
+                messageId: 'om_reply_open_2',
+                chatId: 'oc_p2p_1',
+                actionTag: 'button',
+                actionValue: continueBtn.value,
+                raw: {},
+            });
+            assert.match(
+                JSON.stringify(continueResp?.['card']),
+                /正在后台继续分析/,
+            );
+            await router.waitForIdle();
+
+            const contReplies = notification.repliesFor('om_reply_open_2');
+            assert.equal(contReplies.length, 1);
+            const collapsedCard = contReplies[0]!.payload;
+            assert.match(cardText(collapsedCard), /核心结论/);
+            assert.match(cardText(collapsedCard), /展开查看/);
+            assert.doesNotMatch(cardText(collapsedCard), /调整 digital_module\.cpp/);
+
+            const expandBtn = extractCardButtons(collapsedCard).find((b) =>
+                b.text.includes('展开详细报告'),
+            );
+            assert.ok(expandBtn?.value);
+
+            // 3. Click "展开详细报告" -> toggles in-place to full report + "收起详细报告" button
+            const expandResp = await notification.emitCardAction({
+                messageId: 'om_reply_cont_1',
+                chatId: 'oc_p2p_1',
+                actionTag: 'button',
+                actionValue: expandBtn.value,
+                raw: {},
+            });
+            const expandedData = (expandResp?.['card'] as { data?: FeishuCardPayload })?.data;
+            assert.ok(expandedData);
+            assert.match(JSON.stringify(expandedData.elements), /调整 digital_module\.cpp/);
+            const collapseBtn = extractCardButtons(expandedData).find((b) =>
+                b.text.includes('收起详细报告'),
+            );
+            assert.ok(collapseBtn?.value);
+
+            // 4. Click "收起详细报告" -> toggles back to brief preview
+            const collapseResp = await notification.emitCardAction({
+                messageId: 'om_reply_cont_1',
+                chatId: 'oc_p2p_1',
+                actionTag: 'button',
+                actionValue: collapseBtn.value,
+                raw: {},
+            });
+            const collapsedAgain = (collapseResp?.['card'] as { data?: FeishuCardPayload })?.data;
+            assert.ok(collapsedAgain);
+            assert.doesNotMatch(
+                JSON.stringify(collapsedAgain.elements),
+                /调整 digital_module\.cpp/,
+            );
+
+            // 5. Verify report.md persisted inside bugLogDir with both initial and follow-up output
+            const session = store.getSession(59201);
+            assert.ok(session?.bugLogDir);
+            const reportContent = await readFile(path.join(session.bugLogDir, 'report.md'), 'utf8');
+            assert.match(reportContent, /Bug #59201 RCA 分析报告/);
+            assert.match(reportContent, /Partial interrupted lead-in/);
+            assert.match(reportContent, /追问记录/);
+            assert.match(reportContent, /调整 digital_module\.cpp/);
+
+            // 6. Verify fallback toggle works on a fresh FeishuRouter instance (simulating restart)
+            router.stop();
+            const restartedRouter = new FeishuRouter({
+                notification,
+                sessionManager: manager,
+                store,
+                zentaoBaseUrl: 'https://zd.example.com',
+            });
+            restartedRouter.start();
+            try {
+                const postRestartResp = await notification.emitCardAction({
+                    messageId: 'om_reply_cont_1',
+                    chatId: 'oc_p2p_1',
+                    actionTag: 'button',
+                    actionValue: expandBtn.value,
+                    raw: {},
+                });
+                const postRestartCard = (
+                    postRestartResp?.['card'] as { data?: FeishuCardPayload }
+                )?.data;
+                assert.ok(postRestartCard);
+                assert.match(
+                    JSON.stringify(postRestartCard.elements),
+                    /调整 digital_module\.cpp/,
+                );
+            } finally {
+                restartedRouter.stop();
+            }
         } finally {
             router.stop();
         }
