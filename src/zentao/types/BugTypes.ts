@@ -71,6 +71,7 @@ export interface ZenTaoBugDetail {
     title: string;
     status: string;
     subStatus?: string;
+    product?: number;
     projectName?: string;
     severity?: number;
     pri?: number;

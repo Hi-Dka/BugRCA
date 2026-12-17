@@ -255,7 +255,11 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
         const wsRaw = JSON.parse(await readFile(config.session.workspaceFilePath, 'utf8')) as {
             folders: Array<{ name?: string; path: string }>;
         };
-        assert.equal(wsRaw.folders[0]?.name, '453560');
+        assert.equal(wsRaw.folders[0]?.name, 'Bug#453560: Sample bug');
+        assert.match(
+            JSON.stringify(replies[1]?.card),
+            /https:\/\/zd\.example\.com\/bug-view-453560\.html/,
+        );
         assert.ok(pollSyncCount >= 1);
 
         // Concurrent/repeated stop calls cleanly terminate without error

@@ -106,6 +106,8 @@ export interface FeishuRouterConfig {
     notification: FeishuNotificationAdapter;
     sessionManager: FeishuSessionManager;
     store: FeishuSessionStore;
+    zentaoBaseUrl?: string | undefined;
+    formatBugUrl?: ((bugId: BugId | number) => string) | undefined;
     maxCardMarkdownLength?: number | undefined;
     onBackgroundError?: ((error: unknown, event: MessageEvent) => void) | undefined;
 }

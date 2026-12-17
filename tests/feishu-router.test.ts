@@ -24,6 +24,7 @@ import {
     FeishuRouter,
     buildBugCard,
     buildFormatErrorCard,
+    buildZenTaoBugUrl,
     parseFeishuCommand,
     truncateCardMarkdown,
     type FeishuNotificationAdapter,
@@ -117,16 +118,28 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
     assert.ok(truncated.text.length <= 180);
     assert.match(truncated.text, /BugLog/);
 
+    assert.equal(buildZenTaoBugUrl('https://zd.bicv.com/', 463845), 'https://zd.bicv.com/bug-view-463845.html');
+    assert.equal(buildZenTaoBugUrl(undefined, 463845), undefined);
+
     const payload = buildBugCard(() => new CardBuilder(), {
         bugId: 59888,
         color: 'green',
+        bugTitle: '[Radio] Can not play',
+        bugUrl: 'https://zd.bicv.com/bug-view-59888.html',
         fields: [{ label: '状态', value: 'active' }],
         markdown: 'Root cause identified.',
     }).build();
 
     assert.equal(payload.header?.title.content, 'Bug #59888');
     assert.equal(payload.header?.template, 'green');
-    assert.match(JSON.stringify(payload.elements), /Root cause identified\./);
+    const serializedElements = JSON.stringify(payload.elements);
+    assert.equal(
+        (payload.elements[0] as { text: { content: string } }).text.content,
+        '**[\\[Radio\\] Can not play](https://zd.bicv.com/bug-view-59888.html)**',
+    );
+    assert.match(serializedElements, /"tag":"hr"/);
+    assert.match(serializedElements, /"url":"https:\/\/zd\.bicv\.com\/bug-view-59888\.html"/);
+    assert.match(serializedElements, /Root cause identified\./);
 
     const missingActionCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
@@ -317,6 +330,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             notification,
             sessionManager: manager,
             store,
+            zentaoBaseUrl: 'https://zd.example.com',
             maxCardMarkdownLength: 200,
         });
         router.start();
@@ -359,6 +373,10 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             assert.equal(r59002.length, 2);
             assert.equal(r59002[1]?.payload.header?.title.content, 'Bug #59002');
             assert.equal(r59002[1]?.payload.header?.template, 'green');
+            assert.match(
+                cardText(r59002[1]!.payload),
+                /\[ZenTao Bug 59002\]\(https:\/\/zd\.example\.com\/bug-view-59002\.html\)/,
+            );
             assert.equal(store.getSession(59002)?.status, 'active');
 
             // 4. Repeat analysis on active -> green already-analyzed card

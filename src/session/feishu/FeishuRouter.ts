@@ -7,6 +7,7 @@ import {
     DEFAULT_MAX_CARD_MARKDOWN_LENGTH,
     buildBugCard,
     buildFormatErrorCard,
+    buildZenTaoBugUrl,
 } from './cardFormatter';
 import { parseFeishuCommand } from './commandParser';
 import { type FeishuRouterConfig } from './types';
@@ -71,9 +72,12 @@ export class FeishuRouter {
         }
 
         if (parsed.kind === 'invalid') {
+            const bugUrl =
+                parsed.bugId !== undefined ? this.resolveBugUrl(parsed.bugId) : undefined;
             const card = buildFormatErrorCard(
                 () => this.config.notification.createCard(),
                 parsed,
+                bugUrl,
             );
             await this.config.notification.replyCard(event.messageId, card);
             return;
@@ -95,6 +99,13 @@ export class FeishuRouter {
         }
     }
 
+    private resolveBugUrl(bugId: BugId | number): string | undefined {
+        if (this.config.formatBugUrl) {
+            return this.config.formatBugUrl(bugId);
+        }
+        return buildZenTaoBugUrl(this.config.zentaoBaseUrl, bugId);
+    }
+
     private async handleAnalysisCommand(event: MessageEvent, bugId: BugId): Promise<void> {
         const session = this.config.store.getSession(bugId);
 
@@ -102,6 +113,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'blue',
+                bugTitle: session?.title,
                 markdown: `Bug #${bugId} 正在分析中，请稍候完成后再查看结果或发起对话。`,
             });
             return;
@@ -127,6 +139,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'blue',
+                bugTitle: session?.title,
                 markdown: '已收到分析指令，正在核对禅道状态并准备分析，请稍候...',
             });
         } catch (err) {
@@ -147,10 +160,8 @@ export class FeishuRouter {
                     await this.replyWithBugCard(event.messageId, {
                         bugId,
                         color: 'grey',
-                        fields: [
-                            { label: '禅道状态', value: detail.status },
-                            { label: 'Bug 标题', value: detail.title, isShort: false },
-                        ],
+                        bugTitle: detail.title,
+                        fields: [{ label: '禅道状态', value: detail.status }],
                         markdown: `该 Bug 在禅道中已处于 \`${detail.status}\` 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 \`/${bugId} force\`。`,
                     });
                     return;
@@ -168,9 +179,12 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'green',
+                    bugTitle: outcome.session.title,
                     fields: [
                         { label: '会话状态', value: outcome.session.status },
-                        { label: 'Bug 标题', value: outcome.session.title, isShort: false },
+                        ...(outcome.session.zentaoStatus !== undefined
+                            ? [{ label: '禅道状态', value: outcome.session.zentaoStatus }]
+                            : []),
                     ],
                     bugLogDir: outcome.session.bugLogDir,
                     markdown: [
@@ -185,9 +199,11 @@ export class FeishuRouter {
                     return;
                 }
                 const message = err instanceof Error ? err.message : String(err);
+                const latestSession = this.config.store.getSession(bugId);
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'red',
+                    bugTitle: latestSession?.title ?? session?.title,
                     markdown: `分析失败：${message}\n\n可发送 \`/${bugId} analysis\` 重试，或发送 \`/${bugId} force\` 强制重新分析。`,
                 });
             } finally {
@@ -203,6 +219,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'red',
+                bugTitle: session?.title,
                 markdown: `Bug #${bugId} 当前正在初始分析中，禁止执行 \`force\` 强制开启。请等待分析完成，或发送 \`/${bugId} close\` 强行中断。`,
             });
             return;
@@ -212,6 +229,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'green',
+                bugTitle: session.title,
                 fields: [{ label: '会话状态', value: 'force' }],
                 bugLogDir: session.bugLogDir,
                 markdown: `Bug #${bugId} 当前已处于 \`force\` 锁定状态，可直接发送 \`/${bugId} <问题>\` 对话；如需关闭请发送 \`/${bugId} close\`。`,
@@ -227,10 +245,8 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'green',
-                    fields: [
-                        { label: '会话状态', value: outcome.session.status },
-                        { label: 'Bug 标题', value: outcome.session.title, isShort: false },
-                    ],
+                    bugTitle: outcome.session.title,
+                    fields: [{ label: '会话状态', value: outcome.session.status }],
                     bugLogDir: outcome.session.bugLogDir,
                     markdown: `已将 Bug #${bugId} 原地锁定为 \`force\` 状态（保留现有工作区与 Agent 上下文）。后续不会因禅道状态变化自动关闭，需显式发送 \`/${bugId} close\` 才会关闭。`,
                 });
@@ -239,6 +255,7 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'red',
+                    bugTitle: session.title,
                     markdown: `强制锁定失败：${message}`,
                 });
             }
@@ -250,6 +267,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'blue',
+                bugTitle: session?.title,
                 markdown: `已收到强制分析指令（\`force\`），正在绕过终态拦截并拉起分析，请稍候...`,
             });
         } catch (err) {
@@ -267,6 +285,7 @@ export class FeishuRouter {
                     await this.replyWithBugCard(event.messageId, {
                         bugId,
                         color: 'green',
+                        bugTitle: outcome.session.title,
                         fields: [{ label: '会话状态', value: outcome.session.status }],
                         bugLogDir: outcome.session.bugLogDir,
                         markdown: `已将 Bug #${bugId} 锁定为 \`force\` 状态。`,
@@ -286,10 +305,8 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'green',
-                    fields: [
-                        { label: '会话状态', value: outcome.session.status },
-                        { label: 'Bug 标题', value: outcome.session.title, isShort: false },
-                    ],
+                    bugTitle: outcome.session.title,
+                    fields: [{ label: '会话状态', value: outcome.session.status }],
                     bugLogDir: outcome.session.bugLogDir,
                     markdown: [
                         summaryText,
@@ -303,9 +320,11 @@ export class FeishuRouter {
                     return;
                 }
                 const message = err instanceof Error ? err.message : String(err);
+                const latestSession = this.config.store.getSession(bugId);
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'red',
+                    bugTitle: latestSession?.title ?? session?.title,
                     markdown: `强制分析失败：${message}`,
                 });
             } finally {
@@ -362,6 +381,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'blue',
+                bugTitle: session?.title,
                 markdown: `Bug #${bugId} 正在进行初始分析，请稍候完成后再发送对话问题。`,
             });
             return;
@@ -389,6 +409,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'orange',
+                bugTitle: session.title,
                 fields: [{ label: '会话状态', value: 'failed' }],
                 markdown: `Bug #${bugId} 上次分析失败${session.errorMessage ? `（${session.errorMessage}）` : ''}，请先发送 \`/${bugId} analysis\` 重试或 \`/${bugId} force\` 强制重新分析。`,
             });
@@ -406,6 +427,7 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'blue',
+                    bugTitle: turn.session.title,
                     fields: [{ label: '会话状态', value: turn.session.status }],
                     bugLogDir: turn.session.bugLogDir,
                     markdown: replyBody,
@@ -419,6 +441,7 @@ export class FeishuRouter {
                 await this.replyWithBugCard(event.messageId, {
                     bugId,
                     color: 'red',
+                    bugTitle: session.title,
                     markdown: `对话执行失败：${message}`,
                 });
             }
@@ -429,14 +452,12 @@ export class FeishuRouter {
         messageId: string,
         session: BugSessionRecord,
     ): Promise<void> {
-        const fields = [
-            { label: '会话状态', value: session.status },
-            { label: 'Bug 标题', value: session.title, isShort: false },
-        ];
+        const fields = [{ label: '会话状态', value: session.status }];
         const summary = session.summary?.trim() || '（暂无分析摘要）';
         await this.replyWithBugCard(messageId, {
             bugId: session.bugId,
             color: 'green',
+            bugTitle: session.title,
             fields,
             bugLogDir: session.bugLogDir,
             markdown: [
@@ -456,7 +477,6 @@ export class FeishuRouter {
     ): Promise<void> {
         const fields: Array<{ label: string; value: string; isShort?: boolean }> = [
             { label: '会话状态', value: session.status },
-            { label: 'Bug 标题', value: session.title, isShort: false },
         ];
         if (session.zentaoStatus !== undefined) {
             fields.push({ label: '禅道状态', value: session.zentaoStatus });
@@ -473,6 +493,7 @@ export class FeishuRouter {
         await this.replyWithBugCard(messageId, {
             bugId: session.bugId,
             color: 'grey',
+            bugTitle: session.title,
             fields,
             bugLogDir: session.bugLogDir,
             markdown: parts.join('\n'),
@@ -498,6 +519,7 @@ export class FeishuRouter {
         await this.replyWithBugCard(messageId, {
             bugId: session.bugId,
             color: 'blue',
+            bugTitle: session.title,
             markdown: `Bug #${session.bugId} 当前状态为 \`${session.status}\`，请稍候。`,
         });
     }
@@ -506,8 +528,10 @@ export class FeishuRouter {
         messageId: string,
         options: Parameters<typeof buildBugCard>[1],
     ): Promise<void> {
+        const bugUrl = options.bugUrl ?? this.resolveBugUrl(options.bugId);
         const card = buildBugCard(() => this.config.notification.createCard(), {
             ...options,
+            ...(bugUrl !== undefined && { bugUrl }),
             ...(options.maxMarkdownLength === undefined && {
                 maxMarkdownLength: this.maxCardMarkdownLength,
             }),

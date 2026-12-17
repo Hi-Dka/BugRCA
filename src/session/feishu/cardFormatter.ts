@@ -14,6 +14,8 @@ export interface BugCardOptions {
     bugId: BugId | number;
     color: CardColorTheme;
     markdown: string;
+    bugTitle?: string | undefined;
+    bugUrl?: string | undefined;
     fields?: readonly BugCardField[] | undefined;
     bugLogDir?: string | undefined;
     maxMarkdownLength?: number | undefined;
@@ -22,6 +24,21 @@ export interface BugCardOptions {
 export interface TruncatedTextResult {
     text: string;
     truncated: boolean;
+}
+
+/**
+ * Formats the default ZenTao web URL (`<baseUrl>/bug-view-<bugId>.html`) for a bug.
+ */
+export function buildZenTaoBugUrl(baseUrl: string | undefined, bugId: BugId | number): string | undefined {
+    const normalized = baseUrl?.trim().replace(/\/+$/, '');
+    if (!normalized) {
+        return undefined;
+    }
+    return `${normalized}/bug-view-${bugId}.html`;
+}
+
+function escapeMarkdownLinkLabel(text: string): string {
+    return text.replace(/[\r\n]+/g, ' ').replace(/\[/g, '\\[').replace(/\]/g, '\\]').trim();
 }
 
 function sliceWithoutBrokenSurrogate(text: string, maxUnits: number): string {
@@ -77,13 +94,29 @@ export function truncateCardMarkdown(
 }
 
 /**
- * Builds a standardized Markdown card titled `Bug #<bugId>` using {@link CardBuilder}.
+ * Builds a standardized Markdown card titled `Bug #<bugId>` using {@link CardBuilder},
+ * rendering a clickable ZenTao title link at the top of the card body and a jump button when
+ * `bugUrl` is available.
  */
 export function buildBugCard(
     createCard: () => CardBuilder,
     options: BugCardOptions,
 ): CardBuilder {
     const card = createCard().setTitle(`Bug #${options.bugId}`, options.color);
+    const trimmedTitle = options.bugTitle?.trim();
+    const trimmedUrl = options.bugUrl?.trim();
+    let hasTopSection = false;
+
+    if (trimmedTitle && trimmedUrl) {
+        card.addMarkdown(`**[${escapeMarkdownLinkLabel(trimmedTitle)}](${trimmedUrl})**`);
+        hasTopSection = true;
+    } else if (trimmedUrl) {
+        card.addMarkdown(`**[点击查看禅道 Bug #${options.bugId}](${trimmedUrl})**`);
+        hasTopSection = true;
+    } else if (trimmedTitle) {
+        card.addMarkdown(`**${trimmedTitle}**`);
+        hasTopSection = true;
+    }
 
     if (options.fields && options.fields.length > 0) {
         card.addFields(
@@ -93,6 +126,11 @@ export function buildBugCard(
                 ...(field.isShort !== undefined && { isShort: field.isShort }),
             })),
         );
+        hasTopSection = true;
+    }
+
+    if (hasTopSection) {
+        card.addDivider();
     }
 
     const { text } = truncateCardMarkdown(
@@ -101,6 +139,13 @@ export function buildBugCard(
         options.bugLogDir,
     );
     card.addMarkdown(text);
+
+    if (trimmedUrl) {
+        card.addButton('在禅道中打开', {
+            url: trimmedUrl,
+            type: 'default',
+        });
+    }
 
     return card;
 }
@@ -111,11 +156,13 @@ export function buildBugCard(
 export function buildFormatErrorCard(
     createCard: () => CardBuilder,
     invalid: Extract<ParsedFeishuCommand, { kind: 'invalid' }>,
+    bugUrl?: string,
 ): CardBuilder {
     if (invalid.reason === 'missing_action' && invalid.bugId !== undefined) {
         return buildBugCard(createCard, {
             bugId: invalid.bugId,
             color: 'orange',
+            ...(bugUrl !== undefined && { bugUrl }),
             markdown: [
                 '请在 Bug 编号后补充操作指令或对话内容：',
                 `- \`/${invalid.bugId} analysis\`：检查状态并开始分析`,

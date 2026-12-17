@@ -202,6 +202,7 @@ test('parseBugDetailData parses extended summary fields, RCA fields, and action.
             title: 'Radio fails to search stations',
             status: 'closed',
             subStatus: 'Target is closed.',
+            product: 390,
             projectName: 'JP360 ICA EX',
             severity: 3,
             pri: 2,
@@ -247,6 +248,7 @@ test('parseBugDetailData parses extended summary fields, RCA fields, and action.
         ],
     });
 
+    assert.equal(detail.bug.product, 390);
     assert.equal(detail.bug.projectName, 'JP360 ICA EX');
     assert.equal(detail.bug.severity, 3);
     assert.equal(detail.bug.pri, 2);

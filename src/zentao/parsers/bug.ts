@@ -108,6 +108,7 @@ const parseBugDetail = parseShape<ZenTaoBugDetail>({
     title: parseString,
     status: parseEnum(BUG_STATUS),
     subStatus: optional(parseString),
+    product: optional(parseNumber),
     projectName: optional(parseString),
     severity: optional(parseNumber),
     pri: optional(parseNumber),

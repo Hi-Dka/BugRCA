@@ -85,6 +85,7 @@ export function createBugRcaApp(
         notification,
         sessionManager,
         store,
+        zentaoBaseUrl: config.zentao.baseUrl,
         ...(config.feishu.maxCardMarkdownLength !== undefined && {
             maxCardMarkdownLength: config.feishu.maxCardMarkdownLength,
         }),

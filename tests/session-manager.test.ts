@@ -520,7 +520,7 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
         };
         assert.equal(wsDoc.folders.length, 1);
         assert.equal(wsDoc.folders[0]?.path, wtPath);
-        assert.equal(wsDoc.folders[0]?.name, '45988');
+        assert.equal(wsDoc.folders[0]?.name, 'Bug#45988: Crash when decoding frame');
 
         // Concurrent follow-up promptSession calls serialize via fresh clients using loadSession
         const [p1, p2] = await Promise.all([
@@ -1088,6 +1088,7 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
             getBugDetail: async (bugId) => ({
                 bug: {
                     id: bugId,
+                    product: 390,
                     title: 'Radio openTuner failed',
                     status: 'active',
                     steps: '<p>Start radio</p>',
@@ -1144,6 +1145,10 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
         assert.match(capturedPrompt, /android\/logcat\/tmp/);
         assert.match(capturedPrompt, /20261113-151640 ~ 20261113-151640/);
         assert.match(capturedPrompt, /grep\/rg/);
+        const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
+            folders: Array<{ name?: string; path: string }>;
+        };
+        assert.equal(wsDoc.folders[0]?.name, 'Bug#453560[P390]: Radio openTuner failed');
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

@@ -512,6 +512,7 @@ function formatBugMarkdown(params: {
     // Summary metadata
     lines.push(
         `- Status: ${bug.status}${bug.subStatus ? ` (${bug.subStatus})` : ''}`,
+        ...(bug.product !== undefined ? [`- Product ID: ${bug.product}`] : []),
         ...(bug.projectName ? [`- Project: ${bug.projectName}`] : []),
         ...(bug.type ? [`- Type: ${bug.type}`] : []),
         ...(bug.severity !== undefined ? [`- Severity: ${bug.severity}`] : []),

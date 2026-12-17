@@ -77,6 +77,14 @@ async function ensureBugLogGitExcluded(repoPath: string): Promise<void> {
     }
 }
 
+function formatWorkspaceFolderName(bugId: BugId, detail?: ZenTaoBugDetailData): string {
+    if (!detail) {
+        return `Bug#${bugId}`;
+    }
+    const productSuffix = detail.bug.product !== undefined ? `[P${detail.bug.product}]` : '';
+    return `Bug#${bugId}${productSuffix}: ${detail.bug.title}`;
+}
+
 function defaultInitialPrompt(ctx: InitialPromptContext): string {
     const fileLines =
         ctx.downloadedFiles.length > 0
@@ -338,13 +346,18 @@ export class SessionManager {
                     this.throwIfAborted(signal, bugId);
                     await addWorkspaceFolder(this.config.workspaceFilePath, {
                         path: wtInfo.path,
-                        name: String(bugId),
+                        name: formatWorkspaceFolderName(bugId),
                     });
                     addedWorkspacePath = wtInfo.path;
 
                     const detail =
                         preFetchedDetail ?? (await this.config.zentao.getBugDetail(bugId));
                     this.throwIfAborted(signal, bugId);
+
+                    await addWorkspaceFolder(this.config.workspaceFilePath, {
+                        path: wtInfo.path,
+                        name: formatWorkspaceFolderName(bugId, detail),
+                    });
 
                     const bugLog = await prepareBugLogDirectory({
                         worktreePath: wtInfo.path,
