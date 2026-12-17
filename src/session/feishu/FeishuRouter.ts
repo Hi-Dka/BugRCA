@@ -19,7 +19,7 @@ import {
 import { SessionError } from '../errors/SessionError';
 import {
     extractFinalResponseFromPromptResult,
-    formatMarkdownForFeishuCard,
+    formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
 } from '../reportFormat';
 import {
@@ -1209,7 +1209,7 @@ export class FeishuRouter {
             | undefined;
         if (session.summary && session.summary.trim().length > 0) {
             const formattedSummary =
-                formatMarkdownForFeishuCard(
+                formatMarkdownForFeishuCardV2(
                     normalizeRcaReportMarkdown(session.summary) || session.summary,
                 ) || session.summary.replace(/`+/g, '');
             if (formattedSummary.trim().length > 0) {

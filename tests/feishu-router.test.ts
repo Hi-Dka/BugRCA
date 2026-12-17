@@ -1086,13 +1086,12 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     );
     assert.ok(zhChatterCleaned.startsWith('## 结论摘要'));
 
-    // Card 2.0 presentation puts clean single-line summary up top and details into collapsible_panel
+    // Card 2.0 presentation puts clean single-line summary up top (keeping valid paired inline code) and details into collapsible_panel
     const presentation = buildCardReportPresentation(gluedRaw);
     assert.equal(presentation.collapsible, true);
     assert.doesNotMatch(presentation.leadMarkdown, /结论摘要/);
     assert.doesNotMatch(presentation.leadMarkdown, /展开查看/);
-    assert.match(presentation.leadMarkdown, /digital_module\.cpp/);
-    assert.doesNotMatch(presentation.leadMarkdown, /`/);
+    assert.match(presentation.leadMarkdown, /`digital_module\.cpp`/);
     assert.doesNotMatch(presentation.leadMarkdown, /关键证据/);
     assert.doesNotMatch(presentation.leadMarkdown, /调整上电延时/);
     assert.ok(presentation.detailMarkdown);
@@ -1114,7 +1113,7 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     const formattedV2 = formatMarkdownForFeishuCardV2(normalized);
     assert.match(formattedV2, /^## 关键证据/m);
     assert.match(formattedV2, /^### 日志证据/m);
-    assert.match(formattedV2, /\*\*20250618-004404\.log\*\*/);
+    assert.match(formattedV2, /\*\*`20250618-004404\.log`\*\*/);
     assert.match(formattedV2, /```cpp\nint ret = wait_first_cts\(\);\n```/);
 
     // Structured report.md omits redundant "## 根因分析" wrapper and strips cleanly on reload
@@ -1401,15 +1400,15 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
     assert.equal(shortPresentation.leadMarkdown, '程序崩溃：STC 不通。');
 });
 
-test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-no-backticks-'));
+test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs broken fences, and keeps headers clean', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-cardv2-md-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
         const repoDir = await initTempRepo(tmpRoot);
         const worktreeRootDir = path.join(tmpRoot, 'worktrees');
         const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
 
-        // Format-error and truncated card templates contain no backticks
+        // Format-error and guidance templates remain free of backticks
         const formatErr = buildFormatErrorCard(() => new CardBuilder(), {
             kind: 'invalid',
             reason: 'missing_action',
@@ -1421,6 +1420,26 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
             /`/,
         );
 
+        // Truncating inside an unclosed fenced block closes the fence safely before the suffix
+        const longFenceText = `\`\`\`cpp\n${'int x = 1;\n'.repeat(30)}\`\`\``;
+        const truncatedFence = truncateCardMarkdown(longFenceText, 160, '/tmp/BugLog/59301/run1');
+        assert.equal(truncatedFence.truncated, true);
+        assert.ok(truncatedFence.text.length <= 160);
+        assert.match(truncatedFence.text, /\n```\n\n\.\.\./);
+
+        // Card 2.0 formatter preserves paired inline code, removes unpaired backticks, and auto-closes trailing fences
+        const repairedV2 = formatMarkdownForFeishuCardV2(
+            [
+                '### `init()` 流程',
+                '检查 `open()` 返回值并忽略 `broken 尾巴。',
+                '```log',
+                'E dab-module: Timeout',
+            ].join('\n'),
+        );
+        assert.match(repairedV2, /^### init\(\) 流程$/m);
+        assert.match(repairedV2, /检查 `open\(\)` 返回值并忽略 broken 尾巴。/);
+        assert.match(repairedV2, /```log\nE dab-module: Timeout\n```$/);
+
         const manager = new SessionManager({
             repoPath: repoDir,
             worktreeRootDir,
@@ -1431,7 +1450,7 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
                 getBugDetail: async (bugId) => ({
                     bug: {
                         id: bugId,
-                        title: 'Radio CTS Hang',
+                        title: '`Radio` CTS Hang',
                         status: 'active',
                         steps: 'Steps',
                         assignedTo: 'alice',
@@ -1446,10 +1465,10 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
                 connect: async () => makeFakeInitializeResponse({ loadSession: true }),
                 getCapabilities: () => ({ loadSession: true }),
                 newSession: async () => ({
-                    sessionId: 'acp-nobt-1',
+                    sessionId: 'acp-cardv2-1',
                     prompt: async () =>
                         makePromptResult(
-                            'acp-nobt-1',
+                            'acp-cardv2-1',
                             '## 结论摘要\n`digital_module.cpp:169` 未检查 `open()` 返回值导致 `EBADF`。',
                         ),
                 }),
@@ -1479,9 +1498,11 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
         );
         await router.waitForIdle();
 
-        const openText = cardText(notification.repliesFor('m_nobt_ana')[1]!.payload);
-        assert.match(openText, /digital_module\.cpp:169/);
-        assert.doesNotMatch(openText, /`/);
+        const openPayload = notification.repliesFor('m_nobt_ana')[1]!.payload;
+        assert.equal(openPayload.header?.title.content, '#59301 Radio CTS Hang');
+        assert.doesNotMatch(openPayload.header?.title.content ?? '', /`/);
+        const openText = cardText(openPayload);
+        assert.match(openText, /`digital_module\.cpp:169` 未检查 `open\(\)` 返回值导致 `EBADF`。/);
 
         await notification.emit(
             makeMessageEvent({ messageId: 'm_nobt_q', text: '/59301 open 做了什么？' }),
@@ -1489,16 +1510,16 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
         await router.waitForIdle();
 
         const qaText = cardText(notification.repliesFor('m_nobt_q')[0]!.payload);
-        assert.match(qaText, /digital_module\.cpp:190 会调用 close\(mFd\)/);
-        assert.doesNotMatch(qaText, /`/);
+        assert.match(qaText, /### open\(\) 详情/);
+        assert.match(qaText, /在 `digital_module\.cpp:190` 会调用 `close\(mFd\)` 并返回 -1。/);
+        assert.match(qaText, /```cpp\\nclose\(mFd\);\\n```/);
 
         await notification.emit(
             makeMessageEvent({ messageId: 'm_nobt_close', text: '/59301 close' }),
         );
         await router.waitForIdle();
         const closeText = cardText(notification.repliesFor('m_nobt_close')[0]!.payload);
-        assert.doesNotMatch(closeText, /`/);
-        assert.doesNotMatch(closeText, /##\s/);
+        assert.match(closeText, /`digital_module\.cpp:169` 未检查 `open\(\)`/);
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

@@ -6,9 +6,11 @@ import {
 } from '../../notification';
 import { type BugId } from '../../zentao';
 import {
+    countCodeFenceDelimiters,
     formatMarkdownForFeishuCard,
     formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
+    sanitizeUnpairedInlineBackticks,
     splitReportForCollapsiblePanel,
 } from '../reportFormat';
 import { type BugSessionStatus, type SessionTriggerSource } from '../types/SessionTypes';
@@ -152,8 +154,18 @@ export function formatLocalTimestamp(
         : `${datePart} ${timePart}`;
 }
 
+function sliceHeadAtBudget(text: string, budget: number): string {
+    let head = sliceWithoutBrokenSurrogate(text, budget);
+    const lastNewline = head.lastIndexOf('\n');
+    if (lastNewline >= Math.floor(budget * 0.7)) {
+        head = head.slice(0, lastNewline);
+    }
+    return head.trimEnd();
+}
+
 /**
- * Truncates long Markdown bodies safely within `maxLength` and appends a `BugLog` hint when shortened.
+ * Truncates long Markdown bodies safely within `maxLength`, closing any unclosed fenced code block
+ * or stray inline backtick introduced at the cut boundary before appending the `BugLog` hint.
  */
 export function truncateCardMarkdown(
     text: string,
@@ -182,12 +194,22 @@ export function truncateCardMarkdown(
     }
 
     const headBudget = normalizedLimit - suffix.length;
-    let head = sliceWithoutBrokenSurrogate(text, headBudget);
-    const lastNewline = head.lastIndexOf('\n');
-    if (lastNewline >= Math.floor(headBudget * 0.7)) {
-        head = head.slice(0, lastNewline);
+    let head = sliceHeadAtBudget(text, headBudget);
+    const fenceClose = '\n```';
+
+    if (countCodeFenceDelimiters(head) % 2 === 1 && headBudget > fenceClose.length) {
+        head = sliceHeadAtBudget(text, headBudget - fenceClose.length);
+        if (countCodeFenceDelimiters(head) % 2 === 1) {
+            head = `${head}${fenceClose}`;
+        }
+    } else if (countCodeFenceDelimiters(head) % 2 === 0 && head.includes('\n')) {
+        const lastNl = head.lastIndexOf('\n');
+        const tailLine = head.slice(lastNl + 1);
+        head = `${head.slice(0, lastNl + 1)}${sanitizeUnpairedInlineBackticks(tailLine)}`;
+    } else if (countCodeFenceDelimiters(head) % 2 === 0) {
+        head = sanitizeUnpairedInlineBackticks(head);
     }
-    head = head.trimEnd();
+
     return {
         text: `${head}${suffix}`,
         truncated: true,
@@ -280,9 +302,9 @@ export function buildCardReportPresentation(text: string): CardReportPresentatio
     });
 
     const formattedLead =
-        formatMarkdownForFeishuCard(split.leadMarkdown) ||
-        formatMarkdownForFeishuCard(text) ||
-        split.leadMarkdown.replace(/`+/g, '');
+        formatMarkdownForFeishuCardV2(split.leadMarkdown) ||
+        formatMarkdownForFeishuCardV2(text) ||
+        split.leadMarkdown;
 
     if (!split.collapsible || !split.detailMarkdown) {
         return {

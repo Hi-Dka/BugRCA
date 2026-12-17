@@ -543,6 +543,8 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
         assert.equal(p3.session.agentSessionId, 'acp-4');
         assert.match(executedPrompts[3]!.text, /Previous analysis summary/);
         assert.match(executedPrompts[3]!.text, /Retry after upgrade/);
+        assert.match(executedPrompts[3]!.text, /sparingly use inline code/);
+        assert.doesNotMatch(executedPrompts[3]!.text, /NEVER use backticks/);
 
         failLoadSession = false;
         loadSupported = false;
@@ -1148,6 +1150,8 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
         assert.match(capturedPrompt, /20261113-151640 ~ 20261113-151640/);
         assert.match(capturedPrompt, /grep\/rg/);
         assert.match(capturedPrompt, /## 结论摘要/);
+        assert.match(capturedPrompt, /MAY sparingly use inline code/);
+        assert.match(capturedPrompt, /NEVER use for\/while loops, subshells, \$\(\), backticks/);
         assert.match(capturedPrompt, /NEVER call write\/edit tools/);
         const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
             folders: Array<{ name?: string; path: string }>;

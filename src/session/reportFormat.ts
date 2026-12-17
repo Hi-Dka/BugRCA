@@ -658,6 +658,78 @@ function convertTableBlockToBullets(headers: readonly string[], rows: readonly s
     return out;
 }
 
+/**
+ * Preserves valid paired inline code spans on a prose line while removing unpaired stray
+ * backticks and normalizing single-line triple-backtick spans (` ```foo``` `) to single backticks.
+ */
+export function sanitizeUnpairedInlineBackticks(line: string): string {
+    if (!line.includes('`')) {
+        return line;
+    }
+
+    let out = '';
+    let i = 0;
+    while (i < line.length) {
+        if (line[i] !== '`') {
+            out += line[i]!;
+            i += 1;
+            continue;
+        }
+
+        let openEnd = i;
+        while (openEnd < line.length && line[openEnd] === '`') {
+            openEnd += 1;
+        }
+        const runLen = openEnd - i;
+
+        let closeStart = -1;
+        let scan = openEnd;
+        while (scan < line.length) {
+            if (line[scan] !== '`') {
+                scan += 1;
+                continue;
+            }
+            let runEnd = scan;
+            while (runEnd < line.length && line[runEnd] === '`') {
+                runEnd += 1;
+            }
+            if (runEnd - scan === runLen) {
+                closeStart = scan;
+                break;
+            }
+            scan = runEnd;
+        }
+
+        if (closeStart === -1) {
+            i = openEnd;
+            continue;
+        }
+
+        const inner = line.slice(openEnd, closeStart);
+        if (runLen >= 3 && !inner.includes('`')) {
+            out += `\`${inner}\``;
+        } else {
+            out += line.slice(i, closeStart + runLen);
+        }
+        i = closeStart + runLen;
+    }
+
+    return out;
+}
+
+/**
+ * Counts how many fenced code delimiters (` ``` `) appear in `text`.
+ */
+export function countCodeFenceDelimiters(text: string): number {
+    let count = 0;
+    for (const line of text.split('\n')) {
+        if (FENCE_LINE_REGEX.test(line)) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 function stripInlineBackticks(text: string): string {
     return text
         .replace(
@@ -675,6 +747,8 @@ function formatMarkdownInternal(
     const lines = markdown.replace(/\r\n/g, '\n').split('\n');
     const out: string[] = [];
     let inFence = false;
+    const sanitizeTableCellLine =
+        mode === 'card_v2' ? sanitizeUnpairedInlineBackticks : stripInlineBackticks;
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
@@ -724,7 +798,7 @@ function formatMarkdownInternal(
             }
             const bullets = convertTableBlockToBullets(headers, tableRows);
             if (bullets.length > 0) {
-                out.push(...bullets.map(stripInlineBackticks));
+                out.push(...bullets.map(sanitizeTableCellLine));
                 i = rowIdx - 1;
                 continue;
             }
@@ -759,7 +833,13 @@ function formatMarkdownInternal(
             continue;
         }
 
-        out.push(stripInlineBackticks(line));
+        out.push(
+            mode === 'card_v2' ? sanitizeUnpairedInlineBackticks(line) : stripInlineBackticks(line),
+        );
+    }
+
+    if (mode === 'card_v2' && inFence) {
+        out.push('```');
     }
 
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
