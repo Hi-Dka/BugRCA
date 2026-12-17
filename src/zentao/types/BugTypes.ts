@@ -61,6 +61,7 @@ export interface ZenTaoBugAction {
     action: string;
     date: string;
     comment: string;
+    extra?: string;
     files: Record<string, ZenTaoBugFile>;
     history: ZenTaoBugActionHistory[];
 }
@@ -69,10 +70,27 @@ export interface ZenTaoBugDetail {
     id: BugId;
     title: string;
     status: string;
+    subStatus?: string;
+    projectName?: string;
+    severity?: number;
+    pri?: number;
+    type?: string;
     steps: string;
     openedBy?: string;
     openedDate?: string;
+    openedBuild?: string;
     assignedTo?: string;
+    activatedCount?: number;
+    activatedDate?: string;
+    resolution?: string;
+    resolvedBy?: string;
+    resolvedDate?: string;
+    resolvedBuild?: string;
+    closedBy?: string;
+    closedDate?: string;
+    Bugreason?: string;
+    Bugcounterplan?: string;
+    Selftestresults?: string;
     files: Record<string, ZenTaoBugFile>;
 }
 

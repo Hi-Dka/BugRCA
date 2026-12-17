@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import {
     AgentError,
@@ -36,6 +38,8 @@ import {
     type SessionZenTaoClient,
 } from '../src/session';
 
+const execFileAsync = promisify(execFile);
+
 async function initTempRepo(baseDir: string, name = 'repo'): Promise<string> {
     const repoDir = path.join(baseDir, name);
     await mkdir(repoDir, { recursive: true });
@@ -67,9 +71,22 @@ function makePromptResult(sessionId: string, text: string): PromptResult {
     };
 }
 
-test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachments under BugLog/<bugId>/<Date-Time>', async () => {
+test('prepareBugLogDirectory partitions media/log, prefers webPath, scrapes inline images, extracts archives, and writes clean bug.md', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-buglog-'));
     try {
+        const fixtureDir = path.join(tmpRoot, 'fixture-tar');
+        const logcatBatch1 = path.join(fixtureDir, 'android', 'logcat', '000001');
+        const logcatBatch2 = path.join(fixtureDir, 'android', 'logcat', '000002');
+        await mkdir(logcatBatch1, { recursive: true });
+        await mkdir(logcatBatch2, { recursive: true });
+        await writeFile(path.join(logcatBatch1, '19700101-000006.log'), 'boot1\n', 'utf8');
+        await writeFile(path.join(logcatBatch2, '19700101-000006.log'), 'boot2\n', 'utf8');
+        await writeFile(path.join(logcatBatch2, '20261113-151640.log'), 'tuner failed\n', 'utf8');
+
+        const archiveFixturePath = path.join(tmpRoot, 'sample.tar.zst');
+        await execFileAsync('tar', ['--zstd', '-cf', archiveFixturePath, '-C', fixtureDir, '.']);
+        const archiveBytes = await readFile(archiveFixturePath);
+
         const downloadedUrls: string[] = [];
         const zentao: SessionZenTaoClient = {
             getAllBugs: async () => [],
@@ -78,6 +95,10 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
             },
             downloadFile: async (url, destPath): Promise<DownloadFileResult> => {
                 downloadedUrls.push(url);
+                if (url.startsWith('/data/upload/')) {
+                    await writeFile(destPath, archiveBytes);
+                    return { path: destPath, bytesWritten: archiveBytes.length };
+                }
                 await writeFile(destPath, `content-for:${url}`, 'utf8');
                 return { path: destPath, bytesWritten: url.length + 12 };
             },
@@ -88,9 +109,16 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
                 id: toBugId(45988),
                 title: 'Null pointer in CAN parser',
                 status: 'active',
-                steps: '<p>Replay CAN log</p>',
+                subStatus: 'open again',
+                projectName: 'JP360 ICA EX',
+                severity: 3,
+                pri: 2,
+                type: 'codeerror',
+                steps: '<p><span>Replay CAN log</span></p><p><img src="/api.php/v2/?m=file&f=read&t=png&fileID=1580224" alt="file-read-1580224.png" /></p>',
                 openedBy: 'tester',
                 assignedTo: 'dev',
+                Bugreason: '<p><span>Part mismatch</span></p>',
+                Bugcounterplan: '<p><a href="http://gerrit.local/276470">http://gerrit.local/276470</a></p>',
                 files: {
                     '10': {
                         id: toBugFileId(10),
@@ -100,16 +128,34 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
                         size: 128,
                         url: '/api.php/v2/?m=file&f=download&fileID=10',
                     },
+                    '12': {
+                        id: toBugFileId(12),
+                        title: 'Tsplog20261113_151640.tar.zst',
+                        name: 'Tsplog20261113_151640.tar.zst',
+                        extension: 'zst',
+                        size: archiveBytes.length,
+                        webPath: '/data/upload/1/202611/12',
+                        url: '/api.php/v2/?m=file&f=download&fileID=12',
+                    },
                 },
             },
             actions: [
                 {
                     id: toBugActionId(1),
                     actor: 'tester',
-                    action: 'commented',
+                    action: 'resolved',
                     date: '2026-12-17 10:00:00',
-                    comment: 'Attached duplicate and new file',
-                    history: [],
+                    extra: 'leakinfo',
+                    comment: '<p><img onload="setImageSize(this,870)" src="/api.php/v2/?m=file&f=read&t=png&fileID=1580224" alt="file-read-1580224.png" /></p><p><span>Need matching log</span></p>',
+                    history: [
+                        {
+                            field: 'status',
+                            old: 'active',
+                            oldValue: '激活',
+                            new: 'resolved',
+                            newValue: '已解决',
+                        },
+                    ],
                     files: {
                         '10': {
                             id: toBugFileId(10),
@@ -126,6 +172,15 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
                             extension: 'png',
                             size: 256,
                             url: '/api.php/v2/?m=file&f=read&fileID=11',
+                        },
+                        '13': {
+                            id: toBugFileId(13),
+                            title: 'Tsplog20261113_151640.tar.zst',
+                            name: 'Tsplog20261113_151640.tar.zst',
+                            extension: 'zst',
+                            size: archiveBytes.length,
+                            webPath: '/data/upload/1/202611/13',
+                            url: '/api.php/v2/?m=file&f=download&fileID=13',
                         },
                     },
                 },
@@ -145,19 +200,53 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
             first.bugLogDir,
             path.join(tmpRoot, 'BugLog', '45988', '20261217-134509'),
         );
-        assert.deepEqual(downloadedUrls, [
-            '/api.php/v2/?m=file&f=download&fileID=10',
-            '/api.php/v2/?m=file&f=read&fileID=11',
+        // Only bug.json, bug.md, log/, media/ exist at the date root
+        assert.deepEqual((await readdir(first.bugLogDir)).sort(), [
+            'bug.json',
+            'bug.md',
+            'log',
+            'media',
         ]);
-        assert.deepEqual(
-            first.downloadedFiles.map((f) => path.basename(f)),
-            ['10-crash.log', '11-_.._unsafe_screen.png'],
-        );
+        // Inline image deduplicated across steps & action comment; webPath preferred for 12 & 13, url fallback for 10 & 11
+        assert.deepEqual(downloadedUrls, [
+            '/file-read-1580224.png',
+            '/api.php/v2/?m=file&f=download&fileID=10',
+            '/data/upload/1/202611/12',
+            '/api.php/v2/?m=file&f=read&fileID=11',
+            '/data/upload/1/202611/13',
+        ]);
+        assert.deepEqual((await readdir(first.mediaDir)).sort(), [
+            '11-_.._unsafe_screen.png',
+            'file-read-1580224.png',
+        ]);
+        assert.deepEqual((await readdir(first.logDir)).sort(), [
+            '10-crash.log',
+            '12-Tsplog20261113_151640.tar.zst',
+            '13-Tsplog20261113_151640.tar.zst',
+            'extracted',
+        ]);
+        assert.deepEqual((await readdir(first.extractedDir)).sort(), [
+            '12-Tsplog20261113_151640',
+            '13-Tsplog20261113_151640',
+        ]);
+        // Verify logcat tmp consolidation inside extracted archive preserves collision files
+        const tmp12 = path.join(first.extractedDir, '12-Tsplog20261113_151640', 'android', 'logcat', 'tmp');
+        assert.deepEqual((await readdir(tmp12)).sort(), [
+            '19700101-000006-2.log',
+            '19700101-000006.log',
+            '20261113-151640.log',
+        ]);
 
         const md = await readFile(first.summaryMarkdownPath, 'utf8');
         assert.match(md, /# Bug #45988: Null pointer in CAN parser/);
-        assert.match(md, /10-crash\.log/);
-        assert.match(md, /11-_\.\._unsafe_screen\.png/);
+        assert.match(md, /- Project: JP360 ICA EX/);
+        assert.match(md, /- Severity: 3/);
+        assert.match(md, /!\[file-read-1580224\.png\]\(\.\/media\/file-read-1580224\.png\)/);
+        assert.match(md, /### #1 \[2026-12-17 10:00:00\] tester - resolved \(leakinfo\)/);
+        assert.match(md, /- status: `激活` -> `已解决`/);
+        assert.match(md, /\.\/log\/extracted\/12-Tsplog20261113_151640\/android\/logcat\/tmp\//);
+        assert.match(md, /grep/);
+        assert.doesNotMatch(md, /<span>/);
 
         // Same-second collision creates -2 directory without overwriting
         const second = await prepareBugLogDirectory({
@@ -176,48 +265,107 @@ test('prepareBugLogDirectory writes bug.json, bug.md, and deduplicated attachmen
     }
 });
 
-test('prepareBugLogDirectory propagates downloadFile errors without writing bug.json', async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-buglog-err-'));
+test('prepareBugLogDirectory degrades gracefully on single-item download/extraction errors and propagates AbortSignal aborts', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-buglog-degrade-'));
     try {
         const zentao: SessionZenTaoClient = {
             getAllBugs: async () => [],
             getBugDetail: async () => {
                 throw new Error('not called');
             },
-            downloadFile: async () => {
-                throw new Error('network failure');
+            downloadFile: async (url, destPath) => {
+                if (url === '/files/broken' || url === '/file-read-555.png') {
+                    throw new Error(`network failure for ${url}`);
+                }
+                if (url === '/files/corrupt.tar.zst') {
+                    await writeFile(destPath, 'not-a-valid-tar-zst', 'utf8');
+                    return { path: destPath, bytesWritten: 19 };
+                }
+                await writeFile(destPath, 'ok', 'utf8');
+                return { path: destPath, bytesWritten: 2 };
             },
         };
 
         const detail: ZenTaoBugDetailData = {
             bug: {
                 id: toBugId(45988),
-                title: 'Download fail',
+                title: 'Graceful failure test',
                 status: 'active',
-                steps: '',
+                steps: '<p><img src="/api.php/v2/?m=file&f=read&t=png&fileID=555" alt="file-read-555.png" /></p><p>Step text</p>',
                 files: {
                     '99': {
                         id: toBugFileId(99),
-                        title: 'trace.tar.zst',
-                        name: 'trace.tar.zst',
-                        extension: 'zst',
+                        title: 'broken.log',
+                        name: 'broken.log',
+                        extension: 'log',
                         size: 512,
-                        url: '/files/99',
+                        url: '/files/broken',
+                    },
+                    '100': {
+                        id: toBugFileId(100),
+                        title: 'corrupt.tar.zst',
+                        name: 'corrupt.tar.zst',
+                        extension: 'zst',
+                        size: 19,
+                        url: '/files/corrupt.tar.zst',
+                    },
+                    '101': {
+                        id: toBugFileId(101),
+                        title: 'valid.log',
+                        name: 'valid.log',
+                        extension: 'log',
+                        size: 2,
+                        url: '/files/valid',
                     },
                 },
             },
             actions: [],
         };
 
+        const res = await prepareBugLogDirectory({
+            worktreePath: tmpRoot,
+            bugId: toBugId(45988),
+            detail,
+            zentao,
+            now: new Date(2026, 11, 17, 15, 0, 0),
+        });
+
+        assert.equal(res.warnings.length, 3);
+        assert.deepEqual(res.downloadedFiles.map((f) => path.basename(f)), [
+            '100-corrupt.tar.zst',
+            '101-valid.log',
+        ]);
+        await access(res.detailJsonPath);
+        const md = await readFile(res.summaryMarkdownPath, 'utf8');
+        assert.match(md, /## Warnings/);
+        assert.match(md, /network failure for \/files\/broken/);
+        assert.match(md, /network failure for \/file-read-555\.png/);
+        assert.match(md, /Extraction warning:/);
+        assert.match(md, /101-valid\.log/);
+
+        // External AbortSignal still propagates immediately instead of degrading to a warning
+        const abortController = new AbortController();
+        const abortZentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async () => {
+                throw new Error('not called');
+            },
+            downloadFile: async () => {
+                abortController.abort();
+                throw new Error('Request aborted');
+            },
+        };
         await assert.rejects(
             () =>
                 prepareBugLogDirectory({
                     worktreePath: tmpRoot,
                     bugId: toBugId(45988),
                     detail,
-                    zentao,
+                    zentao: abortZentao,
+                    signal: abortController.signal,
+                    now: new Date(2026, 11, 17, 15, 0, 1),
                 }),
-            /network failure/,
+            /aborted/i,
         );
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
@@ -355,10 +503,12 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
         assert.equal(await getCurrentBranch(repoDir), 'main');
         assert.deepEqual(await getStatus(repoDir), fgStatusBefore);
 
-        // Worktree, BugLog, and VS Code workspace entry exist
+        // Worktree, BugLog (partitioned under log/), and VS Code workspace entry exist
         const wtPath = firstOpen.session.worktreePath!;
         await access(wtPath);
-        await access(path.join(firstOpen.session.bugLogDir!, '7-frame.log'));
+        await access(path.join(firstOpen.session.bugLogDir!, 'log', '7-frame.log'));
+        assert.match(executedPrompts[0]!.text, /Read bug\.md first/i);
+        assert.match(executedPrompts[0]!.text, /grep\/rg/i);
         const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
             folders: Array<{ path: string; name?: string }>;
         };
@@ -900,6 +1050,92 @@ test('SessionManager.forceCloseSession aborts in-flight work and syncWithZenTao 
         assert.equal(store.getSession(59101)?.status, 'force_closed');
         assert.equal(store.getSession(59102)?.status, 'force_closed');
         assert.equal(store.getSession(59103)?.status, 'force');
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('SessionManager.openSession surfaces consolidated logcat/tmp directories in initial agent prompt', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-prompt-logcat-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const fixtureSrc = path.join(tmpRoot, 'tar-src');
+        await mkdir(path.join(fixtureSrc, 'android', 'logcat', '000001'), { recursive: true });
+        await writeFile(
+            path.join(fixtureSrc, 'android', 'logcat', '000001', '20261113-151640.log'),
+            'openTuner failed\n',
+            'utf8',
+        );
+        const tarPath = path.join(tmpRoot, 'sample.tar.zst');
+        await execFileAsync('tar', ['--zstd', '-cf', tarPath, '-C', fixtureSrc, '.']);
+        const tarBytes = await readFile(tarPath);
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: 'Radio openTuner failed',
+                    status: 'active',
+                    steps: '<p>Start radio</p>',
+                    assignedTo: 'yangxinxin',
+                    files: {
+                        '1580412': {
+                            id: toBugFileId(1580412),
+                            title: 'Tsplog.tar.zst',
+                            name: 'Tsplog.tar.zst',
+                            extension: 'zst',
+                            size: tarBytes.length,
+                            webPath: '/data/upload/1/202611/1580412',
+                            url: '/api.php/v2/?m=file&f=download&fileID=1580412',
+                        },
+                    },
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => {
+                await writeFile(destPath, tarBytes);
+                return { path: destPath, bytesWritten: tarBytes.length };
+            },
+        };
+
+        let capturedPrompt = '';
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-logcat-1',
+                    prompt: async (input) => {
+                        capturedPrompt = typeof input === 'string' ? input : JSON.stringify(input);
+                        return makePromptResult('acp-logcat-1', 'Analyzed');
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const opened = await manager.openSession(453560, { source: 'manual' });
+        assert.equal(opened.action, 'opened');
+        assert.match(capturedPrompt, /Consolidated logcat tmp directories:/);
+        assert.match(capturedPrompt, /android\/logcat\/tmp/);
+        assert.match(capturedPrompt, /20261113-151640 ~ 20261113-151640/);
+        assert.match(capturedPrompt, /grep\/rg/);
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

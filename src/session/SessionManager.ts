@@ -48,18 +48,43 @@ function defaultInitialPrompt(ctx: InitialPromptContext): string {
         ctx.downloadedFiles.length > 0
             ? ctx.downloadedFiles.map((filePath) => `- ${filePath}`).join('\n')
             : '(no attachments)';
-    return [
+    const logcatLines: string[] = [];
+    if (ctx.bugLog) {
+        for (const archive of ctx.bugLog.extractedArchives) {
+            for (const lc of archive.logcatDirs) {
+                const span =
+                    lc.timestamps.wallClockStart && lc.timestamps.wallClockEnd
+                        ? ` (${lc.timestamps.wallClockStart} ~ ${lc.timestamps.wallClockEnd}, ${lc.fileCount} files)`
+                        : ` (${lc.fileCount} files)`;
+                logcatLines.push(`- ${lc.tmpDir}${span}`);
+            }
+        }
+    }
+
+    const sections: string[] = [
         `Analyze ZenTao Bug #${ctx.bugId}: ${ctx.detail.bug.title}`,
         `Status: ${ctx.detail.bug.status}`,
         `Working directory: ${ctx.worktreePath}`,
         `BugLog directory: ${ctx.bugLogDir}`,
-        `Summary markdown: ${path.join(ctx.bugLogDir, 'bug.md')}`,
+        `Summary markdown (READ THIS FIRST): ${path.join(ctx.bugLogDir, 'bug.md')}`,
         `Raw JSON detail: ${path.join(ctx.bugLogDir, 'bug.json')}`,
         'Downloaded attachments:',
         fileLines,
+    ];
+
+    if (logcatLines.length > 0) {
+        sections.push('Consolidated logcat tmp directories:', ...logcatLines);
+    }
+
+    sections.push(
         '',
-        'Please inspect the BugLog materials and repository source code, and summarize the root cause.',
-    ].join('\n');
+        'Instructions:',
+        '1. Read bug.md first to understand the bug summary, circulation actions, inline screenshots (./media/), and extracted log paths.',
+        '2. For large logs (especially timestamped files under logcat/tmp/), DO NOT read entire log directories or giant files into context; pick only timestamped .log files around the fault time or filter with grep/rg.',
+        '3. Inspect relevant repository source code and summarize the root cause.',
+    );
+
+    return sections.join('\n');
 }
 
 function defaultFallbackPrompt(ctx: FallbackPromptContext): string {
@@ -322,6 +347,7 @@ export class SessionManager {
                             worktreePath: wtInfo.path,
                             bugLogDir: bugLog.bugLogDir,
                             downloadedFiles: bugLog.downloadedFiles,
+                            bugLog,
                         });
 
                     const promptResult = await acpSession.prompt(promptText, {

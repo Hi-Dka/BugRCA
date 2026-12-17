@@ -15,6 +15,7 @@ import {
     type ZenTaoBugDetailData,
     type ZenTaoBugListItem,
 } from '../../zentao';
+import { type BugLogMaterializationResult } from '../bugLog';
 import { type BugSessionStore } from '../store/BugSessionStore';
 
 /**
@@ -125,6 +126,7 @@ export interface InitialPromptContext {
     worktreePath: string;
     bugLogDir: string;
     downloadedFiles: readonly string[];
+    bugLog?: BugLogMaterializationResult | undefined;
 }
 
 /**

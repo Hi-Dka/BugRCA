@@ -188,8 +188,84 @@ test('parseBugDetailData parses full bug detail and nested actions', () => {
     assert.equal(detail.bug.id, 101);
     assert.deepEqual(detail.bug.files, {});
     assert.equal('assignedTo' in detail.bug, false);
+    assert.equal('severity' in detail.bug, false);
     assert.equal(detail.actions.length, 1);
     assert.equal(detail.actions[0]?.id, 501);
+    assert.equal('extra' in detail.actions[0]!, false);
+});
+
+test('parseBugDetailData parses extended summary fields, RCA fields, and action.extra', () => {
+    const detail = parseBugDetailData({
+        status: 'success',
+        bug: {
+            id: 453560,
+            title: 'Radio fails to search stations',
+            status: 'closed',
+            subStatus: 'Target is closed.',
+            projectName: 'JP360 ICA EX',
+            severity: 3,
+            pri: 2,
+            type: 'codeerror',
+            steps: '<p>Replay</p>',
+            openedBy: 'xianghongzhao',
+            openedDate: '2026-11-13 14:44:49',
+            openedBuild: 'trunk',
+            assignedTo: 'closed',
+            activatedCount: 1,
+            activatedDate: '2026-11-13 15:10:09',
+            resolution: 'fixed',
+            resolvedBy: 'yangxinxin',
+            resolvedDate: '2026-11-13 18:02:00',
+            resolvedBuild: 'trunk',
+            closedBy: 'fb-xiamaojun',
+            closedDate: '2026-11-16 13:19:17',
+            Bugreason: '<p>Part number mismatch</p>',
+            Bugcounterplan: '<p>Updated part number</p>',
+            Selftestresults: '<p>None</p>',
+            files: [],
+        },
+        actions: [
+            {
+                id: 6408360,
+                actor: 'xmdj-zhangxinlei',
+                action: 'resolved',
+                date: '2026-11-13 14:54:34',
+                comment: '<p>Need logs</p>',
+                extra: 'leakinfo',
+                files: [],
+                history: [],
+            },
+            {
+                id: 6408361,
+                actor: 'yangxinxin',
+                action: 'commented',
+                date: '2026-11-13 15:00:00',
+                comment: '',
+                extra: null,
+                history: [],
+            },
+        ],
+    });
+
+    assert.equal(detail.bug.projectName, 'JP360 ICA EX');
+    assert.equal(detail.bug.severity, 3);
+    assert.equal(detail.bug.pri, 2);
+    assert.equal(detail.bug.type, 'codeerror');
+    assert.equal(detail.bug.subStatus, 'Target is closed.');
+    assert.equal(detail.bug.openedBuild, 'trunk');
+    assert.equal(detail.bug.activatedCount, 1);
+    assert.equal(detail.bug.activatedDate, '2026-11-13 15:10:09');
+    assert.equal(detail.bug.resolution, 'fixed');
+    assert.equal(detail.bug.resolvedBy, 'yangxinxin');
+    assert.equal(detail.bug.resolvedDate, '2026-11-13 18:02:00');
+    assert.equal(detail.bug.resolvedBuild, 'trunk');
+    assert.equal(detail.bug.closedBy, 'fb-xiamaojun');
+    assert.equal(detail.bug.closedDate, '2026-11-16 13:19:17');
+    assert.equal(detail.bug.Bugreason, '<p>Part number mismatch</p>');
+    assert.equal(detail.bug.Bugcounterplan, '<p>Updated part number</p>');
+    assert.equal(detail.bug.Selftestresults, '<p>None</p>');
+    assert.equal(detail.actions[0]?.extra, 'leakinfo');
+    assert.equal('extra' in detail.actions[1]!, false);
 });
 
 test('parseProductListData and parseLoginData validate product and login payloads', () => {
