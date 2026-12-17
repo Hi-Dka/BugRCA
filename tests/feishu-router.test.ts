@@ -20,6 +20,7 @@ import { toBugId, type ZenTaoBugListItem } from '../src/zentao';
 import {
     BugSessionStore,
     SessionManager,
+    extractFinalResponseFromPromptResult,
     normalizeRcaReportMarkdown,
     stripReportFileHeader,
     writeBugReportMarkdown,
@@ -1115,4 +1116,81 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });
     }
+});
+
+test('strips multi-step English tool chatter and bounds verbose conclusions to 1-2 sentences in collapsed view', () => {
+    const englishPreambleWithGluedChunks = [
+        "I'll start by reading the bug summary and understanding the context.Now let me examine the screenshots and locate the failure window in the logs.The failure is at 00:44:16. Let me dig into the RadioHal logs around that time.The HMI retries in a tight loop. Now let me find the HAL-side (`radio-`/`fm-`/`dab-`) error at the first failure.Found the smoking gun. Let me trace when the `Bad file descriptor` first appeared and what preceded it.Let me check recent commits touching the DAB module open/CTS logic.",
+        '',
+        '## 结论摘要',
+        'DAB 数字模块上电后始终未收到首次 CTS 响应，导致 SPI 句柄关闭后仍遭调用并触发 `Bad file descriptor`；随后等待 STC 超时触发 `abort`，造成 HAL 反复崩溃重启且连带 FM 无声。',
+        '',
+        '## 关键证据',
+        '- `19691231-160008.log:49992`：`Timeout to wait first CTS`。',
+    ].join('\n');
+
+    const cleaned = normalizeRcaReportMarkdown(englishPreambleWithGluedChunks);
+    assert.ok(cleaned.startsWith('## 结论摘要'), `unexpected start: ${cleaned.slice(0, 60)}`);
+    assert.doesNotMatch(cleaned, /I'll start by/);
+    assert.doesNotMatch(cleaned, /Found the smoking gun/);
+
+    // Also test post-tool extraction on follow-up Q&A without structured headings via updates[]
+    const followUpFinal = extractFinalResponseFromPromptResult({
+        stopReason: 'end_turn',
+        text: "I'll inspect the file first.Now let me check git log.数字模块在 open() 超时后会关闭 fd，后续未判空直接 ioctl 触发 EBADF。",
+        updates: [
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: "I'll inspect the file first." },
+            },
+            {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-1',
+                title: 'Read file',
+                kind: 'read',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'Now let me check git log.' },
+            },
+            {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-2',
+                title: 'Git log',
+                kind: 'execute',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: {
+                    type: 'text',
+                    text: '数字模块在 open() 超时后会关闭 fd，后续未判空直接 ioctl 触发 EBADF。',
+                },
+            },
+        ],
+    });
+    assert.equal(
+        followUpFinal,
+        '数字模块在 open() 超时后会关闭 fd，后续未判空直接 ioctl 触发 EBADF。',
+    );
+
+    // Verbose >220-char conclusion is trimmed cleanly at sentence boundary without dropping the body
+    const verboseReport = [
+        '## 结论摘要',
+        'DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭，后续调用未检查返回值引发大量 Bad file descriptor 并最终 abort 重启。' +
+            '此外责任还涉及到这里一大段超长的补充解释细节与历史背景分析、各种跨模块耦合状态机描述、以及芯片供电晶振与台架硬件核查免责长句用于确保超出上限时会被截断。',
+        '',
+        '## 关键证据',
+        ...Array.from(
+            { length: 10 },
+            (_, idx) => `- \`digital_module.cpp:${169 + idx}\`：SPI 交互失败 EBADF 现场记录 ${idx + 1}。`,
+        ),
+    ].join('\n');
+
+    const brief = buildBriefReportSummary(verboseReport);
+    assert.equal(brief.collapsible, true);
+    assert.match(brief.summary, /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/);
+    assert.doesNotMatch(brief.summary, /免责长句/);
+    assert.match(brief.summary, /展开查看/);
 });

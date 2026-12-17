@@ -1,3 +1,5 @@
+import { type SessionUpdate } from '../agent';
+
 const FENCE_LINE_REGEX = /^\s*```/;
 const ATX_HEADING_LINE_REGEX = /^(#{1,4})[ \t]+(.+?)\s*$/;
 const SUMMARY_HEADING_REGEX =
@@ -101,26 +103,20 @@ function separateGluedHeadings(text: string): string {
     return out.join('\n');
 }
 
-const LEAD_IN_FILLER_REGEX =
-    /^(?:(?:I(?:'ll| will| am going to)|Let me|First,?\s+(?:I'll|let me))\b|好的[，,]?\s*(?:我|先)|收到[，,]?|我(?:先|来|将先)|下面(?:开始)?|让我先)/i;
-
 function isConversationalFillerOnly(lines: readonly string[]): boolean {
     const nonEmpty = lines.map((line) => line.trim()).filter((line) => line.length > 0);
-    if (nonEmpty.length === 0 || nonEmpty.length > 3) {
+    if (nonEmpty.length === 0 || nonEmpty.length > 8) {
         return false;
     }
     const joined = nonEmpty.join(' ');
-    if (joined.length > 240) {
+    if (joined.length > 2000) {
         return false;
     }
     for (const line of nonEmpty) {
         if (/^(?:#|[-*+>]\s|\d+[.)]\s|Bug\s*#\d+)/i.test(line)) {
             return false;
         }
-        if (line.includes('已完成分析') || /:\d+\b/.test(line)) {
-            return false;
-        }
-        if (!LEAD_IN_FILLER_REGEX.test(line) && (line.includes('`') || line.includes('/'))) {
+        if (line.includes('已完成分析')) {
             return false;
         }
     }
@@ -269,6 +265,27 @@ export function splitStructuredReportSections(normalizedText: string): ParsedStr
     };
 }
 
+function sliceLineAtSentenceOrBudget(line: string, budget: number): string {
+    const bounded = sliceSafely(line, budget);
+    const minSentenceOffset = Math.floor(budget * 0.45);
+    let lastEnd = -1;
+    for (let i = bounded.length - 1; i >= minSentenceOffset; i--) {
+        const ch = bounded[i];
+        if (ch === '。' || ch === '；' || ch === '!' || ch === '！') {
+            lastEnd = i + 1;
+            break;
+        }
+        if (ch === '.' && (i === bounded.length - 1 || bounded[i + 1] === ' ')) {
+            lastEnd = i + 1;
+            break;
+        }
+    }
+    if (lastEnd > 0) {
+        return bounded.slice(0, lastEnd).trimEnd();
+    }
+    return `${bounded.trimEnd()}...`;
+}
+
 function truncateLineBudget(
     text: string,
     maxChars: number,
@@ -286,10 +303,13 @@ function truncateLineBudget(
             wasTrimmed = true;
             break;
         }
-        const nextLen = totalChars + (previewLines.length > 0 ? 1 : 0) + line.length;
+        const separatorLen = previewLines.length > 0 ? 1 : 0;
+        const nextLen = totalChars + separatorLen + line.length;
         if (nextLen > maxChars) {
-            if (previewLines.length === 0) {
-                previewLines.push(`${sliceSafely(line, maxChars).trimEnd()}...`);
+            const remaining = maxChars - totalChars - separatorLen;
+            if (previewLines.length === 0 || (remaining >= 40 && line.trim().length > 0)) {
+                const effectiveBudget = Math.max(24, remaining);
+                previewLines.push(sliceLineAtSentenceOrBudget(line, effectiveBudget));
             }
             wasTrimmed = true;
             break;
@@ -309,10 +329,64 @@ function truncateLineBudget(
     }
 
     let result = previewLines.join('\n').trimEnd();
-    if (wasTrimmed && appendEllipsisWhenTrimmed && !result.endsWith('...') && fenceCount % 2 === 0) {
+    if (
+        wasTrimmed &&
+        appendEllipsisWhenTrimmed &&
+        !result.endsWith('...') &&
+        !result.endsWith('。') &&
+        fenceCount % 2 === 0
+    ) {
         result = `${result}\n...`;
     }
     return { text: result, wasTrimmed };
+}
+
+/**
+ * Extracts the final post-tool-call agent answer when `updates` contain tool calls and a
+ * completed final answer follows the last tool execution, stripping pre-tool narration even
+ * on unstructured follow-up Q&A replies.
+ */
+export function extractFinalResponseFromPromptResult(promptResult: {
+    text: string;
+    stopReason?: string | undefined;
+    updates?: readonly SessionUpdate[] | undefined;
+}): string {
+    const rawFallback = promptResult.text.trim();
+    const updates = promptResult.updates;
+    const isCompleted = !promptResult.stopReason || promptResult.stopReason === 'end_turn';
+
+    if (isCompleted && updates && updates.length > 0) {
+        let sawTool = false;
+        let postToolText = '';
+
+        for (const update of updates) {
+            if (
+                update.sessionUpdate === 'tool_call' ||
+                update.sessionUpdate === 'tool_call_update'
+            ) {
+                sawTool = true;
+                postToolText = '';
+            } else if (
+                update.sessionUpdate === 'agent_message_chunk' &&
+                update.content.type === 'text'
+            ) {
+                postToolText += update.content.text;
+            }
+        }
+
+        const trimmedPost = postToolText.trim();
+        if (
+            sawTool &&
+            trimmedPost.length > 0 &&
+            (trimmedPost.length >= 20 ||
+                /^#{1,3}[ \t]+/.test(trimmedPost) ||
+                /[\u4e00-\u9fff]/.test(trimmedPost))
+        ) {
+            return normalizeRcaReportMarkdown(trimmedPost) || trimmedPost;
+        }
+    }
+
+    return normalizeRcaReportMarkdown(rawFallback) || rawFallback;
 }
 
 /**

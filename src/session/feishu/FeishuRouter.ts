@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { type SessionUpdate } from '../../agent';
 import {
     type CardActionEvent,
     type CardBuilder,
@@ -13,6 +14,7 @@ import { logger } from '../../utils/logger';
 import { type BugId, toBugId } from '../../zentao';
 import { SessionError } from '../errors/SessionError';
 import {
+    extractFinalResponseFromPromptResult,
     formatMarkdownForFeishuCard,
     normalizeRcaReportMarkdown,
     stripReportFileHeader,
@@ -698,7 +700,8 @@ export class FeishuRouter {
         const stopReason = turn.promptResult.stopReason;
         const isInterrupted = stopReason !== 'end_turn';
         const rawText = turn.promptResult.text.trim();
-        const normalizedText = rawText.length > 0 ? normalizeRcaReportMarkdown(rawText) || rawText : '';
+        const normalizedText =
+            rawText.length > 0 ? extractFinalResponseFromPromptResult(turn.promptResult) : '';
         const fullMarkdown =
             normalizedText.length > 0
                 ? normalizedText
@@ -729,7 +732,13 @@ export class FeishuRouter {
     private buildOpenCompletionSnapshot(
         outcome: {
             session: BugSessionRecord;
-            promptResult?: { text: string; stopReason: string } | undefined;
+            promptResult?:
+                | {
+                      text: string;
+                      stopReason: string;
+                      updates?: readonly SessionUpdate[] | undefined;
+                  }
+                | undefined;
         },
         mode: 'normal' | 'force',
     ): ReportCardSnapshot {
@@ -738,7 +747,9 @@ export class FeishuRouter {
         const isInterrupted = stopReason !== undefined && stopReason !== 'end_turn';
         const rawText = outcome.promptResult?.text?.trim() ?? '';
         const normalizedPrompt =
-            rawText.length > 0 ? normalizeRcaReportMarkdown(rawText) || rawText : '';
+            outcome.promptResult && rawText.length > 0
+                ? extractFinalResponseFromPromptResult(outcome.promptResult)
+                : '';
         const storedSummary = outcome.session.summary?.trim() ?? '';
         const normalizedSummary =
             storedSummary.length > 0 ? normalizeRcaReportMarkdown(storedSummary) || storedSummary : '';

@@ -24,6 +24,7 @@ interface ActiveTurnBuffer {
     updates: SessionUpdate[];
     text: string;
     thoughts: string;
+    sawToolBoundary: boolean;
 }
 
 /**
@@ -130,6 +131,7 @@ export class AgentSession {
             updates: [],
             text: '',
             thoughts: '',
+            sawToolBoundary: false,
         };
         this.activeTurn = turn;
 
@@ -232,7 +234,20 @@ export class AgentSession {
         if (this.activeTurn) {
             this.activeTurn.updates.push(update);
             if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+                if (
+                    this.activeTurn.sawToolBoundary &&
+                    this.activeTurn.text.length > 0 &&
+                    !this.activeTurn.text.endsWith('\n')
+                ) {
+                    this.activeTurn.text += '\n\n';
+                }
+                this.activeTurn.sawToolBoundary = false;
                 this.activeTurn.text += update.content.text;
+            } else if (
+                update.sessionUpdate === 'tool_call' ||
+                update.sessionUpdate === 'tool_call_update'
+            ) {
+                this.activeTurn.sawToolBoundary = true;
             } else if (
                 update.sessionUpdate === 'agent_thought_chunk' &&
                 update.content.type === 'text'
