@@ -21,6 +21,7 @@ import {
     stripArchiveExtension,
 } from '../utils';
 import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugFile } from '../zentao';
+import { normalizeRcaReportMarkdown } from './reportFormat';
 import { type SessionZenTaoClient } from './types/SessionTypes';
 
 const log = logger.tag('bugLog');
@@ -1010,6 +1011,8 @@ export async function writeBugReportMarkdown(options: WriteBugReportOptions): Pr
         options.stopReason && options.stopReason !== 'end_turn'
             ? `中断（${options.stopReason}）`
             : '已完成';
+    const body = normalizeRcaReportMarkdown(options.reportText) || options.reportText.trim();
+    const startsWithHeading = /^#{1,3}[ \t]+/.test(body);
 
     const sections = [
         `# Bug #${options.bugId} RCA 分析报告`,
@@ -1018,10 +1021,7 @@ export async function writeBugReportMarkdown(options: WriteBugReportOptions): Pr
         `- **生成时间：** ${timestamp}`,
         `- **分析状态：** ${statusNote}`,
         '',
-        '## 根因分析',
-        '',
-        options.reportText.trim(),
-        '',
+        ...(startsWithHeading ? [body, ''] : ['## 根因分析', '', body, '']),
     ];
 
     await mkdir(options.bugLogDir, { recursive: true });
@@ -1042,6 +1042,7 @@ export async function appendBugReportFollowUp(
         options.stopReason && options.stopReason !== 'end_turn'
             ? `（中断：${options.stopReason}）`
             : '';
+    const answer = normalizeRcaReportMarkdown(options.answer) || options.answer.trim();
 
     await mkdir(options.bugLogDir, { recursive: true });
     try {
@@ -1065,7 +1066,7 @@ export async function appendBugReportFollowUp(
         options.prompt.trim(),
         '',
         '**回复：**',
-        options.answer.trim(),
+        answer,
         '',
     ].join('\n');
 

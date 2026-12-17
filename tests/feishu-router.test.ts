@@ -20,14 +20,19 @@ import { toBugId, type ZenTaoBugListItem } from '../src/zentao';
 import {
     BugSessionStore,
     SessionManager,
+    normalizeRcaReportMarkdown,
+    stripReportFileHeader,
+    writeBugReportMarkdown,
     type SessionAgentClient,
     type SessionZenTaoClient,
 } from '../src/session';
 import {
     FeishuRouter,
+    buildBriefReportSummary,
     buildBugCard,
     buildFormatErrorCard,
     buildZenTaoBugUrl,
+    formatMarkdownForFeishuCard,
     parseFeishuCommand,
     truncateCardMarkdown,
     type FeishuNotificationAdapter,
@@ -895,5 +900,83 @@ test('FeishuRouter persists report.md, supports expand/collapse report toggling,
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('structured report normalization, Feishu lark_md formatting, smart collapsed summary, and report.md header handling', async () => {
+    const gluedRaw = [
+        "I'll start by reading the bug summary.## 结论摘要",
+        '- **问题归因：** `digital_module.cpp` 等待 CTS 超时。',
+        '- **触发机制：** 上电时序未完成即发起 SPI 通信，包含示例 `x## y` 保持原样。',
+        '- **置信度：** 高（日志与源码互相印证）',
+        '',
+        '## 关键证据',
+        '### 日志证据',
+        '| 文件 | 关键字 | 说明 |',
+        '| :--- | :--- | :--- |',
+        '| `20250618-004404.log` | `Timeout to wait first CTS` | 模块打开失败 |',
+        '```cpp',
+        'int ret = wait_first_cts();',
+        '```',
+        '',
+        '## 修复建议',
+        '1. **优先修复点：** 调整上电延时并增加状态检查。',
+    ].join('\n');
+
+    const normalized = normalizeRcaReportMarkdown(gluedRaw);
+    assert.ok(normalized.startsWith('## 结论摘要'), `unexpected start: ${normalized.slice(0, 60)}`);
+    assert.doesNotMatch(normalized, /I'll start by reading/);
+    assert.match(normalized, /`x## y`/);
+
+    // Already-analyzed banner before structured heading is preserved
+    const alreadyText = normalizeRcaReportMarkdown(
+        'Bug #59888 已完成分析，无需重复分析。\n\n## 结论摘要\n- **问题归因：** 测试原因',
+    );
+    assert.match(alreadyText, /^Bug #59888 已完成分析/);
+
+    // Chinese lead-in referencing a log path is stripped before ## 结论摘要
+    const zhChatterCleaned = normalizeRcaReportMarkdown(
+        '好的，我先查看 BugLog/463845/bug.md 确认详情。\n\n## 结论摘要\n- **问题归因：** 测试原因',
+    );
+    assert.ok(zhChatterCleaned.startsWith('## 结论摘要'));
+
+    // Collapsed summary extracts only 结论摘要 + Feishu formatting
+    const brief = buildBriefReportSummary(gluedRaw);
+    assert.equal(brief.collapsible, true);
+    assert.match(brief.summary, /\*\*▸ 结论摘要\*\*/);
+    assert.match(brief.summary, /digital_module\.cpp/);
+    assert.match(brief.summary, /展开查看/);
+    assert.doesNotMatch(brief.summary, /关键证据/);
+    assert.doesNotMatch(brief.summary, /调整上电延时/);
+
+    // Full Feishu card formatting converts headings, tables, and strips ``` code fences
+    const formattedFull = formatMarkdownForFeishuCard(normalized);
+    assert.doesNotMatch(formattedFull, /^##\s/m);
+    assert.doesNotMatch(formattedFull, /```/);
+    assert.doesNotMatch(formattedFull, /\| :--- \|/);
+    assert.match(formattedFull, /\*\*▸ 关键证据\*\*/);
+    assert.match(formattedFull, /\*\*• 日志证据\*\*/);
+    assert.match(formattedFull, /\*\*`20250618-004404\.log`\*\*/);
+    assert.match(formattedFull, /^> int ret = wait_first_cts\(\);$/m);
+
+    // Structured report.md omits redundant "## 根因分析" wrapper and strips cleanly on reload
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'bugrca-report-format-'));
+    try {
+        const reportPath = await writeBugReportMarkdown({
+            bugLogDir: tmpDir,
+            bugId: 463845,
+            title: '收音机无法收听频道',
+            reportText: gluedRaw,
+        });
+        const onDisk = await readFile(reportPath, 'utf8');
+        assert.match(onDisk, /^# Bug #463845 RCA 分析报告/m);
+        assert.match(onDisk, /^## 结论摘要/m);
+        assert.doesNotMatch(onDisk, /^## 根因分析/m);
+
+        const reloadedBody = stripReportFileHeader(onDisk);
+        assert.ok(reloadedBody.startsWith('## 结论摘要'));
+        assert.doesNotMatch(reloadedBody, /^# Bug #463845 RCA 分析报告/m);
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true });
     }
 });

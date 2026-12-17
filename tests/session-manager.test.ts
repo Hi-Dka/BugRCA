@@ -1146,6 +1146,8 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
         assert.match(capturedPrompt, /android\/logcat\/tmp/);
         assert.match(capturedPrompt, /20261113-151640 ~ 20261113-151640/);
         assert.match(capturedPrompt, /grep\/rg/);
+        assert.match(capturedPrompt, /## 结论摘要/);
+        assert.match(capturedPrompt, /NEVER call write\/edit tools/);
         const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
             folders: Array<{ name?: string; path: string }>;
         };

@@ -19,6 +19,7 @@ import {
     prepareBugLogDirectory,
     writeBugReportMarkdown,
 } from './bugLog';
+import { normalizeRcaReportMarkdown } from './reportFormat';
 import { SessionError } from './errors/SessionError';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
@@ -130,7 +131,8 @@ function defaultInitialPrompt(ctx: InitialPromptContext): string {
         '1. Read bug.md first to understand the bug summary, circulation actions, inline screenshots (./media/), and extracted log paths.',
         '2. For large logs (especially timestamped files under logcat/tmp/), DO NOT read entire log directories or giant files into context; pick only timestamped .log files around the fault time or filter with grep/rg.',
         '3. Prefer built-in read/grep/glob/list tools whenever possible. When using shell commands, run ONLY simple read-only commands (ls, grep, rg, head, tail, sed -n \'<start>,<end>p\', find, git log/show/diff/status/blame) joined by &&, ;, ||, or |. NEVER use for/while loops, subshells, $(), backticks, or output redirection to files (only 2>/dev/null and 2>&1 are permitted), otherwise the permission guard will reject the command and abort the turn.',
-        '4. Inspect relevant repository source code and summarize the root cause.',
+        '4. Stay strictly read-only: NEVER call write/edit tools or attempt to create report.md directly. Return your structured report directly as your reply; BugRCA will automatically persist it to report.md and deliver it to Feishu.',
+        '5. Start your final report directly with "## 结论摘要" (no preamble like "I\'ll start by..."), avoid Markdown tables and fenced code blocks so Feishu cards render cleanly, and follow these sections: "## 结论摘要" (concise bullets: 问题归因 / 触发机制 / 置信度), "## 关键证据" ("### 日志证据" & "### 源码定位"), "## 排查链路还原", "## 修复建议", and optional "## 待确认项".',
     );
 
     return sections.join('\n');
@@ -445,12 +447,14 @@ export class SessionManager {
                     }
 
                     this.throwIfAborted(signal, bugId);
-                    if (promptResult.text.trim().length > 0) {
+                    const normalizedReportText =
+                        normalizeRcaReportMarkdown(promptResult.text) || promptResult.text.trim();
+                    if (normalizedReportText.length > 0) {
                         await writeBugReportMarkdown({
                             bugLogDir: persistentBugLogDir,
                             bugId,
                             title: detail.bug.title,
-                            reportText: promptResult.text,
+                            reportText: normalizedReportText,
                             stopReason: promptResult.stopReason,
                             createdAt: this.config.now(),
                         }).catch((reportErr: unknown) => {
@@ -463,7 +467,7 @@ export class SessionManager {
                     const activeSession = this.config.store.markActive(bugId, {
                         agentSessionId: acpSession.sessionId,
                         status: isForceMode ? 'force' : 'active',
-                        summary: promptResult.text,
+                        summary: normalizedReportText,
                         now: this.config.now().toISOString(),
                     });
 
@@ -650,13 +654,15 @@ export class SessionManager {
                     }
 
                     this.throwIfAborted(signal, bugId);
-                    if (session.bugLogDir && promptResult.text.trim().length > 0) {
+                    const normalizedAnswer =
+                        normalizeRcaReportMarkdown(promptResult.text) || promptResult.text.trim();
+                    if (session.bugLogDir && normalizedAnswer.length > 0) {
                         await appendBugReportFollowUp({
                             bugLogDir: session.bugLogDir,
                             bugId,
                             title: session.title,
                             prompt,
-                            answer: promptResult.text,
+                            answer: normalizedAnswer,
                             stopReason: promptResult.stopReason,
                             timestamp: this.config.now(),
                         }).catch((reportErr: unknown) => {
@@ -667,7 +673,7 @@ export class SessionManager {
                     }
 
                     const nextSummary =
-                        promptResult.text.trim().length > 0 ? promptResult.text : session.summary;
+                        normalizedAnswer.length > 0 ? normalizedAnswer : session.summary;
                     const updated = this.config.store.updateTurnResult(bugId, {
                         agentSessionId: acpSession.sessionId,
                         ...(nextSummary !== undefined && { summary: nextSummary }),

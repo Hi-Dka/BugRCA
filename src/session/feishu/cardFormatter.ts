@@ -1,12 +1,21 @@
 import { type CardBuilder, type CardButtonType, type CardColorTheme } from '../../notification';
 import { type BugId } from '../../zentao';
+import {
+    extractCollapsedReportPreview,
+    formatMarkdownForFeishuCard,
+    normalizeRcaReportMarkdown,
+} from '../reportFormat';
 import { type ParsedFeishuCommand } from './types';
+
+export { formatMarkdownForFeishuCard, normalizeRcaReportMarkdown };
 
 export const DEFAULT_MAX_CARD_MARKDOWN_LENGTH = 12_000;
 export const REPORT_COLLAPSE_MIN_CHARS = 380;
 export const REPORT_COLLAPSE_MIN_LINES = 8;
 const BRIEF_REPORT_MAX_CHARS = 320;
 const BRIEF_REPORT_MAX_LINES = 6;
+const STRUCTURED_SUMMARY_MAX_CHARS = 560;
+const STRUCTURED_SUMMARY_MAX_LINES = 10;
 
 export interface BugCardField {
     label: string;
@@ -98,7 +107,12 @@ export function truncateCardMarkdown(
     }
 
     const headBudget = normalizedLimit - suffix.length;
-    const head = sliceWithoutBrokenSurrogate(text, headBudget).trimEnd();
+    let head = sliceWithoutBrokenSurrogate(text, headBudget);
+    const lastNewline = head.lastIndexOf('\n');
+    if (lastNewline >= Math.floor(headBudget * 0.7)) {
+        head = head.slice(0, lastNewline);
+    }
+    head = head.trimEnd();
     return {
         text: `${head}${suffix}`,
         truncated: true,
@@ -176,49 +190,29 @@ export function buildBriefReportSummary(text: string): {
     summary: string;
     collapsible: boolean;
 } {
-    const trimmed = text.trim();
-    const lines = trimmed.split(/\r?\n/);
-    if (
-        trimmed.length <= REPORT_COLLAPSE_MIN_CHARS &&
-        lines.length <= REPORT_COLLAPSE_MIN_LINES
-    ) {
-        return { summary: text, collapsible: false };
+    const normalized = normalizeRcaReportMarkdown(text) || text.trim();
+    const { previewMarkdown, collapsible, totalChars } = extractCollapsedReportPreview(
+        normalized,
+        {
+            minCollapseChars: REPORT_COLLAPSE_MIN_CHARS,
+            minCollapseLines: REPORT_COLLAPSE_MIN_LINES,
+            maxBriefChars: BRIEF_REPORT_MAX_CHARS,
+            maxBriefLines: BRIEF_REPORT_MAX_LINES,
+            maxStructuredSummaryChars: STRUCTURED_SUMMARY_MAX_CHARS,
+            maxStructuredSummaryLines: STRUCTURED_SUMMARY_MAX_LINES,
+        },
+    );
+    const formattedPreview = formatMarkdownForFeishuCard(previewMarkdown);
+    if (!collapsible) {
+        return {
+            summary: formattedPreview || text,
+            collapsible: false,
+        };
     }
 
-    const previewLines: string[] = [];
-    let totalChars = 0;
-
-    for (const line of lines) {
-        if (previewLines.length >= BRIEF_REPORT_MAX_LINES) {
-            break;
-        }
-        const nextLen = totalChars + (previewLines.length > 0 ? 1 : 0) + line.length;
-        if (nextLen > BRIEF_REPORT_MAX_CHARS) {
-            if (previewLines.length === 0) {
-                previewLines.push(
-                    `${sliceWithoutBrokenSurrogate(line, BRIEF_REPORT_MAX_CHARS).trimEnd()}...`,
-                );
-            }
-            break;
-        }
-        previewLines.push(line);
-        totalChars = nextLen;
-    }
-
-    // Avoid leaving an unclosed Markdown code fence inside the collapsed preview.
-    let fenceCount = 0;
-    for (const line of previewLines) {
-        if (/^\s*```/.test(line)) {
-            fenceCount += 1;
-        }
-    }
-    if (fenceCount % 2 === 1) {
-        previewLines.push('```');
-    }
-
-    const head = previewLines.join('\n').trimEnd();
+    const head = formattedPreview || previewMarkdown.trimEnd();
     return {
-        summary: `${head}\n\n*（完整报告共 ${trimmed.length} 字，点击下方按钮展开查看）*`,
+        summary: `${head}\n\n*（完整报告共 ${totalChars} 字，点击下方按钮展开查看）*`,
         collapsible: true,
     };
 }

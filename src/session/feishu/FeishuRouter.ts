@@ -6,6 +6,11 @@ import { logger } from '../../utils/logger';
 import { type BugId, toBugId } from '../../zentao';
 import { SessionError } from '../errors/SessionError';
 import {
+    formatMarkdownForFeishuCard,
+    normalizeRcaReportMarkdown,
+    stripReportFileHeader,
+} from '../reportFormat';
+import {
     type ActiveOpenSessionResult,
     type BugSessionRecord,
     type OpenSessionResult,
@@ -682,9 +687,10 @@ export class FeishuRouter {
         const stopReason = turn.promptResult.stopReason;
         const isInterrupted = stopReason !== 'end_turn';
         const rawText = turn.promptResult.text.trim();
+        const normalizedText = rawText.length > 0 ? normalizeRcaReportMarkdown(rawText) || rawText : '';
         const fullMarkdown =
-            rawText.length > 0
-                ? turn.promptResult.text
+            normalizedText.length > 0
+                ? normalizedText
                 : isInterrupted
                   ? '（本轮分析在输出正文前被中断）'
                   : '（Agent 本轮未返回文本内容）';
@@ -721,11 +727,16 @@ export class FeishuRouter {
         const stopReason = outcome.promptResult?.stopReason;
         const isInterrupted = stopReason !== undefined && stopReason !== 'end_turn';
         const rawText = outcome.promptResult?.text?.trim() ?? '';
+        const normalizedPrompt =
+            rawText.length > 0 ? normalizeRcaReportMarkdown(rawText) || rawText : '';
+        const storedSummary = outcome.session.summary?.trim() ?? '';
+        const normalizedSummary =
+            storedSummary.length > 0 ? normalizeRcaReportMarkdown(storedSummary) || storedSummary : '';
         const fullMarkdown =
-            rawText.length > 0
-                ? outcome.promptResult!.text
-                : outcome.session.summary?.trim()
-                  ? outcome.session.summary
+            normalizedPrompt.length > 0
+                ? normalizedPrompt
+                : normalizedSummary.length > 0
+                  ? normalizedSummary
                   : isInterrupted
                     ? '（本轮分析在输出正文前被中断）'
                     : mode === 'force'
@@ -770,7 +781,10 @@ export class FeishuRouter {
         messageId: string,
         session: BugSessionRecord,
     ): Promise<void> {
-        const summary = session.summary?.trim() || '（暂无分析摘要）';
+        const rawSummary = session.summary?.trim() ?? '';
+        const summary =
+            (rawSummary.length > 0 ? normalizeRcaReportMarkdown(rawSummary) || rawSummary : '') ||
+            '（暂无分析摘要）';
         const fullMarkdown = `Bug #${session.bugId} 已完成分析，无需重复分析。\n\n${summary}`;
         const brief = buildBriefReportSummary(fullMarkdown);
 
@@ -835,7 +849,7 @@ export class FeishuRouter {
             maxMarkdownLength: this.maxCardMarkdownLength,
             markdown: snapshot.collapsible && !expanded
                 ? snapshot.briefMarkdown
-                : snapshot.fullMarkdown,
+                : formatMarkdownForFeishuCard(snapshot.fullMarkdown) || snapshot.fullMarkdown,
             ...(snapshot.footerNote !== undefined && { footerNote: snapshot.footerNote }),
             ...(buttons.length > 0 && { buttons }),
         });
@@ -868,7 +882,9 @@ export class FeishuRouter {
             return undefined;
         }
 
-        let fullText = session.summary?.trim() ?? '';
+        const rawSummary = session.summary?.trim() ?? '';
+        let fullText =
+            rawSummary.length > 0 ? normalizeRcaReportMarkdown(rawSummary) || rawSummary : '';
         if (session.bugLogDir) {
             try {
                 const diskReport = await readFile(
@@ -876,7 +892,7 @@ export class FeishuRouter {
                     'utf8',
                 );
                 if (diskReport.trim().length > 0) {
-                    fullText = diskReport.trim();
+                    fullText = stripReportFileHeader(diskReport) || diskReport.trim();
                 }
             } catch {
                 // Fall back to stored session summary when report.md is unavailable.
