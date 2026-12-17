@@ -254,12 +254,13 @@ export class CardBuilder {
             panelElements.push(...options.elements);
         }
 
+        // Feishu Card 2.0 collapsible_panel requires 1-value or explicit 4-value padding (rejects 2-value shorthand).
         const panel: CardCollapsiblePanelElement = {
             tag: 'collapsible_panel',
             expanded: options.expanded ?? false,
             direction: 'vertical',
             vertical_spacing: '8px',
-            padding: '8px 12px',
+            padding: '8px 12px 8px 12px',
             background_color: options.backgroundColor ?? 'grey',
             border: {
                 color: options.borderColor ?? 'grey',
@@ -271,7 +272,7 @@ export class CardBuilder {
                     content: options.title,
                 },
                 vertical_align: 'center',
-                padding: '4px 0px',
+                padding: '4px 8px 4px 8px',
                 icon_position: 'right',
                 icon_expanded_angle: -180,
             },

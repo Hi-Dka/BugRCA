@@ -216,6 +216,19 @@ test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, 
     assert.doesNotMatch(fullCardJson, /"tag":"action"/);
     assert.doesNotMatch(fullCardJson, /在禅道中打开/);
 
+    const collapsibleBugCard = buildBugCard(() => new CardBuilder(), {
+        bugId: 463845,
+        color: 'green',
+        bugTitle: 'Radio no audio',
+        markdown: '芯片未返回 CTS 握手超时。',
+        collapsiblePanel: {
+            title: '查看详细报告',
+            markdown: '## 关键证据\n- SPI timeout',
+            expanded: false,
+        },
+    }).build();
+    assertCollapsiblePanelsValid(collapsibleBugCard);
+
     const missingActionCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
         reason: 'missing_action',
@@ -302,6 +315,29 @@ test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, 
     assert.equal(singleCard.card_link?.url, 'https://zd.bicv.com/bug-view-463845.html');
     assert.doesNotMatch(JSON.stringify(singleCard), /`/);
 });
+
+function assertCollapsiblePanelsValid(payload: FeishuCardV2Payload): void {
+    const paddingRe = /^(?:\d+px|\d+px \d+px \d+px \d+px)$/;
+    for (const element of payload.body.elements) {
+        if (element.tag !== 'collapsible_panel') {
+            continue;
+        }
+        const panel = element as {
+            padding?: string;
+            header?: { padding?: string };
+        };
+        assert.equal(panel.padding, '8px 12px 8px 12px');
+        assert.match(panel.padding ?? '', paddingRe);
+        assert.equal(panel.header?.padding, '4px 8px 4px 8px');
+        assert.match(panel.header?.padding ?? '', paddingRe);
+        for (const raw of [panel.padding!, panel.header!.padding!]) {
+            for (const token of raw.split(' ')) {
+                const px = Number.parseInt(token.slice(0, -2), 10);
+                assert.ok(px >= 0 && px <= 28, `panel padding out of range: ${raw}`);
+            }
+        }
+    }
+}
 
 interface RecordedReply {
     messageId: string;
@@ -622,6 +658,15 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
                 notification.repliesFor('m_59002_ana_closed')[0]?.payload.header?.template,
                 'grey',
             );
+            const closedCard = notification.repliesFor('m_59002_ana_closed')[0]!.payload;
+            assert.ok(
+                closedCard.body.elements.some((el) => el.tag === 'collapsible_panel'),
+                'closed card should embed collapsible_panel for historical summary',
+            );
+            assertCollapsiblePanelsValid(closedCard);
+            for (const reply of notification.replies) {
+                assertCollapsiblePanelsValid(reply.payload);
+            }
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59002_chat_closed', text: '/59002 hello?' }),
             );
@@ -1016,6 +1061,7 @@ test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details
             assert.match(JSON.stringify(panel.elements), /调整 digital_module\.cpp/);
             assert.match(JSON.stringify(panel.elements), /## 详细排查过程/);
             assert.equal(extractCardButtons(completedCard).length, 0);
+            assertCollapsiblePanelsValid(completedCard);
 
             // 3. Verify report.md replaced by completed resumed report (no partial snippet or 追问记录)
             const session = store.getSession(59201);
@@ -1246,6 +1292,7 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
             assert.equal(pollerPanel.expanded, false);
             assert.match(JSON.stringify(pollerPanel.elements), /handleCallback/);
             assert.equal(extractCardButtons(pollerCard).length, 0);
+            assertCollapsiblePanelsValid(pollerCard);
 
             // 3. Error & closed notifications also route to user_id:u_yxx with concise header tags
             await router.notifyPollerOpenError({

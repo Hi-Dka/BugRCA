@@ -196,6 +196,19 @@ test('MessageApi resolves defaultUserId, defaultOpenId, and defaultChatId in pri
 });
 
 
+function assertValidFeishuPanelPadding(value: string | undefined, label: string): void {
+    assert.equal(typeof value, 'string', `${label} must be defined`);
+    assert.match(
+        value!,
+        /^(?:\d+px|\d+px \d+px \d+px \d+px)$/,
+        `${label} must use single-value or 4-value px syntax, got: ${value}`,
+    );
+    for (const part of value!.split(' ')) {
+        const px = Number.parseInt(part.slice(0, -2), 10);
+        assert.ok(px >= 0 && px <= 28, `${label} value ${part} must be within [0, 28]px`);
+    }
+}
+
 test('CardBuilder emits valid Feishu Card JSON 2.0 payloads without deprecated 1.0 constructs', () => {
     const payload = new CardBuilder()
         .setTitle('#463845 Radio no audio', 'green')
@@ -235,8 +248,27 @@ test('CardBuilder emits valid Feishu Card JSON 2.0 payloads without deprecated 1
     assert.equal(payload.header?.text_tag_list?.[0]?.text.content, '已锁定');
 
     assert.equal(payload.body.elements[0]?.tag, 'markdown');
-    assert.equal(payload.body.elements[1]?.tag, 'collapsible_panel');
-    assert.equal(payload.body.elements[2]?.tag, 'column_set');
+    const panel = payload.body.elements[1] as {
+        tag: string;
+        padding?: string;
+        vertical_spacing?: string;
+        border?: { corner_radius?: string };
+        header?: { padding?: string };
+    };
+    assert.equal(panel.tag, 'collapsible_panel');
+    assert.equal(panel.padding, '8px 12px 8px 12px');
+    assert.equal(panel.header?.padding, '4px 8px 4px 8px');
+    assert.equal(panel.vertical_spacing, '8px');
+    assert.equal(panel.border?.corner_radius, '6px');
+    assertValidFeishuPanelPadding(panel.padding, 'collapsible_panel.padding');
+    assertValidFeishuPanelPadding(panel.header?.padding, 'collapsible_panel.header.padding');
+
+    const fieldRow = payload.body.elements[2] as {
+        tag: string;
+        horizontal_spacing?: string;
+    };
+    assert.equal(fieldRow.tag, 'column_set');
+    assert.equal(fieldRow.horizontal_spacing, '12px');
     assert.equal(payload.body.elements[3]?.tag, 'markdown');
     assert.equal(
         (payload.body.elements[3] as { text_size?: string }).text_size,
@@ -244,9 +276,11 @@ test('CardBuilder emits valid Feishu Card JSON 2.0 payloads without deprecated 1
     );
     const buttonRow = payload.body.elements[4] as {
         tag: string;
+        horizontal_spacing?: string;
         columns: Array<{ width?: string; elements: Array<{ tag: string; behaviors?: unknown[] }> }>;
     };
     assert.equal(buttonRow.tag, 'column_set');
+    assert.equal(buttonRow.horizontal_spacing, '8px');
     assert.equal(buttonRow.columns.length, 2);
     assert.equal(buttonRow.columns[0]?.width, 'auto');
     assert.deepEqual(buttonRow.columns[0]?.elements[0]?.behaviors, [
