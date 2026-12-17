@@ -476,7 +476,7 @@ function formatLogcatSummaryLine(bugLogDir: string, summary: ConsolidatedLogcatS
         );
     }
     if (summary.timestamps.unsyncedFileCount > 0) {
-        parts.push(`${summary.timestamps.unsyncedFileCount} pre-sync 19700101-* files`);
+        parts.push(`${summary.timestamps.unsyncedFileCount} pre-sync (<2000) files`);
     }
     if (summary.renamedCollisions > 0) {
         parts.push(`${summary.renamedCollisions} collision-renamed (-2/-3)`);

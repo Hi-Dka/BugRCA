@@ -1,3 +1,4 @@
+import { createReadOnlyExecutePermissionHandler } from './src/agent';
 import { defineConfig } from './src/config';
 
 /**
@@ -26,7 +27,16 @@ export default defineConfig({
     agent: {
         provider: 'opencode',
         // timeoutMs: 300_000,
-        // opencodePermissions: { '*': 'allow' },
+        opencodePermissions: {
+            read: 'allow',
+            glob: 'allow',
+            grep: 'allow',
+            list: 'allow',
+            edit: 'deny',
+            write: 'deny',
+            bash: 'ask',
+        },
+        onPermissionRequest: createReadOnlyExecutePermissionHandler(),
     },
     storage: {
         dbPath: './data/bugrca.sqlite',

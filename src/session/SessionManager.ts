@@ -393,6 +393,15 @@ export class SessionManager {
                         }),
                         signal,
                     });
+                    if (promptResult.stopReason !== 'end_turn') {
+                        log.warn(
+                            `Initial prompt for bug ${bugId} finished with stopReason=${promptResult.stopReason}`,
+                        );
+                    } else {
+                        log.debug(
+                            `Initial prompt for bug ${bugId} finished (stopReason=end_turn, chars=${promptResult.text.length})`,
+                        );
+                    }
 
                     this.throwIfAborted(signal, bugId);
                     const activeSession = this.config.store.markActive(bugId, {

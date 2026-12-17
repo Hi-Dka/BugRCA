@@ -162,7 +162,7 @@ export class PermissionPolicy {
 
         if (!this.handler) {
             log.warn(
-                `No permission handler registered for tool call ${request.toolCall.toolCallId} (kind=${String(kind ?? 'none')}); failing closed`,
+                `No permission handler registered for tool call ${request.toolCall.toolCallId} (kind=${String(kind ?? 'none')}, title=${String(request.toolCall.title ?? '')}); failing closed`,
             );
             return this.applyFallback(request.options);
         }
@@ -233,4 +233,368 @@ export class PermissionPolicy {
         const rejectOption = findOptionByKind(options, 'reject_once', 'reject_always');
         return rejectOption ? selectOptionResponse(rejectOption.optionId) : cancelledResponse();
     }
+}
+
+const UNCONDITIONAL_READONLY_COMMANDS = new Set([
+    'grep',
+    'egrep',
+    'fgrep',
+    'ls',
+    'head',
+    'tail',
+    'cat',
+    'nl',
+    'wc',
+    'uniq',
+    'cut',
+    'tr',
+    'file',
+    'stat',
+    'pwd',
+    'echo',
+    'zcat',
+    'bzcat',
+    'xzcat',
+    'zstdcat',
+    'tree',
+    'du',
+    'basename',
+    'dirname',
+    'realpath',
+    'which',
+]);
+
+const READONLY_GIT_SUBCOMMANDS = new Set([
+    'status',
+    'log',
+    'diff',
+    'show',
+    'blame',
+    'rev-parse',
+    'ls-files',
+    'grep',
+]);
+
+const FIND_UNSAFE_FLAGS = new Set([
+    '-exec',
+    '-execdir',
+    '-ok',
+    '-okdir',
+    '-delete',
+    '-fprint',
+    '-fprint0',
+    '-fprintf',
+    '-fls',
+]);
+
+const SED_PRINT_SCRIPT_REGEX = /^\d+(?:,(?:\d+|\$))?p$/;
+
+function splitSafeShellChain(command: string): string[][] | undefined {
+    const trimmed = command.trim();
+    if (trimmed.length === 0 || /[\r\n\0]/.test(trimmed)) {
+        return undefined;
+    }
+
+    const segments: string[][] = [];
+    let currentTokens: string[] = [];
+    let currentToken = '';
+    let hasToken = false;
+    let quote: "'" | '"' | undefined;
+    let escaped = false;
+
+    const pushToken = (): void => {
+        if (hasToken) {
+            currentTokens.push(currentToken);
+            currentToken = '';
+            hasToken = false;
+        }
+    };
+
+    const pushSegment = (): boolean => {
+        pushToken();
+        if (currentTokens.length === 0) {
+            return false;
+        }
+        segments.push(currentTokens);
+        currentTokens = [];
+        return true;
+    };
+
+    for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i]!;
+        const next = trimmed[i + 1];
+
+        if (escaped) {
+            currentToken += ch;
+            hasToken = true;
+            escaped = false;
+            continue;
+        }
+
+        if (quote === "'") {
+            if (ch === "'") {
+                quote = undefined;
+            } else {
+                currentToken += ch;
+            }
+            hasToken = true;
+            continue;
+        }
+
+        if (quote === '"') {
+            if (ch === '\\') {
+                escaped = true;
+                hasToken = true;
+                continue;
+            }
+            if (ch === '`') {
+                return undefined;
+            }
+            if (ch === '$' && next === '(') {
+                return undefined;
+            }
+            if (ch === '"') {
+                quote = undefined;
+            } else {
+                currentToken += ch;
+            }
+            hasToken = true;
+            continue;
+        }
+
+        if (ch === '\\') {
+            escaped = true;
+            hasToken = true;
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            hasToken = true;
+            continue;
+        }
+
+        if (
+            ch === '`' ||
+            ch === ';' ||
+            ch === '<' ||
+            ch === '>' ||
+            ch === '(' ||
+            ch === ')' ||
+            ch === '{' ||
+            ch === '}'
+        ) {
+            return undefined;
+        }
+        if (ch === '$' && next === '(') {
+            return undefined;
+        }
+
+        if (ch === '|') {
+            if (next === '|') {
+                return undefined;
+            }
+            if (!pushSegment()) {
+                return undefined;
+            }
+            continue;
+        }
+
+        if (ch === '&') {
+            if (next === '&') {
+                if (!pushSegment()) {
+                    return undefined;
+                }
+                i += 1;
+                continue;
+            }
+            return undefined;
+        }
+
+        if (/\s/.test(ch)) {
+            pushToken();
+            continue;
+        }
+
+        currentToken += ch;
+        hasToken = true;
+    }
+
+    if (escaped || quote !== undefined) {
+        return undefined;
+    }
+    if (!pushSegment()) {
+        return undefined;
+    }
+
+    return segments;
+}
+
+function isAllowedGitCommand(args: readonly string[]): boolean {
+    let i = 0;
+    while (i < args.length) {
+        const arg = args[i]!;
+        if (arg === '--output' || arg.startsWith('--output=') || arg === '--ext-diff') {
+            return false;
+        }
+        if (arg === '-C' || arg === '-c' || arg === '--git-dir' || arg === '--work-tree') {
+            i += 2;
+            continue;
+        }
+        if (arg.startsWith('-')) {
+            i += 1;
+            continue;
+        }
+        return READONLY_GIT_SUBCOMMANDS.has(arg) && !args.slice(i + 1).some(
+            (subArg) =>
+                subArg === '--output' ||
+                subArg.startsWith('--output=') ||
+                subArg === '-o' ||
+                subArg === '--ext-diff',
+        );
+    }
+    return false;
+}
+
+function isAllowedSedCommand(args: readonly string[]): boolean {
+    let hasQuietFlag = false;
+    let hasPrintScript = false;
+
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (arg === '-i' || arg.startsWith('-i') || arg.startsWith('--in-place')) {
+            return false;
+        }
+        if (arg === '-f' || arg.startsWith('--file')) {
+            return false;
+        }
+        if (arg === '-n' || arg === '--quiet' || arg === '--silent') {
+            hasQuietFlag = true;
+            continue;
+        }
+        if (arg === '-e') {
+            const script = args[i + 1];
+            if (!script || !SED_PRINT_SCRIPT_REGEX.test(script)) {
+                return false;
+            }
+            hasPrintScript = true;
+            i += 1;
+            continue;
+        }
+        if (arg.startsWith('-')) {
+            return false;
+        }
+        if (!hasPrintScript && SED_PRINT_SCRIPT_REGEX.test(arg)) {
+            hasPrintScript = true;
+            continue;
+        }
+    }
+
+    return hasQuietFlag && hasPrintScript;
+}
+
+function isAllowedSingleCommand(tokens: readonly string[]): boolean {
+    const cmd = tokens[0];
+    if (!cmd || cmd.includes('/')) {
+        return false;
+    }
+    const args = tokens.slice(1);
+
+    if (UNCONDITIONAL_READONLY_COMMANDS.has(cmd)) {
+        return true;
+    }
+    if (cmd === 'cd') {
+        return args.length <= 1 && (args[0] === undefined || !args[0].startsWith('-'));
+    }
+    if (cmd === 'rg') {
+        return !args.some(
+            (arg) =>
+                arg === '--pre' ||
+                arg.startsWith('--pre=') ||
+                arg === '--hostname-bin' ||
+                arg.startsWith('--hostname-bin='),
+        );
+    }
+    if (cmd === 'sort') {
+        return !args.some(
+            (arg) =>
+                arg === '-o' ||
+                arg.startsWith('-o') ||
+                arg === '--output' ||
+                arg.startsWith('--output=') ||
+                arg === '--compress-program' ||
+                arg.startsWith('--compress-program='),
+        );
+    }
+    if (cmd === 'find') {
+        return !args.some((arg) => FIND_UNSAFE_FLAGS.has(arg));
+    }
+    if (cmd === 'sed') {
+        return isAllowedSedCommand(args);
+    }
+    if (cmd === 'git') {
+        return isAllowedGitCommand(args);
+    }
+
+    return false;
+}
+
+/**
+ * Checks whether a shell command string consists solely of read-only inspection commands
+ * (such as `rg`, `grep`, `ls`, `find`, `head`, `tail`, `cat`, `sed -n '<range>p'`, or
+ * read-only `git` subcommands) chained via `|` or `&&`, without redirections, subshells,
+ * or command substitutions.
+ */
+export function isSafeReadOnlyCommand(command: string): boolean {
+    const segments = splitSafeShellChain(command);
+    if (!segments) {
+        return false;
+    }
+    return segments.every((segment) => isAllowedSingleCommand(segment));
+}
+
+function extractCommandText(context: PermissionRequestContext): string | undefined {
+    const raw = context.rawInput;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        return raw.trim();
+    }
+    if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+        const record = raw as Record<string, unknown>;
+        for (const key of ['command', 'cmd', 'input']) {
+            const val = record[key];
+            if (typeof val === 'string' && val.trim().length > 0) {
+                return val.trim();
+            }
+        }
+    }
+    if (typeof context.title === 'string' && context.title.trim().length > 0) {
+        return context.title.trim();
+    }
+    return undefined;
+}
+
+/**
+ * Builds a {@link PermissionRequestHandler} that approves safe read-only `execute` commands
+ * (such as `rg`, `grep`, `ls`, `head`, `tail`, `cat`, `sed -n '<range>p'`) while rejecting
+ * mutating shell commands and non-readonly tool categories (`edit`, `delete`, `fetch`, etc.).
+ */
+export function createReadOnlyExecutePermissionHandler(): PermissionRequestHandler {
+    return (context: PermissionRequestContext): PermissionDecision => {
+        if (context.kind !== 'execute') {
+            log.warn(
+                `Denied non-readonly tool call ${context.toolCallId} (kind=${String(context.kind ?? 'none')}, title=${String(context.title ?? '')})`,
+            );
+            return 'reject_once';
+        }
+
+        const command = extractCommandText(context);
+        if (!command || !isSafeReadOnlyCommand(command)) {
+            log.warn(
+                `Denied unsafe or mutating execute command for ${context.toolCallId}: ${String(command ?? context.title ?? '(unknown)')}`,
+            );
+            return 'reject_once';
+        }
+
+        log.debug(`Approved read-only execute command for ${context.toolCallId}: ${command}`);
+        return 'allow_once';
+    };
 }
