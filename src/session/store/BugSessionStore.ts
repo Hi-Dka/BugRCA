@@ -1,4 +1,5 @@
 import { type AgentProvider } from '../../agent';
+import { type ReceiverTarget } from '../../notification';
 import {
     StorageClient,
     nullable,
@@ -73,7 +74,17 @@ CREATE TABLE IF NOT EXISTS feishu_bindings (
 CREATE INDEX IF NOT EXISTS idx_feishu_bindings_root_id ON feishu_bindings (root_id);
 CREATE INDEX IF NOT EXISTS idx_feishu_bindings_thread_id ON feishu_bindings (thread_id);
 CREATE INDEX IF NOT EXISTS idx_feishu_bindings_bug_id ON feishu_bindings (bug_id);
+
+CREATE TABLE IF NOT EXISTS feishu_app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 `;
+
+const DEFAULT_FEISHU_TARGET_KEY = 'default_feishu_target';
+const RECEIVER_TARGET_TYPES = ['chat_id', 'open_id', 'user_id', 'email', 'union_id'] as const;
+const parseReceiverTargetType = parseEnum(RECEIVER_TARGET_TYPES);
 
 const BUG_SESSIONS_COLUMNS = [
     'bug_id',
@@ -705,6 +716,44 @@ export class BugSessionStore extends StorageClient {
             where: { bug_id: validBugId },
             orderBy: { created_at: 'ASC' },
         });
+    }
+
+    /**
+     * Persists the latest Feishu proactive target (`user_id`, `open_id`, or `chat_id`)
+     * observed from private messages so background poller notifications have a fallback destination.
+     */
+    saveDefaultFeishuTarget(target: ReceiverTarget, now?: string): void {
+        const targetType = parseReceiverTargetType(target.type, 'target.type');
+        const targetId = normalizeNonEmptyText(target.id, 'target.id');
+        const timestamp = now ?? new Date().toISOString();
+        this.run(
+            `INSERT INTO feishu_app_state (key, value, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at`,
+            [DEFAULT_FEISHU_TARGET_KEY, JSON.stringify({ type: targetType, id: targetId }), timestamp],
+        );
+    }
+
+    /**
+     * Reads the persisted fallback Feishu proactive target, or `undefined` if none has been recorded.
+     */
+    getDefaultFeishuTarget(): ReceiverTarget | undefined {
+        const row = this.db
+            .prepare('SELECT value FROM feishu_app_state WHERE key = ?')
+            .get(DEFAULT_FEISHU_TARGET_KEY) as { value?: unknown } | undefined;
+        if (!row || typeof row.value !== 'string') {
+            return undefined;
+        }
+        try {
+            const parsed = asRecord(JSON.parse(row.value) as unknown, 'default_feishu_target');
+            const type = parseReceiverTargetType(parsed['type'], 'default_feishu_target.type');
+            const id = normalizeNonEmptyText(parsed['id'], 'default_feishu_target.id');
+            return { type, id };
+        } catch {
+            return undefined;
+        }
     }
 
     private requireSession(bugId: BugId): BugSessionRecord {

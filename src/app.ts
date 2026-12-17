@@ -91,6 +91,12 @@ export function createBugRcaApp(
               },
               store,
               zentaoBaseUrl: config.zentao.baseUrl,
+              ...(config.feishu.defaultUserId !== undefined && {
+                  defaultUserId: config.feishu.defaultUserId,
+              }),
+              ...(config.feishu.defaultOpenId !== undefined && {
+                  defaultOpenId: config.feishu.defaultOpenId,
+              }),
               ...(config.feishu.defaultChatId !== undefined && {
                   defaultChatId: config.feishu.defaultChatId,
               }),
@@ -142,6 +148,15 @@ export function createBugRcaApp(
         sessionManager,
         store,
         zentaoBaseUrl: config.zentao.baseUrl,
+        ...(config.feishu.defaultUserId !== undefined && {
+            defaultUserId: config.feishu.defaultUserId,
+        }),
+        ...(config.feishu.defaultOpenId !== undefined && {
+            defaultOpenId: config.feishu.defaultOpenId,
+        }),
+        ...(config.feishu.defaultChatId !== undefined && {
+            defaultChatId: config.feishu.defaultChatId,
+        }),
         ...(config.feishu.maxCardMarkdownLength !== undefined && {
             maxCardMarkdownLength: config.feishu.maxCardMarkdownLength,
         }),
@@ -176,6 +191,9 @@ export function createBugRcaApp(
                 const res = await sessionManager.syncWithZenTao({
                     signal: controller.signal,
                     concurrency: config.poller.concurrency,
+                    onOpenResult: (outcome) => router.notifyPollerOpenResult(outcome),
+                    onOpenError: (info) => router.notifyPollerOpenError(info),
+                    onClosed: (info) => router.notifyPollerClosed(info),
                 });
                 log.info(
                     `ZenTao sync complete: opened=${res.opened.length}, reopened=${res.reopened.length}, closed=${res.closed.length}, errors=${res.errors.length}`,

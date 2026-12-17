@@ -980,3 +980,139 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
         await rm(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('FeishuRouter learns p2p userId target and proactively delivers expandable poller cards via user_id', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-poller-feishu-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const longPollerReport = [
+            '## 结论摘要',
+            '- **问题归因：** `fm_tuner.cpp` 状态机未复位。',
+            '- **触发机制：** 切台并发触发旧回调覆盖新状态。',
+            '- **置信度：** 高',
+            '',
+            '## 关键证据',
+            '- `20250618-001200.log:88`：出现 `FM state mismatch`。',
+            '',
+            '## 修复建议',
+            '1. 在 `fm_tuner.cpp:handleCallback` 增加请求序号校验。',
+        ].join('\n');
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [{ id: toBugId(480101), title: 'Poller Push Bug', status: 'active' }],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: 'Poller Push Bug',
+                    status: 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-poller-1',
+                    prompt: async () => makePromptResult('acp-poller-1', longPollerReport),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentaoBaseUrl: 'https://zd.example.com',
+        });
+        router.start();
+
+        try {
+            // 1. User once sent an unrelated p2p message -> router persists user_id target automatically
+            await notification.emit(
+                makeMessageEvent({
+                    messageId: 'm_dm_seed',
+                    chatId: 'oc_dm_seed',
+                    chatType: 'p2p',
+                    text: 'hello',
+                    sender: { userId: 'u_yxx', openId: 'ou_yxx' },
+                }),
+            );
+            assert.deepEqual(store.getDefaultFeishuTarget(), { type: 'user_id', id: 'u_yxx' });
+
+            // 2. Background poller finishes openSession and notifies FeishuRouter
+            const syncRes = await manager.syncWithZenTao({
+                onOpenResult: (outcome) => router.notifyPollerOpenResult(outcome),
+                onOpenError: (info) => router.notifyPollerOpenError(info),
+                onClosed: (info) => router.notifyPollerClosed(info),
+            });
+            assert.deepEqual(syncRes.opened, [toBugId(480101)]);
+
+            const sentProactive = notification.repliesFor('user_id:u_yxx');
+            assert.equal(sentProactive.length, 1);
+            const collapsedCard = sentProactive[0]!.payload;
+            assert.match(cardText(collapsedCard), /结论摘要/);
+            assert.match(cardText(collapsedCard), /fm_tuner\.cpp/);
+            assert.doesNotMatch(cardText(collapsedCard), /handleCallback/);
+
+            // 3. Clicking "展开详细报告" on the poller-pushed card expands it in-place
+            const expandBtn = extractCardButtons(collapsedCard).find((b) =>
+                b.text.includes('展开详细报告'),
+            );
+            assert.ok(expandBtn?.value);
+            const expandResp = await notification.emitCardAction({
+                messageId: 'om_reply_2',
+                chatId: 'oc_dm_seed',
+                actionTag: 'button',
+                actionValue: expandBtn.value,
+                raw: {},
+            });
+            const expandedData = (expandResp?.['card'] as { data?: FeishuCardPayload })?.data;
+            assert.ok(expandedData);
+            assert.match(JSON.stringify(expandedData.elements), /handleCallback/);
+
+            // 4. Error & closed notifications also route to user_id:u_yxx
+            await router.notifyPollerOpenError({
+                bugId: toBugId(480102),
+                title: 'Error Bug',
+                errorMessage: 'timeout',
+            });
+            const session = store.getSession(toBugId(480101))!;
+            await router.notifyPollerClosed({
+                session,
+                zentaoStatus: 'resolved',
+                assignedTo: 'bob',
+            });
+            assert.equal(notification.repliesFor('user_id:u_yxx').length, 3);
+            assert.match(cardText(notification.repliesFor('user_id:u_yxx')[1]!.payload), /后台自动分析失败/);
+            assert.match(cardText(notification.repliesFor('user_id:u_yxx')[2]!.payload), /resolved/);
+        } finally {
+            router.stop();
+        }
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

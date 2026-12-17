@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isRecord } from '../../utils';
 import { logger } from '../../utils/logger';
 import { type LarkManager } from '../client/LarkManager';
-import { type ReceiverTarget } from '../types/ReceiverTypes';
+import { type ReceiverTarget, resolveDefaultReceiverTarget } from '../types/ReceiverTypes';
 import type {
     MessageType,
     ReplyOptions,
@@ -120,12 +120,12 @@ export class MessageApi {
             return target;
         }
 
-        const defaultChatId = this.larkManager.getConfig().defaultChatId;
-        if (defaultChatId) {
-            return { type: 'chat_id', id: defaultChatId };
+        const resolved = resolveDefaultReceiverTarget(this.larkManager.getConfig());
+        if (resolved) {
+            return resolved;
         }
         throw new NotificationError(
-            'Recipient target must be provided or defaultChatId configured',
+            'Recipient target must be provided or defaultUserId / defaultOpenId / defaultChatId configured',
         );
     }
 

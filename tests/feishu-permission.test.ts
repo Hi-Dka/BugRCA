@@ -322,4 +322,49 @@ test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and mis
     const noTargetHandler = isolatedCoordinator.createHandler({ bugId: toBugId(999) });
     assert.equal(await noTargetHandler(makePermissionContext()), 'reject_once');
     assert.equal(isolatedNotification.sentCards.length, 0);
+
+    // 4. Default userId target sends permission approval directly via user_id without replyTarget
+    const userIdNotification = new FakePermissionNotification();
+    const userIdCoordinator = new FeishuPermissionCoordinator({
+        notification: userIdNotification,
+        defaultUserId: 'emp_yxx',
+        defaultChatId: 'oc_fallback',
+        approvalTimeoutMs: 5000,
+    });
+    userIdCoordinator.start();
+    try {
+        const handler = userIdCoordinator.createHandler({ bugId: toBugId(463900) });
+        const pendingDecision = handler(makePermissionContext({ toolCallId: 'tc-uid' }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(userIdNotification.sentCards[0]?.kind, 'send');
+        assert.equal(userIdNotification.sentCards[0]?.target, 'user_id:emp_yxx');
+        const reqId = /"requestId":"([^"]+)"/.exec(
+            JSON.stringify(userIdNotification.sentCards[0]?.payload),
+        )?.[1];
+        assert.ok(reqId);
+        await userIdNotification.triggerAction({
+            actionTag: 'button',
+            actionValue: { kind: 'bugrca_permission', requestId: reqId, decision: 'allow_once' },
+            raw: {},
+        });
+        assert.equal(await pendingDecision, 'allow_once');
+    } finally {
+        userIdCoordinator.stop();
+    }
+
+    // 5. Fallback to store.getDefaultFeishuTarget when no explicit defaultUserId/OpenId/ChatId configured
+    const storeFallbackNotification = new FakePermissionNotification();
+    const storeFallbackCoordinator = new FeishuPermissionCoordinator({
+        notification: storeFallbackNotification,
+        store: {
+            listFeishuBindingsByBugId: () => [],
+            getDefaultFeishuTarget: () => ({ type: 'user_id', id: 'u_remembered' }),
+        },
+        approvalTimeoutMs: 30,
+    });
+    const storeDecision = await storeFallbackCoordinator.createHandler({ bugId: toBugId(463901) })(
+        makePermissionContext({ toolCallId: 'tc-store-fb' }),
+    );
+    assert.equal(storeDecision, 'reject_once');
+    assert.equal(storeFallbackNotification.sentCards[0]?.target, 'user_id:u_remembered');
 });

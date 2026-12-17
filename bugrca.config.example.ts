@@ -14,6 +14,8 @@ export default defineConfig({
     feishu: {
         appId: 'cli_your_feishu_app_id',
         appSecret: 'your_feishu_app_secret',
+        // defaultUserId: 'your_feishu_user_id',
+        // defaultOpenId: 'ou_optional_open_id',
         // defaultChatId: 'oc_optional_default_chat_id',
         // maxCardMarkdownLength: 4000,
         // permissionApproval: { enabled: true, timeoutMs: 180_000 },

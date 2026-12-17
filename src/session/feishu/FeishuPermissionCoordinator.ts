@@ -10,10 +10,16 @@ import {
     type ReplyOptions,
     type SendCardOptions,
     type SendMessageResult,
+    resolveDefaultReceiverTarget,
 } from '../../notification';
 import { isRecord, logger } from '../../utils';
 import { type BugId } from '../../zentao';
-import { type BugSessionRecord, type FeishuBindingRecord, type PermissionApprovalContext } from '../types/SessionTypes';
+import {
+    type BugSessionRecord,
+    type CreateFeishuBindingInput,
+    type FeishuBindingRecord,
+    type PermissionApprovalContext,
+} from '../types/SessionTypes';
 import { buildZenTaoBugUrl } from './cardFormatter';
 
 const log = logger.tag('FeishuPermission');
@@ -47,12 +53,16 @@ export interface FeishuPermissionNotificationAdapter {
 export interface FeishuPermissionStore {
     getSession?(bugId: BugId | number): BugSessionRecord | undefined;
     listFeishuBindingsByBugId(bugId: BugId | number): FeishuBindingRecord[];
+    bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
+    getDefaultFeishuTarget?: (() => ReceiverTarget | undefined) | undefined;
 }
 
 export interface FeishuPermissionCoordinatorConfig {
     notification: FeishuPermissionNotificationAdapter;
     store?: FeishuPermissionStore | undefined;
     zentaoBaseUrl?: string | undefined;
+    defaultUserId?: string | undefined;
+    defaultOpenId?: string | undefined;
     defaultChatId?: string | undefined;
     approvalTimeoutMs?: number | undefined;
     fallbackDecision?: PermissionDecision | undefined;
@@ -439,27 +449,47 @@ export class FeishuPermissionCoordinator {
             }
         }
 
-        const chatId = this.resolveTargetChatId(turnContext);
-        if (!chatId) {
+        const target = this.resolveFallbackTarget(turnContext);
+        if (!target) {
             return undefined;
         }
-        return this.config.notification.sendCard({ type: 'chat_id', id: chatId }, card);
+        const sent = await this.config.notification.sendCard(target, card);
+        const boundChatId = sent.chatId ?? (target.type === 'chat_id' ? target.id : undefined);
+        if (sent.messageId && boundChatId && this.config.store?.bindFeishuMessage) {
+            try {
+                this.config.store.bindFeishuMessage({
+                    messageId: sent.messageId,
+                    chatId: boundChatId,
+                    chatType: 'p2p',
+                    bugId: turnContext.bugId,
+                });
+            } catch (bindErr) {
+                log.debug(
+                    `Skipping Feishu binding update for permission card on bug ${turnContext.bugId}: ${String(bindErr)}`,
+                );
+            }
+        }
+        return sent;
     }
 
-    private resolveTargetChatId(turnContext: PermissionApprovalContext): string | undefined {
+    private resolveFallbackTarget(turnContext: PermissionApprovalContext): ReceiverTarget | undefined {
         const directChatId = turnContext.replyTarget?.chatId?.trim();
         if (directChatId) {
-            return directChatId;
+            return { type: 'chat_id', id: directChatId };
         }
 
         const bindings = this.config.store?.listFeishuBindingsByBugId(turnContext.bugId) ?? [];
         const latestBinding = bindings[bindings.length - 1];
         if (latestBinding?.chatId) {
-            return latestBinding.chatId;
+            return { type: 'chat_id', id: latestBinding.chatId };
         }
 
-        const defaultChatId = this.config.defaultChatId?.trim();
-        return defaultChatId && defaultChatId.length > 0 ? defaultChatId : undefined;
+        const configuredTarget = resolveDefaultReceiverTarget(this.config);
+        if (configuredTarget) {
+            return configuredTarget;
+        }
+
+        return this.config.store?.getDefaultFeishuTarget?.();
     }
 
     private createBaseCard(

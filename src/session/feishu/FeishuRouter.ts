@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { type CardActionEvent, type CardColorTheme, type MessageEvent } from '../../notification';
+import {
+    type CardActionEvent,
+    type CardBuilder,
+    type CardColorTheme,
+    type MessageEvent,
+    type ReceiverTarget,
+    resolveDefaultReceiverTarget,
+} from '../../notification';
 import { logger } from '../../utils/logger';
 import { type BugId, toBugId } from '../../zentao';
 import { SessionError } from '../errors/SessionError';
@@ -14,6 +21,7 @@ import {
     type ActiveOpenSessionResult,
     type BugSessionRecord,
     type OpenSessionResult,
+    type PollerOpenNotificationOutcome,
     type PromptSessionResult,
 } from '../types/SessionTypes';
 import {
@@ -109,6 +117,9 @@ export class FeishuRouter {
      * Processes a single inbound Feishu {@link MessageEvent}.
      */
     async handleMessage(event: MessageEvent): Promise<void> {
+        if (event.chatType === 'p2p') {
+            this.rememberP2pSenderTarget(event);
+        }
         const parsed = parseFeishuCommand(event);
 
         if (parsed.kind === 'ignored') {
@@ -715,14 +726,13 @@ export class FeishuRouter {
         };
     }
 
-    private async replyOpenCompletionCard(
-        messageId: string,
+    private buildOpenCompletionSnapshot(
         outcome: {
             session: BugSessionRecord;
             promptResult?: { text: string; stopReason: string } | undefined;
         },
         mode: 'normal' | 'force',
-    ): Promise<void> {
+    ): ReportCardSnapshot {
         const bugId = outcome.session.bugId;
         const stopReason = outcome.promptResult?.stopReason;
         const isInterrupted = stopReason !== undefined && stopReason !== 'end_turn';
@@ -757,7 +767,7 @@ export class FeishuRouter {
                 : []),
         ];
 
-        const snapshot: ReportCardSnapshot = {
+        return {
             reportId: randomUUID(),
             bugId,
             bugTitle: outcome.session.title,
@@ -770,11 +780,73 @@ export class FeishuRouter {
             footerNote,
             showContinueButton: isInterrupted,
         };
+    }
+
+    private async replyOpenCompletionCard(
+        messageId: string,
+        outcome: {
+            session: BugSessionRecord;
+            promptResult?: { text: string; stopReason: string } | undefined;
+        },
+        mode: 'normal' | 'force',
+    ): Promise<void> {
+        const snapshot = this.buildOpenCompletionSnapshot(outcome, mode);
         this.saveReportSnapshot(snapshot);
         await this.config.notification.replyCard(
             messageId,
             this.renderReportCard(snapshot, false),
         );
+    }
+
+    /**
+     * Proactively pushes an expandable RCA completion card when background poller opens or reopens a bug.
+     */
+    async notifyPollerOpenResult(outcome: PollerOpenNotificationOutcome): Promise<void> {
+        const snapshot = this.buildOpenCompletionSnapshot(outcome, 'normal');
+        this.saveReportSnapshot(snapshot);
+        await this.sendProactiveBugCard(
+            outcome.session.bugId,
+            this.renderReportCard(snapshot, false),
+        );
+    }
+
+    /**
+     * Proactively pushes an error card when background poller fails analyzing a bug.
+     */
+    async notifyPollerOpenError(info: {
+        bugId: BugId;
+        title: string;
+        errorMessage: string;
+    }): Promise<void> {
+        const card = this.createBugCardPayload({
+            bugId: info.bugId,
+            color: 'red',
+            bugTitle: info.title,
+            markdown: `后台自动分析失败：${info.errorMessage}\n\n可发送 \`/${info.bugId} analysis\` 重试，或发送 \`/${info.bugId} force\` 强制重新分析。`,
+        });
+        await this.sendProactiveBugCard(info.bugId, card);
+    }
+
+    /**
+     * Proactively notifies Feishu when background poller closes an active session after ZenTao status changes.
+     */
+    async notifyPollerClosed(info: {
+        session: BugSessionRecord;
+        zentaoStatus: string;
+        assignedTo?: string | undefined;
+    }): Promise<void> {
+        const assigneeText = info.assignedTo ? `，当前指派给 ${info.assignedTo}` : '';
+        const card = this.createBugCardPayload({
+            bugId: info.session.bugId,
+            color: 'grey',
+            bugTitle: info.session.title,
+            fields: [
+                { label: '会话状态', value: info.session.status },
+                { label: '禅道状态', value: info.zentaoStatus },
+            ],
+            markdown: `后台同步检测到禅道状态已变更为 \`${info.zentaoStatus}\`${assigneeText}，已自动关闭 Bug #${info.session.bugId} 的分析会话并清理工作区。如需强制保留，可发送 \`/${info.session.bugId} force\`。`,
+        });
+        await this.sendProactiveBugCard(info.session.bugId, card);
     }
 
     private async replyAlreadyAnalyzedCard(
@@ -980,19 +1052,90 @@ export class FeishuRouter {
         });
     }
 
-    private async replyWithBugCard(
-        messageId: string,
-        options: Parameters<typeof buildBugCard>[1],
-    ): Promise<void> {
+    private createBugCardPayload(options: Parameters<typeof buildBugCard>[1]): CardBuilder {
         const bugUrl = options.bugUrl ?? this.resolveBugUrl(options.bugId);
-        const card = buildBugCard(() => this.config.notification.createCard(), {
+        return buildBugCard(() => this.config.notification.createCard(), {
             ...options,
             ...(bugUrl !== undefined && { bugUrl }),
             ...(options.maxMarkdownLength === undefined && {
                 maxMarkdownLength: this.maxCardMarkdownLength,
             }),
         });
-        await this.config.notification.replyCard(messageId, card);
+    }
+
+    private async replyWithBugCard(
+        messageId: string,
+        options: Parameters<typeof buildBugCard>[1],
+    ): Promise<void> {
+        await this.config.notification.replyCard(messageId, this.createBugCardPayload(options));
+    }
+
+    private resolveProactiveTarget(bugId: BugId): ReceiverTarget | undefined {
+        const bindings = this.config.store.listFeishuBindingsByBugId?.(bugId) ?? [];
+        const latestBinding = bindings[bindings.length - 1];
+        if (latestBinding?.chatId) {
+            return { type: 'chat_id', id: latestBinding.chatId };
+        }
+        const configured = resolveDefaultReceiverTarget(this.config);
+        if (configured) {
+            return configured;
+        }
+        return this.config.store.getDefaultFeishuTarget?.();
+    }
+
+    private async sendProactiveBugCard(bugId: BugId, card: CardBuilder): Promise<void> {
+        if (!this.config.notification.sendCard) {
+            log.debug(`Skipping proactive card for bug ${bugId}: adapter has no sendCard`);
+            return;
+        }
+        const target = this.resolveProactiveTarget(bugId);
+        if (!target) {
+            log.warn(
+                `No Feishu destination available for proactive poller card on bug ${bugId}; configure feishu.defaultUserId (or send a direct message to the bot)`,
+            );
+            return;
+        }
+        const sent = await this.config.notification.sendCard(target, card);
+        const boundChatId = sent.chatId ?? (target.type === 'chat_id' ? target.id : undefined);
+        if (sent.messageId && boundChatId && this.config.store.bindFeishuMessage) {
+            try {
+                this.config.store.bindFeishuMessage({
+                    messageId: sent.messageId,
+                    chatId: boundChatId,
+                    chatType: 'p2p',
+                    bugId,
+                });
+            } catch (err) {
+                log.debug(`Skipping Feishu binding update for proactive card on bug ${bugId}: ${String(err)}`);
+            }
+        }
+    }
+
+    private rememberP2pSenderTarget(event: MessageEvent): void {
+        if (!this.config.store.saveDefaultFeishuTarget) {
+            return;
+        }
+        const userId = event.sender?.userId?.trim();
+        const openId = event.sender?.openId?.trim();
+        const chatId = event.chatId.trim();
+        const target: ReceiverTarget | undefined = userId
+            ? { type: 'user_id', id: userId }
+            : openId
+              ? { type: 'open_id', id: openId }
+              : chatId
+                ? { type: 'chat_id', id: chatId }
+                : undefined;
+        if (!target) {
+            return;
+        }
+        try {
+            this.config.store.saveDefaultFeishuTarget(target);
+            log.info(
+                `Feishu p2p sender detected (chatId=${chatId}, userId=${userId || 'none'}, openId=${openId || 'none'}); default target=${target.type}:${target.id}`,
+            );
+        } catch (err) {
+            log.debug(`Failed saving default Feishu p2p target: ${String(err)}`);
+        }
     }
 
     private recordFeishuBinding(event: MessageEvent, bugId: BugId): void {

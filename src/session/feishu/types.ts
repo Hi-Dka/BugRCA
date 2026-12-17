@@ -50,6 +50,8 @@ export interface FeishuSessionStore {
     getSession(bugId: BugId | number): BugSessionRecord | undefined;
     bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
     listFeishuBindingsByBugId?: ((bugId: BugId | number) => FeishuBindingRecord[]) | undefined;
+    saveDefaultFeishuTarget?: ((target: ReceiverTarget, now?: string) => void) | undefined;
+    getDefaultFeishuTarget?: (() => ReceiverTarget | undefined) | undefined;
 }
 
 /**
@@ -122,6 +124,9 @@ export interface FeishuRouterConfig {
     sessionManager: FeishuSessionManager;
     store: FeishuSessionStore;
     zentaoBaseUrl?: string | undefined;
+    defaultUserId?: string | undefined;
+    defaultOpenId?: string | undefined;
+    defaultChatId?: string | undefined;
     formatBugUrl?: ((bugId: BugId | number) => string) | undefined;
     maxCardMarkdownLength?: number | undefined;
     onBackgroundError?: ((error: unknown, event: MessageEvent) => void) | undefined;

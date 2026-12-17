@@ -686,3 +686,172 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('createBugRcaApp delivers background poller permission requests and report cards via feishu.defaultUserId', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-poller-userid-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        await mkdir(repoDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const config = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    defaultUserId: ' emp_007 ',
+                    permissionApproval: { enabled: true, timeoutMs: 5000 },
+                },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                },
+                agent: { provider: 'opencode' },
+                storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
+                poller: { enabled: true, intervalMs: 60_000, concurrency: 1 },
+            },
+            tmpRoot,
+        );
+        assert.equal(config.feishu.defaultUserId, 'emp_007');
+
+        const cardActionHandlers = new Set<CardActionHandler>();
+        const sentCards: Array<{ target: string; card: unknown }> = [];
+        let receivedDecision: unknown;
+        let bugOpened = false;
+
+        const mockNotification: BugRcaAppNotification = {
+            onMessage: () => () => undefined,
+            onCardAction: (handler) => {
+                cardActionHandlers.add(handler);
+                return () => {
+                    cardActionHandlers.delete(handler);
+                };
+            },
+            replyCard: async () => ({ messageId: 'reply-unused' }),
+            sendCard: async (target, card) => {
+                sentCards.push({
+                    target: target ? `${target.type}:${target.id}` : 'default',
+                    card,
+                });
+                return { messageId: `om_sent_${sentCards.length}`, chatId: 'oc_dm_emp_007' };
+            },
+            patchCard: async () => undefined,
+            createCard: () => new CardBuilder(),
+            start: async () => undefined,
+            stop: async () => undefined,
+        };
+
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () =>
+                    bugOpened ? [] : [{ id: toBugId(480001), title: 'Poller user_id bug', status: 'active' }],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'Poller user_id bug',
+                        status: 'active',
+                        steps: 'Reproduce',
+                        assignedTo: 'alice',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => mockNotification,
+            agentClientFactory: (_cwd, agentCfg): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-poller-uid-1',
+                    prompt: async () => {
+                        const handler = agentCfg.onPermissionRequest;
+                        assert.ok(handler);
+                        const decisionPromise = Promise.resolve(
+                            handler({
+                                sessionId: 'acp-poller-uid-1',
+                                toolCallId: 'tc-poller-1',
+                                kind: 'execute',
+                                title: 'Custom inspection',
+                                rawInput: { command: 'for f in *.log; do echo "$f"; done' },
+                                options: [
+                                    { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+                                    { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+                                ],
+                                rawRequest: {
+                                    sessionId: 'acp-poller-uid-1',
+                                    toolCall: { toolCallId: 'tc-poller-1' },
+                                    options: [],
+                                },
+                            }),
+                        );
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                        assert.equal(sentCards[0]?.target, 'user_id:emp_007');
+                        const match = /"requestId":"([^"]+)"/.exec(JSON.stringify(sentCards[0]?.card));
+                        assert.ok(match?.[1]);
+                        for (const h of cardActionHandlers) {
+                            await h({
+                                actionTag: 'button',
+                                actionValue: {
+                                    kind: 'bugrca_permission',
+                                    requestId: match[1],
+                                    decision: 'allow_once',
+                                },
+                                raw: {},
+                            });
+                        }
+                        receivedDecision = await decisionPromise;
+                        bugOpened = true;
+                        return {
+                            sessionId: 'acp-poller-uid-1',
+                            stopReason: 'end_turn',
+                            text: '## 结论摘要\n- **问题归因：** 完成后台分析',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => ({
+                        sessionId,
+                        stopReason: 'end_turn',
+                        text: 'ok',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'end_turn' },
+                    }),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        const deadline = Date.now() + 2000;
+        while (sentCards.length < 2 && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        await app.stop();
+
+        assert.equal(receivedDecision, 'allow_once');
+        assert.equal(sentCards.length, 2);
+        assert.equal(sentCards[0]?.target, 'user_id:emp_007');
+        assert.equal(sentCards[1]?.target, 'chat_id:oc_dm_emp_007');
+        assert.match(JSON.stringify(sentCards[1]?.card), /完成后台分析/);
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

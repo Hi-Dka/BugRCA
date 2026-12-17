@@ -24,6 +24,7 @@ import { SessionError } from './errors/SessionError';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
     type ActiveOpenSessionResult,
+    type BugSessionRecord,
     type CloseSessionOptions,
     type CloseSessionResult,
     type FallbackPromptContext,
@@ -31,6 +32,7 @@ import {
     type OpenSessionOptions,
     type OpenSessionResult,
     type PermissionApprovalContext,
+    type PollerOpenNotificationOutcome,
     type PromptSessionOptions,
     type PromptSessionResult,
     type SessionAgentClient,
@@ -849,6 +851,19 @@ export class SessionManager {
         options: {
             signal?: AbortSignal | undefined;
             concurrency?: number | undefined;
+            onOpenResult?:
+                | ((outcome: PollerOpenNotificationOutcome) => Promise<void> | void)
+                | undefined;
+            onOpenError?:
+                | ((info: { bugId: BugId; title: string; errorMessage: string }) => Promise<void> | void)
+                | undefined;
+            onClosed?:
+                | ((info: {
+                      session: BugSessionRecord;
+                      zentaoStatus: string;
+                      assignedTo?: string | undefined;
+                  }) => Promise<void> | void)
+                | undefined;
         } = {},
     ): Promise<SyncResult> {
         const concurrency = options.concurrency ?? 1;
@@ -925,15 +940,47 @@ export class SessionManager {
                         trackAssigntome: true,
                         ...(options.signal !== undefined && { signal: options.signal }),
                     });
+                    if (
+                        options.onOpenResult &&
+                        (outcome.action === 'opened' || outcome.action === 'reopened')
+                    ) {
+                        try {
+                            await options.onOpenResult({
+                                action: outcome.action,
+                                session: outcome.session,
+                                ...(outcome.promptResult !== undefined && {
+                                    promptResult: outcome.promptResult,
+                                }),
+                            });
+                        } catch (notifyErr) {
+                            log.warn(
+                                `Poller open notification callback failed for bug ${item.id}: ${String(notifyErr)}`,
+                            );
+                        }
+                    }
                     return { bugId: item.id, action: outcome.action };
                 } catch (err) {
                     if (options.signal?.aborted) {
                         throw SessionError.state('ZenTao diff-sync aborted');
                     }
+                    const errorMessage = err instanceof Error ? err.message : String(err);
+                    if (options.onOpenError) {
+                        try {
+                            await options.onOpenError({
+                                bugId: item.id,
+                                title: item.title,
+                                errorMessage,
+                            });
+                        } catch (notifyErr) {
+                            log.warn(
+                                `Poller error notification callback failed for bug ${item.id}: ${String(notifyErr)}`,
+                            );
+                        }
+                    }
                     return {
                         bugId: item.id,
                         action: 'error' as const,
-                        message: err instanceof Error ? err.message : String(err),
+                        message: errorMessage,
                     };
                 }
             },
@@ -996,6 +1043,21 @@ export class SessionManager {
                         zentaoStatus,
                         ...(currentAssignedTo !== undefined && { assignedTo: currentAssignedTo }),
                     });
+                    if (closedRes.closed && closedRes.session && options.onClosed) {
+                        try {
+                            await options.onClosed({
+                                session: closedRes.session,
+                                zentaoStatus,
+                                ...(currentAssignedTo !== undefined && {
+                                    assignedTo: currentAssignedTo,
+                                }),
+                            });
+                        } catch (notifyErr) {
+                            log.warn(
+                                `Poller close notification callback failed for bug ${session.bugId}: ${String(notifyErr)}`,
+                            );
+                        }
+                    }
                     return {
                         bugId: session.bugId,
                         outcome: closedRes.closed ? ('closed' as const) : ('noop' as const),

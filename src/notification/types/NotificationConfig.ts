@@ -11,6 +11,10 @@ export interface NotificationConfig {
     appType?: AppType | undefined;
     /** Log level for Lark internal client */
     loggerLevel?: LoggerLevel | undefined;
-    /** Optional default chat ID to send notifications to */
+    /** Optional default Feishu user ID (`user_id`) for proactive direct messages */
+    defaultUserId?: string | undefined;
+    /** Optional default Feishu open ID (`open_id`) for proactive direct messages */
+    defaultOpenId?: string | undefined;
+    /** Optional default chat ID (`chat_id`) to send notifications to */
     defaultChatId?: string | undefined;
 }

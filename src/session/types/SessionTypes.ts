@@ -243,6 +243,15 @@ export type OpenSessionResult =
       };
 
 /**
+ * Outcome emitted to proactive poller notifications when a bug session is newly opened or reopened.
+ */
+export interface PollerOpenNotificationOutcome {
+    action: 'opened' | 'reopened';
+    session: BugSessionRecord;
+    promptResult?: PromptResult | undefined;
+}
+
+/**
  * Options for sending a follow-up prompt via `SessionManager.promptSession`.
  */
 export interface PromptSessionOptions {

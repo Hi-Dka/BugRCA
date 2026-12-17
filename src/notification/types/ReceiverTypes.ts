@@ -9,3 +9,31 @@ export const createTarget = (type: ReceiverTargetType, id: string): ReceiverTarg
     type,
     id,
 });
+
+export interface DefaultReceiverConfig {
+    defaultUserId?: string | undefined;
+    defaultOpenId?: string | undefined;
+    defaultChatId?: string | undefined;
+}
+
+/**
+ * Resolves the fallback Feishu receiver target in priority order:
+ * `defaultUserId` (`user_id`) -> `defaultOpenId` (`open_id`) -> `defaultChatId` (`chat_id`).
+ */
+export function resolveDefaultReceiverTarget(
+    config: DefaultReceiverConfig,
+): ReceiverTarget | undefined {
+    const userId = config.defaultUserId?.trim();
+    if (userId) {
+        return { type: 'user_id', id: userId };
+    }
+    const openId = config.defaultOpenId?.trim();
+    if (openId) {
+        return { type: 'open_id', id: openId };
+    }
+    const chatId = config.defaultChatId?.trim();
+    if (chatId) {
+        return { type: 'chat_id', id: chatId };
+    }
+    return undefined;
+}
