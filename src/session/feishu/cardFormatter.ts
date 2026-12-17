@@ -229,8 +229,46 @@ export function buildBriefReportSummary(text: string): {
     };
 }
 
+export interface HelpCardOptions {
+    color?: CardColorTheme | undefined;
+    notice?: string | undefined;
+}
+
 /**
- * Builds a usage-guidance Markdown card for malformed or unprefixed Feishu messages.
+ * Builds the unified Feishu `/help` card listing all supported global and bug-scoped commands.
+ */
+export function buildHelpCard(
+    createCard: () => CardBuilder,
+    options: HelpCardOptions = {},
+): CardBuilder {
+    const lines: string[] = [];
+    if (options.notice && options.notice.trim().length > 0) {
+        lines.push(stripPlainBackticks(options.notice.trim()), '');
+    }
+    lines.push(
+        '**▸ 全局查询与帮助**',
+        '- /status 或 /list：实时合并禅道指派与本地会话状态',
+        '- /list active：筛选分析中 / 活跃 / 锁定中的 Bug',
+        '- /list failed：筛选上次分析失败的 Bug',
+        '- /list closed：筛选已关闭或强制关闭的历史记录',
+        '- /list all：查看全部合并列表',
+        '- /help：显示本帮助卡片',
+        '',
+        '**▸ 单条 Bug 操作与追问**',
+        '- /bugid status：查看单条 Bug 禅道最新状态与本地进度',
+        '- /bugid analysis：检查禅道状态并开始分析',
+        '- /bugid force：强制开启分析或锁定会话不被自动关闭',
+        '- /bugid close：强制中断任务并关闭会话',
+        '- /bugid 你的问题：在已有分析会话中继续向 Agent 追问',
+    );
+
+    return createCard()
+        .setTitle('BugRCA 指令说明', options.color ?? 'blue')
+        .addMarkdown(lines.join('\n'));
+}
+
+/**
+ * Builds guidance cards for unrecognized or malformed Feishu messages using the unified help layout.
  */
 export function buildFormatErrorCard(
     createCard: () => CardBuilder,
@@ -248,80 +286,36 @@ export function buildFormatErrorCard(
                 `- /${invalid.bugId} analysis：检查状态并开始分析`,
                 `- /${invalid.bugId} force：强制开启或锁定会话`,
                 `- /${invalid.bugId} close：强制中断并关闭会话`,
-                `- /${invalid.bugId} <你的问题>：与 Agent 继续对话`,
+                `- /${invalid.bugId} 你的问题：与 Agent 继续对话`,
             ].join('\n'),
         });
     }
 
     if (invalid.reason === 'invalid_list_filter') {
         const badToken = invalid.invalidFilter ? stripPlainBackticks(invalid.invalidFilter) : '';
-        return createCard()
-            .setTitle('指令参数错误', 'orange')
-            .addMarkdown(
-                [
-                    badToken
-                        ? `不支持的列表筛选参数：${badToken}`
-                        : '不支持的列表筛选参数。',
-                    '',
-                    '可用查询示例：',
-                    '- /status 或 /list：查看禅道指派及本地活跃/异常 Bug',
-                    '- /list active：仅看分析中或活跃/锁定会话',
-                    '- /list failed：仅看分析失败会话',
-                    '- /list closed：仅看已关闭或强制关闭会话',
-                    '- /list all：查看全部合并记录',
-                ].join('\n'),
-            );
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            notice: badToken
+                ? `不支持的列表筛选参数：${badToken}`
+                : '不支持的列表筛选参数，请参考以下可用指令：',
+        });
     }
 
-    const headline =
-        invalid.reason === 'non_text'
-            ? '当前仅支持文本消息，请发送 /help 查看指令或以 /<bugId> 开头。'
-            : invalid.reason === 'invalid_bug_id'
-              ? 'Bug 编号必须为正整数，请以 /<bugId> 开头。'
-              : '指令格式错误：可发送全局查询指令，或以 /<bugId> 开头操作单条 Bug。';
+    if (invalid.reason === 'non_text') {
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            notice: '当前仅支持文本消息，请参考以下指令发送：',
+        });
+    }
 
-    return createCard()
-        .setTitle('指令格式错误', 'orange')
-        .addMarkdown(
-            [
-                headline,
-                '',
-                '可用示例：',
-                '- /status 或 /list：查看所有 Bug 最新状态',
-                '- /help：查看完整指令说明',
-                '- /59888 status：查看单条 Bug 详情',
-                '- /59888 analysis：检查状态并开始分析',
-                '- /59888 force：强制开启或锁定会话',
-                '- /59888 close：强制中断并关闭会话',
-                '- /59888 这里为什么为空？：与 Agent 对话',
-            ].join('\n'),
-        );
-}
+    if (invalid.reason === 'invalid_bug_id') {
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            notice: 'Bug 编号必须为正整数，请参考以下指令格式：',
+        });
+    }
 
-/**
- * Builds the Feishu `/help` card listing all supported global and bug-scoped commands.
- */
-export function buildHelpCard(createCard: () => CardBuilder): CardBuilder {
-    return createCard()
-        .setTitle('BugRCA 指令说明', 'blue')
-        .addMarkdown(
-            [
-                '**▸ 全局查询与帮助**',
-                '- /status 或 /list：实时合并禅道指派与本地会话状态',
-                '- /list active：筛选分析中 / 活跃 / 锁定中的 Bug',
-                '- /list failed：筛选上次分析失败的 Bug',
-                '- /list closed：筛选已关闭或强制关闭的历史记录',
-                '- /list all：查看全部合并列表',
-                '- /help：显示本帮助卡片',
-                '',
-                '**▸ 单条 Bug 操作与追问**',
-                '- /<bugId> status：查看单条 Bug 禅道最新状态与本地进度',
-                '- /<bugId> analysis：检查禅道状态并开始分析',
-                '- /<bugId> force：强制开启分析或锁定会话不被自动关闭',
-                '- /<bugId> close：强制中断任务并关闭会话',
-                '- /<bugId> <你的问题>：在已有分析会话中继续向 Agent 追问',
-            ].join('\n'),
-        );
+    return buildHelpCard(createCard);
 }
 
 export interface BugStatusCounts {
@@ -429,7 +423,7 @@ export function buildBugListCard(
             .setTitle(title, color)
             .addMarkdown(stripPlainBackticks(emptyBody))
             .addDivider()
-            .addNote('可发送 /<bugId> status 查看单条详情，或发送 /help 查看全部指令');
+            .addNote('可发送 /bugid status 查看单条详情，或发送 /help 查看全部指令');
     }
 
     const headerText = `${headerLines.join('\n')}\n\n`;
@@ -482,7 +476,7 @@ export function buildBugListCard(
         .setTitle(title, color)
         .addMarkdown(finalMarkdown)
         .addDivider()
-        .addNote('发送 /<bugId> status 查看详情 · /list all 查看全部 · /help 查看指令');
+        .addNote('发送 /bugid status 查看详情 · /list all 查看全部 · /help 查看指令');
 }
 
 export interface SingleBugStatusCardOptions {

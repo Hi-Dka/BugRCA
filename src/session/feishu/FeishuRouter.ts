@@ -435,7 +435,7 @@ export class FeishuRouter {
 
             const footerNote =
                 session?.status === 'active' || session?.status === 'force'
-                    ? `可发送 /${bugId} <问题> 追问，或 /${bugId} close 关闭会话`
+                    ? `可发送 /${bugId} 你的问题 追问，或 /${bugId} close 关闭会话`
                     : session
                       ? `可发送 /${bugId} analysis 重试，或 /${bugId} force 强制开启`
                       : `可发送 /${bugId} analysis 开启分析，或 /status 查看全部状态`;
@@ -589,7 +589,7 @@ export class FeishuRouter {
                 bugTitle: session.title,
                 fields: [{ label: '会话状态', value: 'force' }],
                 bugLogDir: session.bugLogDir,
-                markdown: `Bug #${bugId} 当前已处于 force 锁定状态，可直接发送 /${bugId} <问题> 对话；如需关闭请发送 /${bugId} close。`,
+                markdown: `Bug #${bugId} 当前已处于 force 锁定状态，可直接发送 /${bugId} 你的问题 对话；如需关闭请发送 /${bugId} close。`,
             });
             return;
         }
@@ -1025,7 +1025,7 @@ export class FeishuRouter {
         const brief = buildBriefReportSummary(fullMarkdown);
         const footerNote = isInterrupted
             ? `⚠️ 本轮分析未完成（已中断），上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
-            : `可继续发送 /${bugId} <问题> 追问`;
+            : `可继续发送 /${bugId} 你的问题 追问`;
 
         return {
             reportId: randomUUID(),
@@ -1081,8 +1081,8 @@ export class FeishuRouter {
         const footerNote = isInterrupted
             ? `⚠️ 本轮分析未完成（已中断），上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
             : mode === 'force'
-              ? `会话已锁定（force）：可发送 /${bugId} <问题> 对话，发送 /${bugId} close 关闭`
-              : `报告已保存至 report.md · 可发送 /${bugId} <问题> 继续追问，或 /${bugId} force 锁定`;
+              ? `会话已锁定（force）：可发送 /${bugId} 你的问题 对话，发送 /${bugId} close 关闭`
+              : `报告已保存至 report.md · 可发送 /${bugId} 你的问题 继续追问，或 /${bugId} force 锁定`;
 
         const fields: BugCardField[] = [
             { label: '会话状态', value: outcome.session.status },
@@ -1194,7 +1194,7 @@ export class FeishuRouter {
             fullMarkdown,
             briefMarkdown: brief.summary,
             collapsible: brief.collapsible,
-            footerNote: `可继续发送 /${session.bugId} <问题> 追问`,
+            footerNote: `可继续发送 /${session.bugId} 你的问题 追问`,
             showContinueButton: false,
         };
         this.saveReportSnapshot(snapshot);
@@ -1309,7 +1309,7 @@ export class FeishuRouter {
             fullMarkdown: fullText,
             briefMarkdown: brief.summary,
             collapsible: brief.collapsible,
-            footerNote: `可继续发送 /${session.bugId} <问题> 追问`,
+            footerNote: `可继续发送 /${session.bugId} 你的问题 追问`,
             showContinueButton: false,
         };
         this.saveReportSnapshot(snapshot);

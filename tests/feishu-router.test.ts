@@ -209,24 +209,30 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
         kind: 'invalid',
         reason: 'missing_bug_id',
     }).build();
-    assert.equal(missingPrefixCard.header?.title.content, '指令格式错误');
+    assert.equal(missingPrefixCard.header?.title.content, 'BugRCA 指令说明');
+    assert.equal(missingPrefixCard.header?.template, 'blue');
     assert.match(JSON.stringify(missingPrefixCard.elements), /\/status/);
+    assert.match(JSON.stringify(missingPrefixCard.elements), /\/bugid status/);
+    assert.doesNotMatch(JSON.stringify(missingPrefixCard), /<bugId>|<问题>|<你的问题>/);
 
     const badFilterCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
         reason: 'invalid_list_filter',
         invalidFilter: '`bad`',
     }).build();
-    assert.equal(badFilterCard.header?.title.content, '指令参数错误');
-    assert.match(JSON.stringify(badFilterCard.elements), /bad/);
+    assert.equal(badFilterCard.header?.title.content, 'BugRCA 指令说明');
+    assert.equal(badFilterCard.header?.template, 'orange');
+    assert.match(JSON.stringify(badFilterCard.elements), /不支持的列表筛选参数：bad/);
+    assert.match(JSON.stringify(badFilterCard.elements), /\/bugid status/);
     assert.doesNotMatch(JSON.stringify(badFilterCard), /`/);
 
     const helpCard = buildHelpCard(() => new CardBuilder()).build();
     assert.equal(helpCard.header?.title.content, 'BugRCA 指令说明');
     const helpJson = JSON.stringify(helpCard);
     assert.match(helpJson, /\/status 或 \/list/);
-    assert.match(helpJson, /\/<bugId> status/);
-    assert.doesNotMatch(helpJson, /`/);
+    assert.match(helpJson, /\/bugid status/);
+    assert.match(helpJson, /\/bugid 你的问题/);
+    assert.doesNotMatch(helpJson, /<bugId>|<你的问题>|`/);
 
     const listCard = buildBugListCard(() => new CardBuilder(), {
         zenTaoTotalCount: 25,
@@ -492,7 +498,11 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             assert.equal(notification.repliesFor('m_bad').length, 1);
             assert.equal(
                 notification.repliesFor('m_bad')[0]?.payload.header?.title.content,
-                '指令格式错误',
+                'BugRCA 指令说明',
+            );
+            assert.match(
+                cardText(notification.repliesFor('m_bad')[0]!.payload),
+                /\/bugid status/,
             );
 
             // 2. Cold terminal ZenTao bug (59001 resolved) -> grey skipped card, no DB row
@@ -1568,7 +1578,11 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
         assert.doesNotMatch(closedText, /#61001/);
         assert.equal(
             notification.repliesFor('m_list_bad')[0]!.payload.header?.title.content,
-            '指令参数错误',
+            'BugRCA 指令说明',
+        );
+        assert.match(
+            cardText(notification.repliesFor('m_list_bad')[0]!.payload),
+            /不支持的列表筛选参数：bogus/,
         );
 
         // 4. Single bug status: merged existing + report.md readiness, tracker-only bug, missing bug
