@@ -5,6 +5,7 @@ import {
     type CardActionHandler,
     type CardBuilder,
     type CardColorTheme,
+    type CardHeaderTagColor,
     type FeishuCardPayload,
     type ReceiverTarget,
     type ReplyOptions,
@@ -20,7 +21,7 @@ import {
     type FeishuBindingRecord,
     type PermissionApprovalContext,
 } from '../types/SessionTypes';
-import { buildZenTaoBugUrl } from './cardFormatter';
+import { formatBugCardHeaderTitle } from './cardFormatter';
 
 const log = logger.tag('FeishuPermission');
 
@@ -71,7 +72,6 @@ export interface FeishuPermissionCoordinatorConfig {
 interface CardRenderSnapshot {
     bugId: BugId;
     bugTitle?: string | undefined;
-    bugUrl?: string | undefined;
     toolKind: string;
     toolLabel?: string | undefined;
     inputPreview?: { lang: 'bash' | 'json'; content: string } | undefined;
@@ -85,8 +85,9 @@ interface PendingApprovalEntry {
     settle: (decision: PermissionDecision, reason: ResolutionReason) => void;
 }
 
-function escapeMarkdownLinkLabel(text: string): string {
-    return text.replace(/[\r\n]+/g, ' ').replace(/\[/g, '\\[').replace(/\]/g, '\\]').trim();
+function formatCommandCodeBlock(preview: { lang: 'bash' | 'json'; content: string }): string {
+    const fence = preview.content.includes('```') ? '````' : '```';
+    return `${fence}${preview.lang}\n${preview.content}\n${fence}`;
 }
 
 const GENERIC_EXECUTE_LABELS = new Set(['shell', 'bash', 'sh', 'execute', 'exec']);
@@ -182,6 +183,8 @@ function isInteractiveDecision(value: unknown): value is InteractiveApprovalDeci
 
 function resolutionMeta(reason: ResolutionReason): {
     color: CardColorTheme;
+    tagText: string;
+    tagColor: CardHeaderTagColor;
     statusLine: string;
     toastType: 'success' | 'info';
     toastContent: string;
@@ -190,6 +193,8 @@ function resolutionMeta(reason: ResolutionReason): {
         case 'allow_once':
             return {
                 color: 'green',
+                tagText: '已允许',
+                tagColor: 'green',
                 statusLine: '✅ **审批结果：已允许本次执行**',
                 toastType: 'success',
                 toastContent: '已允许本次执行',
@@ -197,6 +202,8 @@ function resolutionMeta(reason: ResolutionReason): {
         case 'allow_always':
             return {
                 color: 'green',
+                tagText: '已记住',
+                tagColor: 'green',
                 statusLine: '✅ **审批结果：已允许（本会话记住）**',
                 toastType: 'success',
                 toastContent: '已允许此类操作',
@@ -204,6 +211,8 @@ function resolutionMeta(reason: ResolutionReason): {
         case 'reject_once':
             return {
                 color: 'red',
+                tagText: '已拒绝',
+                tagColor: 'red',
                 statusLine: '🚫 **审批结果：已拒绝执行**',
                 toastType: 'info',
                 toastContent: '已拒绝本次执行',
@@ -211,6 +220,8 @@ function resolutionMeta(reason: ResolutionReason): {
         case 'timeout':
             return {
                 color: 'grey',
+                tagText: '已超时',
+                tagColor: 'neutral',
                 statusLine: '⏰ **审批结果：等待超时，已自动拒绝**',
                 toastType: 'info',
                 toastContent: '审批超时已自动拒绝',
@@ -218,6 +229,8 @@ function resolutionMeta(reason: ResolutionReason): {
         case 'aborted':
             return {
                 color: 'grey',
+                tagText: '已中止',
+                tagColor: 'neutral',
                 statusLine: '⏹️ **审批结果：会话已中止，审批已取消**',
                 toastType: 'info',
                 toastContent: '会话已中止',
@@ -286,7 +299,6 @@ export class FeishuPermissionCoordinator {
 
             const bugTitle =
                 turnContext.bugTitle ?? this.config.store?.getSession?.(turnContext.bugId)?.title;
-            const bugUrl = buildZenTaoBugUrl(this.config.zentaoBaseUrl, turnContext.bugId);
             const allowAlwaysOffered = permContext.options.some(
                 (opt) => opt.kind === 'allow_always',
             );
@@ -296,7 +308,6 @@ export class FeishuPermissionCoordinator {
             const snapshot: CardRenderSnapshot = {
                 bugId: turnContext.bugId,
                 ...(bugTitle !== undefined && { bugTitle }),
-                ...(bugUrl !== undefined && { bugUrl }),
                 toolKind: permContext.kind ?? 'unknown',
                 ...(toolLabel !== undefined && { toolLabel }),
                 ...(inputPreview !== undefined && { inputPreview }),
@@ -495,24 +506,17 @@ export class FeishuPermissionCoordinator {
     private createBaseCard(
         snapshot: CardRenderSnapshot,
         color: CardColorTheme,
+        tag: { text: string; color: CardHeaderTagColor },
     ): CardBuilder {
-        const card = this.config.notification
-            .createCard()
-            .setTitle(`Bug #${snapshot.bugId} 权限审批`, color);
-
         const trimmedTitle = snapshot.bugTitle?.trim();
-        const trimmedUrl = snapshot.bugUrl?.trim();
-        if (trimmedTitle && trimmedUrl) {
-            card.addMarkdown(`**[${escapeMarkdownLinkLabel(trimmedTitle)}](${trimmedUrl})**`);
-        } else if (trimmedUrl) {
-            card.addMarkdown(`**[点击查看禅道 Bug #${snapshot.bugId}](${trimmedUrl})**`);
-        } else if (trimmedTitle) {
-            card.addMarkdown(`**${trimmedTitle}**`);
-        }
+        const headerTitle = trimmedTitle
+            ? `权限审批 · ${formatBugCardHeaderTitle(snapshot.bugId, trimmedTitle)}`
+            : `Bug #${snapshot.bugId} 权限审批`;
 
-        card.addDivider();
-
-        return card;
+        return this.config.notification
+            .createCard()
+            .setTitle(headerTitle, color)
+            .addHeaderTag(tag.text, tag.color);
     }
 
     private formatOperationSummary(snapshot: CardRenderSnapshot): string {
@@ -527,18 +531,13 @@ export class FeishuPermissionCoordinator {
     }
 
     private buildPendingCard(snapshot: CardRenderSnapshot, requestId: string): CardBuilder {
-        const card = this.createBaseCard(snapshot, 'orange');
-        card.addMarkdown(this.formatOperationSummary(snapshot));
+        const card = this.createBaseCard(snapshot, 'orange', { text: '待确认', color: 'orange' });
+        const summary = this.formatOperationSummary(snapshot);
+        const bodyMarkdown = snapshot.inputPreview
+            ? `${summary}\n\n${formatCommandCodeBlock(snapshot.inputPreview)}`
+            : summary;
+        card.addMarkdown(bodyMarkdown);
 
-        if (snapshot.inputPreview) {
-            card.addPlainText(snapshot.inputPreview.content);
-        }
-
-        card.addDivider();
-        card.addNote(
-            `请在 ${formatTimeoutLabel(this.approvalTimeoutMs)} 内点击下方按钮，超时或中止将自动拒绝。`,
-            'plain_text',
-        );
         card.addButton('允许本次', {
             type: 'primary',
             value: {
@@ -568,17 +567,25 @@ export class FeishuPermissionCoordinator {
             },
         });
 
+        card.addNote(
+            `请在 ${formatTimeoutLabel(this.approvalTimeoutMs)} 内确认，超时或中止将自动拒绝。`,
+            'plain_text',
+        );
+
         return card;
     }
 
     private buildResolvedCard(snapshot: CardRenderSnapshot, reason: ResolutionReason): CardBuilder {
         const meta = resolutionMeta(reason);
-        const card = this.createBaseCard(snapshot, meta.color);
-        card.addMarkdown(`${meta.statusLine}\n${this.formatOperationSummary(snapshot)}`);
-
-        if (snapshot.inputPreview) {
-            card.addPlainText(snapshot.inputPreview.content);
-        }
+        const card = this.createBaseCard(snapshot, meta.color, {
+            text: meta.tagText,
+            color: meta.tagColor,
+        });
+        const headerLine = `${meta.statusLine}\n${this.formatOperationSummary(snapshot)}`;
+        const bodyMarkdown = snapshot.inputPreview
+            ? `${headerLine}\n\n${formatCommandCodeBlock(snapshot.inputPreview)}`
+            : headerLine;
+        card.addMarkdown(bodyMarkdown);
 
         return card;
     }

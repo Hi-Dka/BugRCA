@@ -27,6 +27,14 @@ export interface CollapsedPreviewResult {
     totalChars: number;
 }
 
+export interface ReportPanelSplitResult {
+    leadMarkdown: string;
+    detailMarkdown?: string | undefined;
+    collapsible: boolean;
+    totalChars: number;
+    panelTitle?: string | undefined;
+}
+
 function sliceSafely(text: string, maxUnits: number): string {
     if (maxUnits <= 0) {
         return '';
@@ -389,14 +397,13 @@ export function extractFinalResponseFromPromptResult(promptResult: {
     return normalizeRcaReportMarkdown(rawFallback) || rawFallback;
 }
 
-function extractFirstSummarySentenceBlock(section: StructuredReportSection): string {
-    const headingLine = section.rawBlock.split('\n')[0]?.trim() ?? `## ${section.heading}`;
+function extractFirstSummarySentenceText(section: StructuredReportSection): string {
     const bodyLines = section.body
         .split('\n')
         .map((line) => line.trimEnd())
         .filter((line) => line.trim().length > 0);
     if (bodyLines.length === 0) {
-        return headingLine;
+        return '';
     }
 
     const firstLine = bodyLines[0]!;
@@ -413,9 +420,131 @@ function extractFirstSummarySentenceBlock(section: StructuredReportSection): str
         }
     }
 
-    const firstSentence =
-        sentenceEnd > 0 ? firstLine.slice(0, sentenceEnd).trimEnd() : firstLine.trimEnd();
+    return sentenceEnd > 0 ? firstLine.slice(0, sentenceEnd).trimEnd() : firstLine.trimEnd();
+}
+
+function extractFirstSummarySentenceBlock(section: StructuredReportSection): string {
+    const headingLine = section.rawBlock.split('\n')[0]?.trim() ?? `## ${section.heading}`;
+    const firstSentence = extractFirstSummarySentenceText(section);
+    if (!firstSentence) {
+        return headingLine;
+    }
     return `${headingLine}\n${firstSentence}`;
+}
+
+/**
+ * Splits a normalized RCA report for Card JSON 2.0 `collapsible_panel` rendering:
+ * - Structured reports with `结论摘要` + detail sections place only the single concise
+ *   conclusion sentence in `leadMarkdown` (with optional preamble) and move remaining
+ *   evidence/trace/fix sections into `detailMarkdown`.
+ * - Short single-section `结论摘要` reports strip the redundant summary heading.
+ * - Oversized unstructured replies keep a bounded lead preview and place the full text
+ *   into `detailMarkdown`.
+ */
+export function splitReportForCollapsiblePanel(
+    normalizedText: string,
+    limits: {
+        minCollapseChars: number;
+        minCollapseLines: number;
+        maxBriefChars: number;
+        maxBriefLines: number;
+        maxStructuredSummaryChars?: number | undefined;
+        maxStructuredSummaryLines?: number | undefined;
+    },
+): ReportPanelSplitResult {
+    const trimmed = normalizedText.trim();
+    const lines = trimmed.length > 0 ? trimmed.split('\n') : [];
+    const parsed = splitStructuredReportSections(trimmed);
+    const summarySection = parsed.sections.find((section) =>
+        SUMMARY_HEADING_REGEX.test(section.heading),
+    );
+
+    if (summarySection && parsed.sections.length > 1) {
+        const structuredMaxChars = limits.maxStructuredSummaryChars ?? 80;
+        const structuredMaxLines = limits.maxStructuredSummaryLines ?? 2;
+        const firstSentence = extractFirstSummarySentenceText(summarySection);
+        const { text: boundedSummary, wasTrimmed } = firstSentence
+            ? truncateLineBudget(firstSentence, structuredMaxChars, structuredMaxLines, true)
+            : { text: '', wasTrimmed: false };
+
+        const leadCore = boundedSummary || summarySection.body.trim();
+        const leadMarkdown = parsed.preamble
+            ? leadCore
+                ? `${parsed.preamble}\n\n${leadCore}`
+                : parsed.preamble
+            : leadCore;
+
+        const nonEmptySummaryLines = summarySection.body
+            .split('\n')
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+        const summaryTruncatedOrMultiLine =
+            wasTrimmed ||
+            nonEmptySummaryLines.length > 1 ||
+            (firstSentence.length > 0 &&
+                firstSentence.trim() !== summarySection.body.trim());
+
+        const otherSections = parsed.sections.filter((section) => section !== summarySection);
+        const detailSections = summaryTruncatedOrMultiLine ? parsed.sections : otherSections;
+        const detailMarkdown = detailSections.map((section) => section.rawBlock).join('\n\n').trim();
+
+        if (detailMarkdown.length > 0) {
+            return {
+                leadMarkdown,
+                detailMarkdown,
+                collapsible: true,
+                totalChars: trimmed.length,
+                panelTitle: `查看详细报告（约 ${trimmed.length} 字）`,
+            };
+        }
+
+        return {
+            leadMarkdown,
+            collapsible: false,
+            totalChars: trimmed.length,
+        };
+    }
+
+    if (
+        parsed.sections.length === 1 &&
+        summarySection &&
+        trimmed.length <= limits.minCollapseChars &&
+        lines.length <= limits.minCollapseLines
+    ) {
+        const bodyText = summarySection.body.trim();
+        const leadMarkdown = parsed.preamble
+            ? bodyText
+                ? `${parsed.preamble}\n\n${bodyText}`
+                : parsed.preamble
+            : bodyText || trimmed;
+        return {
+            leadMarkdown,
+            collapsible: false,
+            totalChars: trimmed.length,
+        };
+    }
+
+    if (trimmed.length <= limits.minCollapseChars && lines.length <= limits.minCollapseLines) {
+        return {
+            leadMarkdown: trimmed,
+            collapsible: false,
+            totalChars: trimmed.length,
+        };
+    }
+
+    const { text: leadPreview } = truncateLineBudget(
+        trimmed,
+        limits.maxBriefChars,
+        limits.maxBriefLines,
+        true,
+    );
+    return {
+        leadMarkdown: leadPreview,
+        detailMarkdown: trimmed,
+        collapsible: true,
+        totalChars: trimmed.length,
+        panelTitle: `查看完整内容（约 ${trimmed.length} 字）`,
+    };
 }
 
 /**
@@ -539,14 +668,10 @@ function stripInlineBackticks(text: string): string {
         .replace(/`+/g, '');
 }
 
-/**
- * Converts standard Markdown into Feishu `lark_md`-friendly card markup:
- * - Transforms `#`/`##` headings into bold section titles (`**▸ ...**`) and `###`/`####` into `**• ...**`
- * - Converts Markdown tables into clean bullet lists (Feishu `lark_md` does not render GFM tables)
- * - Strips fenced code delimiters (` ``` `) and renders code/log blocks as quoted lines (`> ...`)
- * - Strips inline backticks (`` ` `` / ` `` `) because Feishu cards render them literally
- */
-export function formatMarkdownForFeishuCard(markdown: string): string {
+function formatMarkdownInternal(
+    markdown: string,
+    mode: 'card_v1' | 'card_v2',
+): string {
     const lines = markdown.replace(/\r\n/g, '\n').split('\n');
     const out: string[] = [];
     let inFence = false;
@@ -556,7 +681,15 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
 
         if (FENCE_LINE_REGEX.test(line)) {
             inFence = !inFence;
-            if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
+            if (mode === 'card_v2') {
+                if (inFence && out.length > 0 && out[out.length - 1] !== '') {
+                    out.push('');
+                }
+                out.push(line.trim());
+                if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
+                    out.push('');
+                }
+            } else if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
                 out.push('');
             }
             continue;
@@ -564,7 +697,11 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
 
         if (inFence) {
             const trimmedCode = line.trimEnd();
-            out.push(trimmedCode.length > 0 ? `> ${trimmedCode}` : '>');
+            if (mode === 'card_v2') {
+                out.push(trimmedCode);
+            } else {
+                out.push(trimmedCode.length > 0 ? `> ${trimmedCode}` : '>');
+            }
             continue;
         }
 
@@ -605,7 +742,13 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
         if (headingMatch && headingMatch[1] && headingMatch[2]) {
             const level = headingMatch[1].length;
             const title = stripInlineBackticks(headingMatch[2].replace(/#+$/, '').trim());
-            if (level <= 2) {
+            if (mode === 'card_v2') {
+                if (out.length > 0 && out[out.length - 1] !== '') {
+                    out.push('');
+                }
+                const cappedLevel = Math.min(level, 3);
+                out.push(`${'#'.repeat(cappedLevel)} ${title}`);
+            } else if (level <= 2) {
                 if (out.length > 0 && out[out.length - 1] !== '') {
                     out.push('');
                 }
@@ -620,4 +763,25 @@ export function formatMarkdownForFeishuCard(markdown: string): string {
     }
 
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Converts standard Markdown into Feishu `lark_md`-friendly card markup:
+ * - Transforms `#`/`##` headings into bold section titles (`**▸ ...**`) and `###`/`####` into `**• ...**`
+ * - Converts Markdown tables into clean bullet lists (Feishu `lark_md` does not render GFM tables)
+ * - Strips fenced code delimiters (` ``` `) and renders code/log blocks as quoted lines (`> ...`)
+ * - Strips inline backticks (`` ` `` / ` `` `) because Feishu cards render them literally
+ */
+export function formatMarkdownForFeishuCard(markdown: string): string {
+    return formatMarkdownInternal(markdown, 'card_v1');
+}
+
+/**
+ * Formats Markdown for Feishu Card JSON 2.0 `markdown` components:
+ * - Keeps clean `#` / `##` / `###` headings and syntax-highlighted fenced code blocks
+ * - Converts GFM pipe tables into mobile-friendly bullet lists
+ * - Strips stray inline backticks on prose lines outside fenced code blocks
+ */
+export function formatMarkdownForFeishuCardV2(markdown: string): string {
+    return formatMarkdownInternal(markdown, 'card_v2');
 }

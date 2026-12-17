@@ -10,6 +10,7 @@ import {
     type CardActionEvent,
     type CardActionHandler,
     type FeishuCardPayload,
+    type FeishuCardV2Payload,
     type MessageEvent,
     type MessageHandler,
     type ReceiverTarget,
@@ -21,7 +22,9 @@ import {
     BugSessionStore,
     SessionManager,
     extractFinalResponseFromPromptResult,
+    formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
+    splitReportForCollapsiblePanel,
     stripReportFileHeader,
     writeBugReportMarkdown,
     type SessionAgentClient,
@@ -29,13 +32,15 @@ import {
 } from '../src/session';
 import {
     FeishuRouter,
-    buildBriefReportSummary,
     buildBugCard,
     buildBugListCard,
+    buildCardReportPresentation,
     buildFormatErrorCard,
     buildHelpCard,
     buildSingleBugStatusCard,
     buildZenTaoBugUrl,
+    formatBugCardHeaderTitle,
+    formatLocalTimestamp,
     formatMarkdownForFeishuCard,
     parseFeishuCommand,
     truncateCardMarkdown,
@@ -167,7 +172,7 @@ test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact c
     }
 });
 
-test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized bodies safely', () => {
+test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, and formats local timestamps', () => {
     const truncated = truncateCardMarkdown('a'.repeat(500), 180, '/tmp/wt/BugLog/59888');
     assert.equal(truncated.truncated, true);
     assert.ok(truncated.text.length <= 180);
@@ -176,26 +181,40 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
     assert.equal(buildZenTaoBugUrl('https://zd.bicv.com/', 463845), 'https://zd.bicv.com/bug-view-463845.html');
     assert.equal(buildZenTaoBugUrl(undefined, 463845), undefined);
 
+    assert.equal(formatBugCardHeaderTitle(59888, '  [Radio]\n Can not play  '), '#59888 [Radio] Can not play');
+    assert.equal(formatBugCardHeaderTitle(59888), 'Bug #59888');
+    assert.ok(formatBugCardHeaderTitle(59888, '长标题'.repeat(60)).length <= 90);
+
+    const sampleIso = '2026-12-17T11:37:45.000Z';
+    const d = new Date(sampleIso);
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const expectedMinute = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const expectedSecond = `${expectedMinute}:${pad(d.getSeconds())}`;
+    assert.equal(formatLocalTimestamp(sampleIso), expectedMinute);
+    assert.equal(formatLocalTimestamp(sampleIso, true), expectedSecond);
+
     const payload = buildBugCard(() => new CardBuilder(), {
         bugId: 59888,
         color: 'green',
         bugTitle: '[Radio] Can not play',
         bugUrl: 'https://zd.bicv.com/bug-view-59888.html',
-        fields: [{ label: '状态', value: 'active' }],
         markdown: 'Root cause identified.',
     }).build();
 
-    assert.equal(payload.header?.title.content, 'Bug #59888');
+    assert.equal(payload.schema, '2.0');
+    assert.equal(payload.header?.title.content, '#59888 [Radio] Can not play');
     assert.equal(payload.header?.template, 'green');
-    const serializedElements = JSON.stringify(payload.elements);
-    assert.equal(
-        (payload.elements[0] as { text: { content: string } }).text.content,
-        '**[\\[Radio\\] Can not play](https://zd.bicv.com/bug-view-59888.html)**',
-    );
-    assert.match(serializedElements, /"tag":"hr"/);
-    assert.doesNotMatch(serializedElements, /"tag":"action"/);
-    assert.doesNotMatch(serializedElements, /在禅道中打开/);
-    assert.match(serializedElements, /Root cause identified\./);
+    assert.equal(payload.card_link?.url, 'https://zd.bicv.com/bug-view-59888.html');
+    assert.equal(payload.body.elements.length, 1);
+    assert.deepEqual(payload.body.elements[0], {
+        tag: 'markdown',
+        content: 'Root cause identified.',
+    });
+    const fullCardJson = JSON.stringify(payload);
+    assert.doesNotMatch(fullCardJson, /"wide_screen_mode"/);
+    assert.doesNotMatch(fullCardJson, /"tag":"note"/);
+    assert.doesNotMatch(fullCardJson, /"tag":"action"/);
+    assert.doesNotMatch(fullCardJson, /在禅道中打开/);
 
     const missingActionCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
@@ -211,8 +230,8 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
     }).build();
     assert.equal(missingPrefixCard.header?.title.content, 'BugRCA 指令说明');
     assert.equal(missingPrefixCard.header?.template, 'blue');
-    assert.match(JSON.stringify(missingPrefixCard.elements), /\/status/);
-    assert.match(JSON.stringify(missingPrefixCard.elements), /\/bugid status/);
+    assert.match(JSON.stringify(missingPrefixCard.body.elements), /\/status/);
+    assert.match(JSON.stringify(missingPrefixCard.body.elements), /\/bugid status/);
     assert.doesNotMatch(JSON.stringify(missingPrefixCard), /<bugId>|<问题>|<你的问题>/);
 
     const badFilterCard = buildFormatErrorCard(() => new CardBuilder(), {
@@ -222,8 +241,8 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
     }).build();
     assert.equal(badFilterCard.header?.title.content, 'BugRCA 指令说明');
     assert.equal(badFilterCard.header?.template, 'orange');
-    assert.match(JSON.stringify(badFilterCard.elements), /不支持的列表筛选参数：bad/);
-    assert.match(JSON.stringify(badFilterCard.elements), /\/bugid status/);
+    assert.match(JSON.stringify(badFilterCard.body.elements), /不支持的列表筛选参数：bad/);
+    assert.match(JSON.stringify(badFilterCard.body.elements), /\/bugid status/);
     assert.doesNotMatch(JSON.stringify(badFilterCard), /`/);
 
     const helpCard = buildHelpCard(() => new CardBuilder()).build();
@@ -257,6 +276,7 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
                     zentaoStatus: 'active',
                     localStatus: idx === 0 ? 'analyzing' : 'active',
                     assignedTo: 'alice',
+                    updatedAt: idx === 0 ? sampleIso : undefined,
                 })),
             },
         ],
@@ -267,6 +287,7 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
     const listJson = JSON.stringify(listCard);
     assert.match(listJson, /实时拉取禅道失败/);
     assert.match(listJson, /已省略其余 \d+ 项/);
+    assert.ok(listJson.includes(expectedMinute));
     assert.doesNotMatch(listJson, /`/);
 
     const singleCard = buildSingleBugStatusCard(() => new CardBuilder(), {
@@ -277,13 +298,14 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
         fields: [{ label: '本地会话', value: 'active' }],
         detailLines: ['- 报告状态：已完成 (`end_turn`)'],
     }).build();
-    assert.equal(singleCard.header?.title.content, 'Bug #463845');
+    assert.equal(singleCard.header?.title.content, '#463845 Radio Mute');
+    assert.equal(singleCard.card_link?.url, 'https://zd.bicv.com/bug-view-463845.html');
     assert.doesNotMatch(JSON.stringify(singleCard), /`/);
 });
 
 interface RecordedReply {
     messageId: string;
-    payload: FeishuCardPayload;
+    payload: FeishuCardV2Payload;
 }
 
 class FakeNotificationAdapter implements FeishuNotificationAdapter {
@@ -320,7 +342,7 @@ class FakeNotificationAdapter implements FeishuNotificationAdapter {
                 : typeof card === 'string'
                   ? JSON.parse(card)
                   : card
-        ) as FeishuCardPayload;
+        ) as FeishuCardV2Payload;
         this.replies.push({ messageId, payload });
         return { messageId: `om_reply_${++this.seq}` };
     }
@@ -384,8 +406,8 @@ function makePromptResult(sessionId: string, text: string): PromptResult {
     };
 }
 
-function cardText(payload: FeishuCardPayload): string {
-    return JSON.stringify(payload.elements);
+function cardText(payload: FeishuCardV2Payload): string {
+    return JSON.stringify(payload.body.elements);
 }
 
 test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and abort suppression end-to-end', async () => {
@@ -512,12 +534,15 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             await router.waitForIdle();
             const r59001 = notification.repliesFor('m_59001_ana');
             assert.equal(r59001.length, 2);
-            assert.equal(r59001[1]?.payload.header?.title.content, 'Bug #59001');
+            assert.equal(r59001[1]?.payload.header?.title.content, '#59001 ZenTao Bug 59001');
             assert.equal(r59001[1]?.payload.header?.template, 'grey');
+            assert.equal(r59001[1]?.payload.header?.text_tag_list?.[0]?.text.content, '已跳过');
+            assert.equal(r59001[1]?.payload.card_link?.url, 'https://zd.example.com/bug-view-59001.html');
             assert.match(cardText(r59001[1]!.payload), /resolved/);
+            assert.doesNotMatch(cardText(r59001[1]!.payload), /"禅道状态"/);
             assert.equal(store.getSession(59001), undefined);
 
-            // 3. Cold active bug (59002) -> immediate progress card + completion card
+            // 3. Cold active bug (59002) -> immediate progress card + clean Card 2.0 completion card
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59002_ana', text: '/59002 analysis' }),
             );
@@ -525,12 +550,14 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             await router.waitForIdle();
             const r59002 = notification.repliesFor('m_59002_ana');
             assert.equal(r59002.length, 2);
-            assert.equal(r59002[1]?.payload.header?.title.content, 'Bug #59002');
+            assert.equal(r59002[1]?.payload.header?.title.content, '#59002 ZenTao Bug 59002');
             assert.equal(r59002[1]?.payload.header?.template, 'green');
-            assert.match(
-                cardText(r59002[1]!.payload),
-                /\[ZenTao Bug 59002\]\(https:\/\/zd\.example\.com\/bug-view-59002\.html\)/,
+            assert.equal(r59002[1]?.payload.header?.text_tag_list, undefined);
+            assert.equal(
+                r59002[1]?.payload.card_link?.url,
+                'https://zd.example.com/bug-view-59002.html',
             );
+            assert.doesNotMatch(cardText(r59002[1]!.payload), /ZenTao Bug 59002|会话状态|禅道状态|\bactive\b/);
             assert.equal(store.getSession(59002)?.status, 'active');
 
             // 4. Repeat analysis on active -> green already-analyzed card
@@ -540,7 +567,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             assert.equal(notification.repliesFor('m_59002_ana2')[0]?.payload.header?.template, 'green');
             assert.match(cardText(notification.repliesFor('m_59002_ana2')[0]!.payload), /已完成分析/);
 
-            // 5. Chat prompt (including multi-word prompt starting with 'close' + truncation)
+            // 5. Chat prompt (normal follow-up Q&A omits footer tutorial, long output collapses cleanly)
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59002_chat', text: '/59002 close button fails' }),
             );
@@ -548,10 +575,14 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
                 makeMessageEvent({ messageId: 'm_59002_long', text: '/59002 LONG_OUTPUT' }),
             );
             await router.waitForIdle();
+            const chatPayload = notification.repliesFor('m_59002_chat')[0]!.payload;
+            assert.equal(chatPayload.header?.title.content, '#59002 ZenTao Bug 59002');
+            assert.equal(chatPayload.header?.text_tag_list, undefined);
             assert.match(
-                cardText(notification.repliesFor('m_59002_chat')[0]!.payload),
+                cardText(chatPayload),
                 /Agent answer to: close button fails/,
             );
+            assert.doesNotMatch(cardText(chatPayload), /可继续发送|你的问题|会话状态|\bactive\b/);
             assert.match(cardText(notification.repliesFor('m_59002_long')[0]!.payload), /BugLog/);
 
             // 6. Promote active -> force in-place; poller preserves force even when ZenTao is closed
@@ -560,6 +591,11 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             );
             assert.equal(store.getSession(59002)?.status, 'force');
             assert.equal(notification.repliesFor('m_59002_force')[0]?.payload.header?.template, 'green');
+            assert.equal(
+                notification.repliesFor('m_59002_force')[0]?.payload.header?.text_tag_list?.[0]?.text
+                    .content,
+                '已锁定',
+            );
 
             bugStatuses.set(59002, 'closed');
             const syncDuringForce = await manager.syncWithZenTao();
@@ -772,8 +808,10 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             const r59101 = notification.repliesFor('m_59101_ana');
             assert.equal(r59101.length, 2);
             assert.equal(r59101[1]?.payload.header?.template, 'orange');
+            assert.equal(r59101[1]?.payload.header?.text_tag_list?.[0]?.text.content, '已中断');
             assert.match(cardText(r59101[1]!.payload), /Partial opening output/);
-            assert.match(cardText(r59101[1]!.payload), /"tag":"note"/);
+            assert.match(cardText(r59101[1]!.payload), /"text_size":"notation"/);
+            assert.doesNotMatch(cardText(r59101[1]!.payload), /"tag":"note"/);
             assert.match(cardText(r59101[1]!.payload), /继续分析/);
             assert.doesNotMatch(cardText(r59101[1]!.payload), /stopReason=cancelled/);
 
@@ -784,6 +822,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             const chat59101 = notification.repliesFor('m_59101_chat');
             assert.equal(chat59101.length, 1);
             assert.equal(chat59101[0]?.payload.header?.template, 'orange');
+            assert.equal(chat59101[0]?.payload.header?.text_tag_list?.[0]?.text.content, '已中断');
             assert.match(cardText(chat59101[0]!.payload), /输出正文前被中断/);
             assert.match(cardText(chat59101[0]!.payload), /继续分析/);
             assert.doesNotMatch(cardText(chat59101[0]!.payload), /stopReason=cancelled/);
@@ -806,26 +845,37 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
 });
 
 function extractCardButtons(
-    payload: FeishuCardPayload,
+    payload: FeishuCardV2Payload,
 ): Array<{ text: string; value?: Record<string, unknown> }> {
     const out: Array<{ text: string; value?: Record<string, unknown> }> = [];
-    for (const el of payload.elements) {
-        if (el.tag === 'action' && Array.isArray(el['actions'])) {
-            for (const act of el['actions'] as Array<{
-                text?: { content?: string };
-                value?: Record<string, unknown>;
-            }>) {
-                out.push({
-                    text: act.text?.content ?? '',
-                    ...(act.value !== undefined && { value: act.value }),
-                });
+    const visit = (el: Record<string, unknown>): void => {
+        if (el['tag'] === 'button') {
+            const textObj = el['text'] as { content?: string } | undefined;
+            const behaviors = Array.isArray(el['behaviors'])
+                ? (el['behaviors'] as Array<{ type?: string; value?: Record<string, unknown> }>)
+                : [];
+            const callback = behaviors.find((b) => b.type === 'callback');
+            out.push({
+                text: textObj?.content ?? '',
+                ...(callback?.value !== undefined && { value: callback.value }),
+            });
+            return;
+        }
+        if (el['tag'] === 'column_set' && Array.isArray(el['columns'])) {
+            for (const col of el['columns'] as Array<{ elements?: Array<Record<string, unknown>> }>) {
+                for (const nested of col.elements ?? []) {
+                    visit(nested);
+                }
             }
         }
+    };
+    for (const el of payload.body.elements) {
+        visit(el as Record<string, unknown>);
     }
     return out;
 }
 
-test('FeishuRouter persists report.md, supports expand/collapse report toggling, and continues interrupted turns on button click', async () => {
+test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details, and continues interrupted turns on button click', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-toggle-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
@@ -920,7 +970,7 @@ test('FeishuRouter persists report.md, supports expand/collapse report toggling,
             );
             assert.ok(continueBtn?.value);
 
-            // 2. Click "继续分析" -> updates card & runs follow-up turn producing long report (collapsed by default)
+            // 2. Click "继续分析" -> updates card & runs follow-up turn producing Card 2.0 native collapsible_panel
             const continueResp = await notification.emitCardAction({
                 messageId: 'om_reply_open_2',
                 chatId: 'oc_p2p_1',
@@ -936,48 +986,38 @@ test('FeishuRouter persists report.md, supports expand/collapse report toggling,
 
             const contReplies = notification.repliesFor('om_reply_open_2');
             assert.equal(contReplies.length, 1);
-            const collapsedCard = contReplies[0]!.payload;
-            assert.match(cardText(collapsedCard), /核心结论/);
-            assert.match(cardText(collapsedCard), /展开查看/);
-            assert.doesNotMatch(cardText(collapsedCard), /调整 digital_module\.cpp/);
-
-            const expandBtn = extractCardButtons(collapsedCard).find((b) =>
-                b.text.includes('展开详细报告'),
+            const completedCard = contReplies[0]!.payload;
+            assert.equal(completedCard.schema, '2.0');
+            assert.equal(completedCard.header?.title.content, '#59201 Radio Bug 59201');
+            assert.equal(completedCard.header?.text_tag_list, undefined);
+            assert.equal(
+                completedCard.card_link?.url,
+                'https://zd.example.com/bug-view-59201.html',
             );
-            assert.ok(expandBtn?.value);
+            const topMarkdown = completedCard.body.elements[0] as { tag: string; content: string };
+            assert.equal(topMarkdown.tag, 'markdown');
+            assert.equal(topMarkdown.content, 'SPI 总线超时导致收音机模块初始化失败。');
+            assert.doesNotMatch(topMarkdown.content, /结论摘要|核心结论|展开查看/);
+            assert.doesNotMatch(cardText(completedCard), /会话状态|\bactive\b|点击下方按钮/);
 
-            // 3. Click "展开详细报告" -> toggles in-place to full report + "收起详细报告" button
-            const expandResp = await notification.emitCardAction({
-                messageId: 'om_reply_cont_1',
-                chatId: 'oc_p2p_1',
-                actionTag: 'button',
-                actionValue: expandBtn.value,
-                raw: {},
-            });
-            const expandedData = (expandResp?.['card'] as { data?: FeishuCardPayload })?.data;
-            assert.ok(expandedData);
-            assert.match(JSON.stringify(expandedData.elements), /调整 digital_module\.cpp/);
-            const collapseBtn = extractCardButtons(expandedData).find((b) =>
-                b.text.includes('收起详细报告'),
-            );
-            assert.ok(collapseBtn?.value);
+            const panel = completedCard.body.elements.find(
+                (el) => el.tag === 'collapsible_panel',
+            ) as
+                | {
+                      tag: string;
+                      expanded: boolean;
+                      header: { title: { content: string } };
+                      elements: Array<{ tag: string; content?: string }>;
+                  }
+                | undefined;
+            assert.ok(panel);
+            assert.equal(panel.expanded, false);
+            assert.match(panel.header.title.content, /查看详细报告/);
+            assert.match(JSON.stringify(panel.elements), /调整 digital_module\.cpp/);
+            assert.match(JSON.stringify(panel.elements), /## 详细排查过程/);
+            assert.equal(extractCardButtons(completedCard).length, 0);
 
-            // 4. Click "收起详细报告" -> toggles back to brief preview
-            const collapseResp = await notification.emitCardAction({
-                messageId: 'om_reply_cont_1',
-                chatId: 'oc_p2p_1',
-                actionTag: 'button',
-                actionValue: collapseBtn.value,
-                raw: {},
-            });
-            const collapsedAgain = (collapseResp?.['card'] as { data?: FeishuCardPayload })?.data;
-            assert.ok(collapsedAgain);
-            assert.doesNotMatch(
-                JSON.stringify(collapsedAgain.elements),
-                /调整 digital_module\.cpp/,
-            );
-
-            // 5. Verify report.md replaced by completed resumed report (no partial snippet or 追问记录)
+            // 3. Verify report.md replaced by completed resumed report (no partial snippet or 追问记录)
             const session = store.getSession(59201);
             assert.ok(session?.bugLogDir);
             assert.equal(session.initialStopReason, 'end_turn');
@@ -988,34 +1028,18 @@ test('FeishuRouter persists report.md, supports expand/collapse report toggling,
             assert.doesNotMatch(reportContent, /追问记录/);
             assert.match(reportContent, /调整 digital_module\.cpp/);
 
-            // 6. Verify fallback toggle works on a fresh FeishuRouter instance (simulating restart)
-            router.stop();
-            const restartedRouter = new FeishuRouter({
-                notification,
-                sessionManager: manager,
-                store,
-                zentaoBaseUrl: 'https://zd.example.com',
+            // 4. Legacy 1.0 report toggle callback degrades gracefully with informational toast
+            const legacyToggleResp = await notification.emitCardAction({
+                messageId: 'om_reply_legacy',
+                chatId: 'oc_p2p_1',
+                actionTag: 'button',
+                actionValue: { kind: 'bugrca_report_toggle', bugId: 59201, expanded: true },
+                raw: {},
             });
-            restartedRouter.start();
-            try {
-                const postRestartResp = await notification.emitCardAction({
-                    messageId: 'om_reply_cont_1',
-                    chatId: 'oc_p2p_1',
-                    actionTag: 'button',
-                    actionValue: expandBtn.value,
-                    raw: {},
-                });
-                const postRestartCard = (
-                    postRestartResp?.['card'] as { data?: FeishuCardPayload }
-                )?.data;
-                assert.ok(postRestartCard);
-                assert.match(
-                    JSON.stringify(postRestartCard.elements),
-                    /调整 digital_module\.cpp/,
-                );
-            } finally {
-                restartedRouter.stop();
-            }
+            assert.match(
+                String((legacyToggleResp?.['toast'] as { content?: string })?.content),
+                /原生展开/,
+            );
         } finally {
             router.stop();
         }
@@ -1062,16 +1086,21 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     );
     assert.ok(zhChatterCleaned.startsWith('## 结论摘要'));
 
-    // Collapsed summary extracts only 结论摘要 + Feishu formatting
-    const brief = buildBriefReportSummary(gluedRaw);
-    assert.equal(brief.collapsible, true);
-    assert.match(brief.summary, /\*\*▸ 结论摘要\*\*/);
-    assert.match(brief.summary, /digital_module\.cpp/);
-    assert.match(brief.summary, /展开查看/);
-    assert.doesNotMatch(brief.summary, /关键证据/);
-    assert.doesNotMatch(brief.summary, /调整上电延时/);
+    // Card 2.0 presentation puts clean single-line summary up top and details into collapsible_panel
+    const presentation = buildCardReportPresentation(gluedRaw);
+    assert.equal(presentation.collapsible, true);
+    assert.doesNotMatch(presentation.leadMarkdown, /结论摘要/);
+    assert.doesNotMatch(presentation.leadMarkdown, /展开查看/);
+    assert.match(presentation.leadMarkdown, /digital_module\.cpp/);
+    assert.doesNotMatch(presentation.leadMarkdown, /`/);
+    assert.doesNotMatch(presentation.leadMarkdown, /关键证据/);
+    assert.doesNotMatch(presentation.leadMarkdown, /调整上电延时/);
+    assert.ok(presentation.detailMarkdown);
+    assert.match(presentation.detailMarkdown, /^## 关键证据/m);
+    assert.match(presentation.detailMarkdown, /^### 日志证据/m);
+    assert.match(presentation.detailMarkdown, /```cpp\nint ret = wait_first_cts\(\);\n```/);
 
-    // Full Feishu card formatting converts headings, tables, and strips ``` code fences
+    // Card 1.0 text cleaner + Card 2.0 Markdown converter
     const formattedFull = formatMarkdownForFeishuCard(normalized);
     assert.doesNotMatch(formattedFull, /^##\s/m);
     assert.doesNotMatch(formattedFull, /```/);
@@ -1080,8 +1109,13 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     assert.match(formattedFull, /\*\*• 日志证据\*\*/);
     assert.match(formattedFull, /\*\*20250618-004404\.log\*\*/);
     assert.doesNotMatch(formattedFull, /`/);
-    assert.doesNotMatch(brief.summary, /`/);
     assert.match(formattedFull, /^> int ret = wait_first_cts\(\);$/m);
+
+    const formattedV2 = formatMarkdownForFeishuCardV2(normalized);
+    assert.match(formattedV2, /^## 关键证据/m);
+    assert.match(formattedV2, /^### 日志证据/m);
+    assert.match(formattedV2, /\*\*20250618-004404\.log\*\*/);
+    assert.match(formattedV2, /```cpp\nint ret = wait_first_cts\(\);\n```/);
 
     // Structured report.md omits redundant "## 根因分析" wrapper and strips cleanly on reload
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'bugrca-report-format-'));
@@ -1196,28 +1230,25 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
 
             const sentProactive = notification.repliesFor('user_id:u_yxx');
             assert.equal(sentProactive.length, 1);
-            const collapsedCard = sentProactive[0]!.payload;
-            assert.match(cardText(collapsedCard), /结论摘要/);
-            assert.match(cardText(collapsedCard), /fm_tuner\.cpp/);
-            assert.doesNotMatch(cardText(collapsedCard), /handleCallback/);
+            const pollerCard = sentProactive[0]!.payload;
+            assert.equal(pollerCard.schema, '2.0');
+            assert.equal(pollerCard.header?.title.content, '#480101 Poller Push Bug');
+            assert.equal(pollerCard.header?.text_tag_list, undefined);
+            assert.equal(pollerCard.card_link?.url, 'https://zd.example.com/bug-view-480101.html');
+            const pollerTop = pollerCard.body.elements[0] as { tag: string; content: string };
+            assert.match(pollerTop.content, /fm_tuner\.cpp/);
+            assert.doesNotMatch(pollerTop.content, /结论摘要|handleCallback|点击下方按钮/);
 
-            // 3. Clicking "展开详细报告" on the poller-pushed card expands it in-place
-            const expandBtn = extractCardButtons(collapsedCard).find((b) =>
-                b.text.includes('展开详细报告'),
-            );
-            assert.ok(expandBtn?.value);
-            const expandResp = await notification.emitCardAction({
-                messageId: 'om_reply_2',
-                chatId: 'oc_dm_seed',
-                actionTag: 'button',
-                actionValue: expandBtn.value,
-                raw: {},
-            });
-            const expandedData = (expandResp?.['card'] as { data?: FeishuCardPayload })?.data;
-            assert.ok(expandedData);
-            assert.match(JSON.stringify(expandedData.elements), /handleCallback/);
+            // Detailed report lives natively inside collapsible_panel without backend toggle button
+            const pollerPanel = pollerCard.body.elements.find(
+                (el) => el.tag === 'collapsible_panel',
+            ) as { tag: string; expanded: boolean; elements: Array<Record<string, unknown>> } | undefined;
+            assert.ok(pollerPanel);
+            assert.equal(pollerPanel.expanded, false);
+            assert.match(JSON.stringify(pollerPanel.elements), /handleCallback/);
+            assert.equal(extractCardButtons(pollerCard).length, 0);
 
-            // 4. Error & closed notifications also route to user_id:u_yxx
+            // 3. Error & closed notifications also route to user_id:u_yxx with concise header tags
             await router.notifyPollerOpenError({
                 bugId: toBugId(480102),
                 title: 'Error Bug',
@@ -1229,9 +1260,13 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
                 zentaoStatus: 'resolved',
                 assignedTo: 'bob',
             });
-            assert.equal(notification.repliesFor('user_id:u_yxx').length, 3);
-            assert.match(cardText(notification.repliesFor('user_id:u_yxx')[1]!.payload), /后台自动分析失败/);
-            assert.match(cardText(notification.repliesFor('user_id:u_yxx')[2]!.payload), /resolved/);
+            const replies = notification.repliesFor('user_id:u_yxx');
+            assert.equal(replies.length, 3);
+            assert.equal(replies[1]!.payload.header?.text_tag_list?.[0]?.text.content, '失败');
+            assert.match(cardText(replies[1]!.payload), /后台自动分析失败/);
+            assert.equal(replies[2]!.payload.header?.text_tag_list?.[0]?.text.content, '已关闭');
+            assert.match(cardText(replies[2]!.payload), /resolved/);
+            assert.doesNotMatch(cardText(replies[2]!.payload), /"会话状态"/);
         } finally {
             router.stop();
         }
@@ -1311,14 +1346,17 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
         ),
     ].join('\n');
 
-    const brief = buildBriefReportSummary(verboseReport);
-    assert.equal(brief.collapsible, true);
-    assert.match(brief.summary, /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/);
-    assert.doesNotMatch(brief.summary, /免责长句/);
-    assert.doesNotMatch(brief.summary, /`/);
-    assert.match(brief.summary, /展开查看/);
+    const verbosePresentation = buildCardReportPresentation(verboseReport);
+    assert.equal(verbosePresentation.collapsible, true);
+    assert.match(
+        verbosePresentation.leadMarkdown,
+        /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/,
+    );
+    assert.doesNotMatch(verbosePresentation.leadMarkdown, /免责长句/);
+    assert.doesNotMatch(verbosePresentation.leadMarkdown, /`/);
+    assert.doesNotMatch(verbosePresentation.leadMarkdown, /结论摘要|点击下方按钮/);
 
-    // Short multi-sentence and multi-bullet summaries also collapse strictly to sentence 1 / line 1
+    // Short multi-sentence and multi-bullet summaries also collapse strictly to sentence 1 / line 1 without heading
     const multiSentenceReport = [
         '## 结论摘要',
         '程序崩溃：STC 不通。这里还有很长的第二句补充解释各种可能的原因与上下文。',
@@ -1328,25 +1366,39 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
         ...Array.from({ length: 12 }, (_, idx) => `- 日志记录第 ${idx + 1} 条详细信息用于触发折叠。`),
     ].join('\n');
 
-    const oneLineBrief = buildBriefReportSummary(multiSentenceReport);
-    assert.equal(oneLineBrief.collapsible, true);
-    assert.match(oneLineBrief.summary, /\*\*▸ 结论摘要\*\*\n程序崩溃：STC 不通。/);
-    assert.doesNotMatch(oneLineBrief.summary, /第二句补充解释/);
-    assert.doesNotMatch(oneLineBrief.summary, /补充要点/);
-    assert.match(oneLineBrief.summary, /展开查看/);
-
-    const formattedExpanded = formatMarkdownForFeishuCard(multiSentenceReport);
-    assert.match(formattedExpanded, /第二句补充解释/);
-    assert.match(formattedExpanded, /日志记录第 12 条/);
-    assert.doesNotMatch(formattedExpanded, /`/);
+    const oneLinePresentation = buildCardReportPresentation(multiSentenceReport);
+    assert.equal(oneLinePresentation.collapsible, true);
+    assert.equal(oneLinePresentation.leadMarkdown, '程序崩溃：STC 不通。');
+    assert.doesNotMatch(oneLinePresentation.leadMarkdown, /第二句补充解释|补充要点|结论摘要/);
+    assert.ok(oneLinePresentation.detailMarkdown);
+    assert.match(oneLinePresentation.detailMarkdown, /第二句补充解释/);
+    assert.match(oneLinePresentation.detailMarkdown, /日志记录第 12 条/);
 
     // Repeating preamble before ## 结论摘要 retains both preamble and 1-sentence conclusion
     const withPreamble = `Bug #59888 已完成分析，无需重复分析。\n\n${multiSentenceReport}`;
-    const preambleBrief = buildBriefReportSummary(withPreamble);
-    assert.equal(preambleBrief.collapsible, true);
-    assert.match(preambleBrief.summary, /已完成分析，无需重复分析/);
-    assert.match(preambleBrief.summary, /程序崩溃：STC 不通。/);
-    assert.doesNotMatch(preambleBrief.summary, /第二句补充解释/);
+    const preamblePresentation = buildCardReportPresentation(withPreamble);
+    assert.equal(preamblePresentation.collapsible, true);
+    assert.match(preamblePresentation.leadMarkdown, /已完成分析，无需重复分析/);
+    assert.match(preamblePresentation.leadMarkdown, /程序崩溃：STC 不通。/);
+    assert.doesNotMatch(preamblePresentation.leadMarkdown, /第二句补充解释/);
+
+    // Unstructured long text splits cleanly into bounded lead preview + full collapsible content
+    const unstructuredLong = Array.from({ length: 12 }, (_, i) => `排查步骤行 ${i + 1}：说明详情。`).join('\n');
+    const unstructuredSplit = splitReportForCollapsiblePanel(unstructuredLong, {
+        minCollapseChars: 80,
+        minCollapseLines: 4,
+        maxBriefChars: 90,
+        maxBriefLines: 3,
+    });
+    assert.equal(unstructuredSplit.collapsible, true);
+    assert.doesNotMatch(unstructuredSplit.leadMarkdown, /排查步骤行 12/);
+    assert.match(unstructuredSplit.detailMarkdown ?? '', /排查步骤行 12/);
+
+    // Short single-section summary strips redundant ## 结论摘要 without creating a collapsible panel
+    const shortStructured = '## 结论摘要\n程序崩溃：STC 不通。';
+    const shortPresentation = buildCardReportPresentation(shortStructured);
+    assert.equal(shortPresentation.collapsible, false);
+    assert.equal(shortPresentation.leadMarkdown, '程序崩溃：STC 不通。');
 });
 
 test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', async () => {
@@ -1623,11 +1675,15 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
 
         const card61001 = notification.repliesFor('m_61001')[0]!.payload;
         const text61001 = cardText(card61001);
+        assert.equal(card61001.header?.title.content, '#61001 Live title 61001');
+        assert.equal(card61001.card_link?.url, 'https://zd.example.com/bug-view-61001.html');
         assert.match(text61001, /\*\*禅道状态\*\*\\nresolved/);
         assert.match(text61001, /\*\*本地会话\*\*\\nactive/);
         assert.match(text61001, /\*\*指派人\*\*\\nbob/);
         assert.match(text61001, /\*\*报告状态\*\*\\n已完成/);
         assert.match(text61001, /rca\/bug-61001/);
+        const session61001 = store.getSession(61001)!;
+        assert.ok(text61001.includes(formatLocalTimestamp(session61001.updatedAt, true)));
         assert.doesNotMatch(JSON.stringify(card61001), /`/);
 
         const text61004 = cardText(notification.repliesFor('m_61004')[0]!.payload);

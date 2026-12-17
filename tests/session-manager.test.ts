@@ -394,6 +394,7 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
                 return {
                     bug: {
                         id: bugId,
+                        product: 417,
                         title: 'Crash when decoding frame',
                         status: 'active',
                         steps: 'Run decoder',
@@ -1151,7 +1152,7 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
         const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
             folders: Array<{ name?: string; path: string }>;
         };
-        assert.equal(wsDoc.folders[0]?.name, 'Bug#453560[P390]: Radio openTuner failed');
+        assert.equal(wsDoc.folders[0]?.name, 'Bug#453560: Radio openTuner failed');
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

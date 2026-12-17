@@ -6,6 +6,7 @@ import {
     type CardActionEvent,
     type CardActionHandler,
     type FeishuCardPayload,
+    type FeishuCardV2Payload,
     type ReceiverTarget,
 } from '../src/notification';
 import { FeishuPermissionCoordinator, type FeishuPermissionNotificationAdapter } from '../src/session/feishu';
@@ -16,10 +17,10 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
     public readonly sentCards: Array<{
         kind: 'reply' | 'send';
         target: string;
-        payload: FeishuCardPayload;
+        payload: FeishuCardV2Payload;
         assignedMessageId: string;
     }> = [];
-    public readonly patchedCards: Array<{ messageId: string; payload: FeishuCardPayload }> = [];
+    public readonly patchedCards: Array<{ messageId: string; payload: FeishuCardV2Payload }> = [];
     public failReply = false;
     private seq = 0;
 
@@ -45,7 +46,7 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
         }
         const payload = (
             card instanceof CardBuilder ? card.build() : card
-        ) as FeishuCardPayload;
+        ) as FeishuCardV2Payload;
         const assignedMessageId = `om_perm_${++this.seq}`;
         this.sentCards.push({ kind: 'reply', target: messageId, payload, assignedMessageId });
         return { messageId: assignedMessageId };
@@ -57,7 +58,7 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
     ) {
         const payload = (
             card instanceof CardBuilder ? card.build() : card
-        ) as FeishuCardPayload;
+        ) as FeishuCardV2Payload;
         const assignedMessageId = `om_perm_${++this.seq}`;
         this.sentCards.push({
             kind: 'send',
@@ -74,7 +75,7 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
     ): Promise<void> {
         const payload = (
             card instanceof CardBuilder ? card.build() : card
-        ) as FeishuCardPayload;
+        ) as FeishuCardV2Payload;
         this.patchedCards.push({ messageId, payload });
     }
 
@@ -109,16 +110,30 @@ function makePermissionContext(
     };
 }
 
-function extractButtonValues(payload: FeishuCardPayload): Array<Record<string, unknown>> {
+function extractButtonValues(payload: FeishuCardV2Payload): Array<Record<string, unknown>> {
     const values: Array<Record<string, unknown>> = [];
-    for (const el of payload.elements) {
-        if (el.tag === 'action' && Array.isArray(el['actions'])) {
-            for (const action of el['actions'] as Array<{ value?: Record<string, unknown> }>) {
-                if (action.value) {
-                    values.push(action.value);
+    const visitElement = (el: Record<string, unknown>): void => {
+        if (el['tag'] === 'button' && Array.isArray(el['behaviors'])) {
+            for (const behavior of el['behaviors'] as Array<{
+                type?: string;
+                value?: Record<string, unknown>;
+            }>) {
+                if (behavior.type === 'callback' && behavior.value) {
+                    values.push(behavior.value);
+                }
+            }
+            return;
+        }
+        if (el['tag'] === 'column_set' && Array.isArray(el['columns'])) {
+            for (const col of el['columns'] as Array<{ elements?: Array<Record<string, unknown>> }>) {
+                for (const nested of col.elements ?? []) {
+                    visitElement(nested);
                 }
             }
         }
+    };
+    for (const el of payload.body.elements) {
+        visitElement(el as Record<string, unknown>);
     }
     return values;
 }
@@ -147,7 +162,10 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
         const firstCard = notification.sentCards[0]!;
         assert.equal(firstCard.kind, 'reply');
         assert.equal(firstCard.target, 'om_user_1');
-        assert.equal(firstCard.payload.header?.title.content, 'Bug #463845 权限审批');
+        assert.equal(firstCard.payload.schema, '2.0');
+        assert.equal(firstCard.payload.card_link, undefined);
+        assert.equal(firstCard.payload.header?.title.content, '权限审批 · #463845 Radio fails');
+        assert.equal(firstCard.payload.header?.text_tag_list?.[0]?.text.content, '待确认');
         const buttons = extractButtonValues(firstCard.payload);
         assert.equal(buttons.length, 3);
         const allowValue = buttons.find((b) => b['decision'] === 'allow_once');
@@ -165,8 +183,9 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
             (callbackResp?.['toast'] as { type?: string })?.type,
             'success',
         );
-        const updatedCard = (callbackResp?.['card'] as { data?: FeishuCardPayload })?.data;
+        const updatedCard = (callbackResp?.['card'] as { data?: FeishuCardV2Payload })?.data;
         assert.equal(updatedCard?.header?.template, 'green');
+        assert.equal(updatedCard?.header?.text_tag_list?.[0]?.text.content, '已允许');
         assert.equal(extractButtonValues(updatedCard!).length, 0);
 
         // Duplicate click after resolution returns expired/handled toast
@@ -206,11 +225,16 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
         });
         assert.equal(await rejectPromise, 'reject_once');
         assert.equal(
-            ((rejectResp?.['card'] as { data?: FeishuCardPayload })?.data)?.header?.template,
+            ((rejectResp?.['card'] as { data?: FeishuCardV2Payload })?.data)?.header?.template,
             'red',
         );
+        assert.equal(
+            ((rejectResp?.['card'] as { data?: FeishuCardV2Payload })?.data)?.header?.text_tag_list?.[0]?.text
+                .content,
+            '已拒绝',
+        );
 
-        // 3. Approval card uses plain_text for raw command without code fences or redundant fields
+        // 3. Approval card uses Card 2.0 markdown code blocks, column_set buttons, and omits card_link
         const dupCmd =
             'cd /tmp/very/long/worktree/path && grep -n "foo" 20250618.log | awk -F: \'$0 ~ /bar/\'';
         const dupPromise = handler(
@@ -227,12 +251,15 @@ test('FeishuPermissionCoordinator sends approval cards and resolves decisions on
         );
         await new Promise((resolve) => setTimeout(resolve, 10));
         const dupCard = notification.sentCards[2]!;
+        assert.equal(dupCard.payload.card_link, undefined);
         const dupSerialized = JSON.stringify(dupCard.payload);
         assert.doesNotMatch(dupSerialized, /工具类型/);
         assert.doesNotMatch(dupSerialized, /工具名称/);
-        assert.doesNotMatch(dupSerialized, /```bash/);
-        assert.match(dupSerialized, /"tag":"plain_text"/);
-        assert.match(dupSerialized, /"tag":"note"/);
+        assert.match(dupSerialized, /"tag":"markdown"/);
+        assert.match(dupSerialized, /```bash/);
+        assert.match(dupSerialized, /"text_size":"notation"/);
+        assert.doesNotMatch(dupSerialized, /"tag":"note"/);
+        assert.doesNotMatch(dupSerialized, /"tag":"action"/);
         const dupAllow = extractButtonValues(dupCard.payload).find(
             (b) => b['decision'] === 'allow_once',
         );
@@ -338,6 +365,8 @@ test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and mis
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(userIdNotification.sentCards[0]?.kind, 'send');
         assert.equal(userIdNotification.sentCards[0]?.target, 'user_id:emp_yxx');
+        assert.equal(userIdNotification.sentCards[0]?.payload.header?.title.content, 'Bug #463900 权限审批');
+        assert.equal(userIdNotification.sentCards[0]?.payload.card_link, undefined);
         const reqId = /"requestId":"([^"]+)"/.exec(
             JSON.stringify(userIdNotification.sentCards[0]?.payload),
         )?.[1];

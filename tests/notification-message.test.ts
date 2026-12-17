@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    CardBuilder,
     MessageApi,
     NotificationError,
     resolveDefaultReceiverTarget,
@@ -192,4 +193,78 @@ test('MessageApi resolves defaultUserId, defaultOpenId, and defaultChatId in pri
     assert.equal(sent.messageId, 'om_uid_1');
     assert.equal(sent.chatId, 'oc_dm_1');
     assert.deepEqual(calls, [{ receiveIdType: 'user_id', receiveId: 'u_alice' }]);
+});
+
+
+test('CardBuilder emits valid Feishu Card JSON 2.0 payloads without deprecated 1.0 constructs', () => {
+    const payload = new CardBuilder()
+        .setTitle('#463845 Radio no audio', 'green')
+        .setSubtitle('Secondary detail')
+        .addHeaderTag('已锁定', 'orange')
+        .addHeaderTag('二号标签', 'blue')
+        .addHeaderTag('三号标签', 'neutral')
+        .addHeaderTag('超限标签', 'red')
+        .setCardLink('https://zd.example.com/bug-view-463845.html')
+        .addMarkdown('芯片未返回 CTS 握手超时。')
+        .addCollapsiblePanel({
+            title: '查看详细报告（约 500 字）',
+            expanded: false,
+            markdown: '## 关键证据\n- SPI timeout',
+        })
+        .addFields([
+            { label: '禅道状态', value: 'active' },
+            { label: '本地会话', value: 'force' },
+        ])
+        .addNote('发送 /463845 你的问题 可继续追问')
+        .addButton('继续分析', {
+            type: 'primary',
+            value: { kind: 'bugrca_continue', bugId: 463845 },
+        })
+        .addButton('打开链接', {
+            type: 'default',
+            url: 'https://zd.example.com/bug-view-463845.html',
+        })
+        .build();
+
+    assert.equal(payload.schema, '2.0');
+    assert.deepEqual(payload.config, { update_multi: true, width_mode: 'fill' });
+    assert.equal(payload.card_link?.url, 'https://zd.example.com/bug-view-463845.html');
+    assert.equal(payload.header?.title.content, '#463845 Radio no audio');
+    assert.equal(payload.header?.subtitle?.content, 'Secondary detail');
+    assert.equal(payload.header?.text_tag_list?.length, 3);
+    assert.equal(payload.header?.text_tag_list?.[0]?.text.content, '已锁定');
+
+    assert.equal(payload.body.elements[0]?.tag, 'markdown');
+    assert.equal(payload.body.elements[1]?.tag, 'collapsible_panel');
+    assert.equal(payload.body.elements[2]?.tag, 'column_set');
+    assert.equal(payload.body.elements[3]?.tag, 'markdown');
+    assert.equal(
+        (payload.body.elements[3] as { text_size?: string }).text_size,
+        'notation',
+    );
+    const buttonRow = payload.body.elements[4] as {
+        tag: string;
+        columns: Array<{ width?: string; elements: Array<{ tag: string; behaviors?: unknown[] }> }>;
+    };
+    assert.equal(buttonRow.tag, 'column_set');
+    assert.equal(buttonRow.columns.length, 2);
+    assert.equal(buttonRow.columns[0]?.width, 'auto');
+    assert.deepEqual(buttonRow.columns[0]?.elements[0]?.behaviors, [
+        { type: 'callback', value: { kind: 'bugrca_continue', bugId: 463845 } },
+    ]);
+    assert.deepEqual(buttonRow.columns[1]?.elements[0]?.behaviors, [
+        {
+            type: 'open_url',
+            default_url: 'https://zd.example.com/bug-view-463845.html',
+            pc_url: 'https://zd.example.com/bug-view-463845.html',
+            android_url: 'https://zd.example.com/bug-view-463845.html',
+            ios_url: 'https://zd.example.com/bug-view-463845.html',
+        },
+    ]);
+
+    const json = JSON.stringify(payload);
+    assert.doesNotMatch(json, /"wide_screen_mode"/);
+    assert.doesNotMatch(json, /"tag":"note"/);
+    assert.doesNotMatch(json, /"tag":"action"/);
+    assert.doesNotMatch(json, /"fields":/);
 });

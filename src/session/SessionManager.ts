@@ -89,8 +89,7 @@ function formatWorkspaceFolderName(bugId: BugId, detail?: ZenTaoBugDetailData): 
     if (!detail) {
         return `Bug#${bugId}`;
     }
-    const productSuffix = detail.bug.product !== undefined ? `[P${detail.bug.product}]` : '';
-    return `Bug#${bugId}${productSuffix}: ${detail.bug.title}`;
+    return `Bug#${bugId}: ${detail.bug.title}`;
 }
 
 function defaultInitialPrompt(ctx: InitialPromptContext): string {

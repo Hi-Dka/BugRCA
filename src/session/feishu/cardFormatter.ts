@@ -1,22 +1,33 @@
-import { type CardBuilder, type CardButtonType, type CardColorTheme } from '../../notification';
+import {
+    type CardBuilder,
+    type CardButtonType,
+    type CardColorTheme,
+    type CardHeaderTagColor,
+} from '../../notification';
 import { type BugId } from '../../zentao';
 import {
-    extractCollapsedReportPreview,
     formatMarkdownForFeishuCard,
+    formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
+    splitReportForCollapsiblePanel,
 } from '../reportFormat';
 import { type BugSessionStatus, type SessionTriggerSource } from '../types/SessionTypes';
 import { type FeishuBugListFilter, type ParsedFeishuCommand } from './types';
 
-export { formatMarkdownForFeishuCard, normalizeRcaReportMarkdown };
+export {
+    formatMarkdownForFeishuCard,
+    formatMarkdownForFeishuCardV2,
+    normalizeRcaReportMarkdown,
+};
 
 export const DEFAULT_MAX_CARD_MARKDOWN_LENGTH = 12_000;
 export const REPORT_COLLAPSE_MIN_CHARS = 380;
 export const REPORT_COLLAPSE_MIN_LINES = 8;
-const BRIEF_REPORT_MAX_CHARS = 320;
-const BRIEF_REPORT_MAX_LINES = 6;
-const STRUCTURED_SUMMARY_MAX_CHARS = 90;
+const BRIEF_REPORT_MAX_CHARS = 240;
+const BRIEF_REPORT_MAX_LINES = 4;
+const STRUCTURED_SUMMARY_MAX_CHARS = 80;
 const STRUCTURED_SUMMARY_MAX_LINES = 2;
+const MAX_BUG_HEADER_TITLE_CHARS = 90;
 
 export interface BugCardField {
     label: string;
@@ -24,10 +35,22 @@ export interface BugCardField {
     isShort?: boolean | undefined;
 }
 
+export interface BugCardHeaderTag {
+    text: string;
+    color?: CardHeaderTagColor | undefined;
+}
+
+export interface BugCardCollapsiblePanel {
+    title: string;
+    markdown: string;
+    expanded?: boolean | undefined;
+}
+
 export interface BugCardButton {
     text: string;
     type?: CardButtonType | undefined;
-    value: Record<string, unknown>;
+    url?: string | undefined;
+    value?: Record<string, unknown> | undefined;
 }
 
 export interface BugCardOptions {
@@ -36,7 +59,9 @@ export interface BugCardOptions {
     markdown: string;
     bugTitle?: string | undefined;
     bugUrl?: string | undefined;
+    headerTags?: readonly BugCardHeaderTag[] | undefined;
     fields?: readonly BugCardField[] | undefined;
+    collapsiblePanel?: BugCardCollapsiblePanel | undefined;
     bugLogDir?: string | undefined;
     maxMarkdownLength?: number | undefined;
     footerNote?: string | undefined;
@@ -46,6 +71,13 @@ export interface BugCardOptions {
 export interface TruncatedTextResult {
     text: string;
     truncated: boolean;
+}
+
+export interface CardReportPresentation {
+    leadMarkdown: string;
+    collapsible: boolean;
+    panelTitle?: string | undefined;
+    detailMarkdown?: string | undefined;
 }
 
 /**
@@ -63,14 +95,6 @@ function stripPlainBackticks(text: string): string {
     return text.replace(/`+/g, '');
 }
 
-function escapeMarkdownLinkLabel(text: string): string {
-    return stripPlainBackticks(text)
-        .replace(/[\r\n]+/g, ' ')
-        .replace(/\[/g, '\\[')
-        .replace(/\]/g, '\\]')
-        .trim();
-}
-
 function sliceWithoutBrokenSurrogate(text: string, maxUnits: number): string {
     if (maxUnits <= 0) {
         return '';
@@ -84,6 +108,48 @@ function sliceWithoutBrokenSurrogate(text: string, maxUnits: number): string {
         end -= 1;
     }
     return text.slice(0, end);
+}
+
+/**
+ * Formats a compact Bug card header title (`#<bugId> <bugTitle>`, or `Bug #<bugId>` when untitled).
+ */
+export function formatBugCardHeaderTitle(bugId: BugId | number, bugTitle?: string): string {
+    const normalizedTitle = bugTitle
+        ? stripPlainBackticks(bugTitle).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+        : '';
+    if (!normalizedTitle) {
+        return `Bug #${bugId}`;
+    }
+    const prefix = `#${bugId} `;
+    const combined = `${prefix}${normalizedTitle}`;
+    if (combined.length <= MAX_BUG_HEADER_TITLE_CHARS) {
+        return combined;
+    }
+    const budget = Math.max(prefix.length + 12, MAX_BUG_HEADER_TITLE_CHARS - 3);
+    return `${sliceWithoutBrokenSurrogate(combined, budget).trimEnd()}...`;
+}
+
+/**
+ * Formats an ISO timestamp string or `Date` in local system time (`YYYY-MM-DD HH:mm` by default).
+ */
+export function formatLocalTimestamp(
+    value: string | Date | undefined,
+    includeSeconds = false,
+): string {
+    if (value === undefined) {
+        return '';
+    }
+    const raw = typeof value === 'string' ? value.trim() : '';
+    const date = value instanceof Date ? value : new Date(raw);
+    if (Number.isNaN(date.getTime())) {
+        return raw ? raw.slice(0, includeSeconds ? 19 : 16).replace('T', ' ') : '';
+    }
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const datePart = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    const timePart = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    return includeSeconds
+        ? `${datePart} ${timePart}:${pad(date.getSeconds())}`
+        : `${datePart} ${timePart}`;
 }
 
 /**
@@ -129,27 +195,28 @@ export function truncateCardMarkdown(
 }
 
 /**
- * Builds a standardized Markdown card titled `Bug #<bugId>` using {@link CardBuilder},
- * rendering a clickable ZenTao title link at the top of the card body when `bugUrl` is available.
+ * Builds a Feishu Card JSON 2.0 Bug card titled `#<bugId> <bugTitle>` (or `Bug #<bugId>` when untitled),
+ * wiring `bugUrl` onto the root `card_link` so clicking the header opens ZenTao directly without repeating
+ * the title or adding redundant link blocks in the card body.
  */
 export function buildBugCard(
     createCard: () => CardBuilder,
     options: BugCardOptions,
 ): CardBuilder {
-    const card = createCard().setTitle(`Bug #${options.bugId}`, options.color);
-    const trimmedTitle = options.bugTitle?.trim();
-    const trimmedUrl = options.bugUrl?.trim();
-    let hasTopSection = false;
+    const card = createCard().setTitle(
+        formatBugCardHeaderTitle(options.bugId, options.bugTitle),
+        options.color,
+    );
 
-    if (trimmedTitle && trimmedUrl) {
-        card.addMarkdown(`**[${escapeMarkdownLinkLabel(trimmedTitle)}](${trimmedUrl})**`);
-        hasTopSection = true;
-    } else if (trimmedUrl) {
-        card.addMarkdown(`**[点击查看禅道 Bug #${options.bugId}](${trimmedUrl})**`);
-        hasTopSection = true;
-    } else if (trimmedTitle) {
-        card.addMarkdown(`**${trimmedTitle}**`);
-        hasTopSection = true;
+    if (options.headerTags && options.headerTags.length > 0) {
+        for (const tag of options.headerTags) {
+            card.addHeaderTag(tag.text, tag.color);
+        }
+    }
+
+    const trimmedUrl = options.bugUrl?.trim();
+    if (trimmedUrl) {
+        card.setCardLink(trimmedUrl);
     }
 
     if (options.fields && options.fields.length > 0) {
@@ -160,72 +227,79 @@ export function buildBugCard(
                 ...(field.isShort !== undefined && { isShort: field.isShort }),
             })),
         );
-        hasTopSection = true;
-    }
-
-    if (hasTopSection) {
         card.addDivider();
     }
 
-    const { text } = truncateCardMarkdown(
-        options.markdown,
-        options.maxMarkdownLength ?? DEFAULT_MAX_CARD_MARKDOWN_LENGTH,
-        options.bugLogDir,
-    );
+    const maxLength = options.maxMarkdownLength ?? DEFAULT_MAX_CARD_MARKDOWN_LENGTH;
+    const { text } = truncateCardMarkdown(options.markdown, maxLength, options.bugLogDir);
     card.addMarkdown(text);
 
-    if (options.footerNote && options.footerNote.trim().length > 0) {
-        card.addDivider();
-        card.addNote(options.footerNote.trim());
+    if (options.collapsiblePanel) {
+        const { text: panelText } = truncateCardMarkdown(
+            options.collapsiblePanel.markdown,
+            maxLength,
+            options.bugLogDir,
+        );
+        card.addCollapsiblePanel({
+            title: options.collapsiblePanel.title,
+            expanded: options.collapsiblePanel.expanded ?? false,
+            markdown: panelText,
+        });
     }
 
     if (options.buttons && options.buttons.length > 0) {
         for (const button of options.buttons) {
             card.addButton(button.text, {
                 ...(button.type !== undefined && { type: button.type }),
-                value: button.value,
+                ...(button.url !== undefined && { url: button.url }),
+                ...(button.value !== undefined && { value: button.value }),
             });
         }
+    }
+
+    if (options.footerNote && options.footerNote.trim().length > 0) {
+        card.addNote(options.footerNote.trim());
     }
 
     return card;
 }
 
 /**
- * Generates a concise preview for oversized RCA reports so cards can default to collapsed mode
- * and expand on demand via an interactive button.
+ * Splits a normalized RCA report into a crisp primary lead sentence plus an optional
+ * Card 2.0 `collapsible_panel` detail payload.
  */
-export function buildBriefReportSummary(text: string): {
-    summary: string;
-    collapsible: boolean;
-} {
+export function buildCardReportPresentation(text: string): CardReportPresentation {
     const normalized = normalizeRcaReportMarkdown(text) || text.trim();
-    const { previewMarkdown, collapsible, totalChars } = extractCollapsedReportPreview(
-        normalized,
-        {
-            minCollapseChars: REPORT_COLLAPSE_MIN_CHARS,
-            minCollapseLines: REPORT_COLLAPSE_MIN_LINES,
-            maxBriefChars: BRIEF_REPORT_MAX_CHARS,
-            maxBriefLines: BRIEF_REPORT_MAX_LINES,
-            maxStructuredSummaryChars: STRUCTURED_SUMMARY_MAX_CHARS,
-            maxStructuredSummaryLines: STRUCTURED_SUMMARY_MAX_LINES,
-        },
-    );
-    const formattedPreview = formatMarkdownForFeishuCard(previewMarkdown);
-    if (!collapsible) {
+    const split = splitReportForCollapsiblePanel(normalized, {
+        minCollapseChars: REPORT_COLLAPSE_MIN_CHARS,
+        minCollapseLines: REPORT_COLLAPSE_MIN_LINES,
+        maxBriefChars: BRIEF_REPORT_MAX_CHARS,
+        maxBriefLines: BRIEF_REPORT_MAX_LINES,
+        maxStructuredSummaryChars: STRUCTURED_SUMMARY_MAX_CHARS,
+        maxStructuredSummaryLines: STRUCTURED_SUMMARY_MAX_LINES,
+    });
+
+    const formattedLead =
+        formatMarkdownForFeishuCard(split.leadMarkdown) ||
+        formatMarkdownForFeishuCard(text) ||
+        split.leadMarkdown.replace(/`+/g, '');
+
+    if (!split.collapsible || !split.detailMarkdown) {
         return {
-            summary: formattedPreview || formatMarkdownForFeishuCard(text) || text.replace(/`+/g, ''),
+            leadMarkdown: formattedLead,
             collapsible: false,
         };
     }
 
-    const head =
-        formattedPreview ||
-        formatMarkdownForFeishuCard(previewMarkdown.trimEnd()) ||
-        previewMarkdown.trimEnd().replace(/`+/g, '');
+    const formattedDetail =
+        formatMarkdownForFeishuCardV2(split.detailMarkdown) ||
+        split.detailMarkdown.replace(/`+/g, '');
+
     return {
-        summary: `${head}\n\n（完整报告共 ${totalChars} 字，点击下方按钮展开查看）`,
+        leadMarkdown: formattedLead,
         collapsible: true,
+        panelTitle: split.panelTitle ?? `查看详细报告（约 ${split.totalChars} 字）`,
+        detailMarkdown: formattedDetail,
     };
 }
 
@@ -235,7 +309,7 @@ export interface HelpCardOptions {
 }
 
 /**
- * Builds the unified Feishu `/help` card listing all supported global and bug-scoped commands.
+ * Builds the unified Feishu Card JSON 2.0 `/help` card listing all supported global and bug-scoped commands.
  */
 export function buildHelpCard(
     createCard: () => CardBuilder,
@@ -246,7 +320,7 @@ export function buildHelpCard(
         lines.push(stripPlainBackticks(options.notice.trim()), '');
     }
     lines.push(
-        '**▸ 全局查询与帮助**',
+        '### 全局查询与帮助',
         '- /status 或 /list：实时合并禅道指派与本地会话状态',
         '- /list active：筛选分析中 / 活跃 / 锁定中的 Bug',
         '- /list failed：筛选上次分析失败的 Bug',
@@ -254,7 +328,7 @@ export function buildHelpCard(
         '- /list all：查看全部合并列表',
         '- /help：显示本帮助卡片',
         '',
-        '**▸ 单条 Bug 操作与追问**',
+        '### 单条 Bug 操作与追问',
         '- /bugid status：查看单条 Bug 禅道最新状态与本地进度',
         '- /bugid analysis：检查禅道状态并开始分析',
         '- /bugid force：强制开启分析或锁定会话不被自动关闭',
@@ -355,6 +429,14 @@ export interface BugListCardOptions {
     maxMarkdownLength?: number | undefined;
 }
 
+function escapeMarkdownLinkLabel(text: string): string {
+    return stripPlainBackticks(text)
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/\[/g, '\\[')
+        .replace(/\]/g, '\\]')
+        .trim();
+}
+
 function formatListEntryLine(entry: BugListEntryView): string {
     const label = entry.url
         ? `[#${entry.bugId} ${escapeMarkdownLinkLabel(entry.title)}](${entry.url})`
@@ -380,7 +462,7 @@ function formatListEntryLine(entry: BugListEntryView): string {
         localLabel = `本地:${entry.localStatus}${interruptedTag}`;
     }
 
-    const updatedPart = entry.updatedAt ? ` · ${entry.updatedAt.slice(0, 16).replace('T', ' ')}` : '';
+    const updatedPart = entry.updatedAt ? ` · ${formatLocalTimestamp(entry.updatedAt)}` : '';
     return `- **${label}** · ${zentaoLabel}${assigneeLabel} · ${localLabel}${updatedPart}`;
 }
 
@@ -422,7 +504,6 @@ export function buildBugListCard(
         return createCard()
             .setTitle(title, color)
             .addMarkdown(stripPlainBackticks(emptyBody))
-            .addDivider()
             .addNote('可发送 /bugid status 查看单条详情，或发送 /help 查看全部指令');
     }
 
@@ -436,7 +517,7 @@ export function buildBugListCard(
     let truncated = false;
 
     for (const section of nonEmptySections) {
-        const sectionHeader = `\n\n**▸ ${stripPlainBackticks(section.heading)}**`;
+        const sectionHeader = `\n\n### ${stripPlainBackticks(section.heading)}`;
         const entryLines = section.entries.map(formatListEntryLine);
 
         const firstLineLen = sectionHeader.length + 1 + entryLines[0]!.length;
@@ -475,7 +556,6 @@ export function buildBugListCard(
     return createCard()
         .setTitle(title, color)
         .addMarkdown(finalMarkdown)
-        .addDivider()
         .addNote('发送 /bugid status 查看详情 · /list all 查看全部 · /help 查看指令');
 }
 
