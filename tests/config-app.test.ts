@@ -100,6 +100,48 @@ export default defineConfig({
                 ),
             ConfigError,
         );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: { appId: 'id', appSecret: 'sec' },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            mcpServers: [{ url: 'http://127.0.0.1:9090/mcp' }],
+                        },
+                        agent: { provider: 'opencode' },
+                    },
+                    tmpRoot,
+                ),
+            /mcpServers\[0\]/,
+        );
+
+        const withMcp = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                feishu: { appId: 'id', appSecret: 'sec' },
+                session: {
+                    repoPath: '/r',
+                    worktreeRootDir: '/w',
+                    workspaceFilePath: '/f',
+                    mcpServers: [
+                        {
+                            type: 'http',
+                            name: 'zentao',
+                            url: 'http://127.0.0.1:9090/zentao/mcp',
+                            headers: [],
+                        },
+                    ],
+                },
+                agent: { provider: 'opencode' },
+            },
+            tmpRoot,
+        );
+        assert.equal(withMcp.session.mcpServers?.[0]?.name, 'zentao');
     } finally {
         if (prevEnv === undefined) {
             delete process.env['BUGRCA_CONFIG'];

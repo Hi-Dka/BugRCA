@@ -115,6 +115,9 @@ export function createBugRcaApp(
         ...(config.session.buildFallbackPrompt !== undefined && {
             buildFallbackPrompt: config.session.buildFallbackPrompt,
         }),
+        ...(config.session.mcpServers !== undefined && {
+            mcpServers: config.session.mcpServers,
+        }),
         agent: config.agent,
         zentao,
         store,

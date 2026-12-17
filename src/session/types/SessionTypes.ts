@@ -5,6 +5,7 @@ import {
     type CreateSessionOptions,
     type InitializeResponse,
     type LoadSessionOptions,
+    type McpServer,
     type PermissionRequestHandler,
     type PromptOptions,
     type PromptResult,
@@ -192,6 +193,8 @@ export interface SessionConfig {
     now?: (() => Date) | undefined;
     /** Optional prompt turn timeout override in milliseconds. */
     promptTimeoutMs?: number | undefined;
+    /** Optional ACP MCP servers forwarded to `newSession` and `loadSession`. */
+    mcpServers?: readonly McpServer[] | undefined;
 }
 
 /**

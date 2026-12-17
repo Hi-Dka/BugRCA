@@ -165,6 +165,7 @@ interface ResolvedSessionConfig {
     formatWorktreeDirName: (bugId: BugId) => string;
     now: () => Date;
     promptTimeoutMs: number | undefined;
+    mcpServers: SessionConfig['mcpServers'];
 }
 
 function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
@@ -201,6 +202,7 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
         formatWorktreeDirName: config.formatWorktreeDirName ?? ((bugId) => `bug-${bugId}`),
         now: config.now ?? (() => new Date()),
         promptTimeoutMs: config.promptTimeoutMs,
+        mcpServers: config.mcpServers,
     };
 }
 
@@ -408,7 +410,12 @@ export class SessionManager {
                     });
                     await client.connect();
                     this.throwIfAborted(signal, bugId);
-                    const acpSession = await client.newSession({ cwd: wtInfo.path });
+                    const acpSession = await client.newSession({
+                        cwd: wtInfo.path,
+                        ...(this.config.mcpServers !== undefined && {
+                            mcpServers: this.config.mcpServers,
+                        }),
+                    });
 
                     const promptText =
                         options.initialPrompt ??
@@ -599,6 +606,9 @@ export class SessionManager {
                             acpSession = await client.loadSession({
                                 sessionId: session.agentSessionId,
                                 cwd: worktreePath,
+                                ...(this.config.mcpServers !== undefined && {
+                                    mcpServers: this.config.mcpServers,
+                                }),
                             });
                             resumedVia = 'loadSession';
                         } catch (loadErr) {
@@ -610,7 +620,12 @@ export class SessionManager {
 
                     this.throwIfAborted(signal, bugId);
                     if (!acpSession) {
-                        acpSession = await client.newSession({ cwd: worktreePath });
+                        acpSession = await client.newSession({
+                            cwd: worktreePath,
+                            ...(this.config.mcpServers !== undefined && {
+                                mcpServers: this.config.mcpServers,
+                            }),
+                        });
                         resumedVia = 'newSessionFallback';
                     }
 

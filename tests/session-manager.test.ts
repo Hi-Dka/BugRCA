@@ -10,6 +10,7 @@ import {
     AgentError,
     type AgentCapabilities,
     type InitializeResponse,
+    type McpServer,
     type PromptResult,
 } from '../src/agent';
 import {
@@ -1196,6 +1197,93 @@ test('linkBugLogToWorktree links main BugLog safely, is idempotent, rejects real
         await mkdir(path.join(conflictWt, 'BugLog'), { recursive: true });
         await assert.rejects(() => linkBugLogToWorktree(mainRepo, conflictWt), /non-symlink/i);
     } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('SessionManager forwards configured mcpServers to newSession, loadSession, and newSession fallback', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-mcp-servers-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+        const mcpServers: readonly McpServer[] = [
+            {
+                type: 'http',
+                name: 'zentao',
+                url: 'http://127.0.0.1:9090/zentao/mcp',
+                headers: [],
+            },
+        ];
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    product: 1,
+                    title: 'MCP forwarding check',
+                    status: 'active',
+                    steps: '<p>Check</p>',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async () => {
+                throw new Error('no downloads expected');
+            },
+        };
+
+        const seenNewSessionMcp: Array<readonly McpServer[] | undefined> = [];
+        const seenLoadSessionMcp: Array<readonly McpServer[] | undefined> = [];
+        let failLoadSession = false;
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            mcpServers,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async (options) => {
+                    seenNewSessionMcp.push(options?.mcpServers);
+                    return {
+                        sessionId: `acp-mcp-${seenNewSessionMcp.length}`,
+                        prompt: async () => makePromptResult(`acp-mcp-${seenNewSessionMcp.length}`, 'ok'),
+                    };
+                },
+                loadSession: async (options) => {
+                    seenLoadSessionMcp.push(options.mcpServers);
+                    if (failLoadSession) {
+                        throw new Error('session expired');
+                    }
+                    return {
+                        sessionId: options.sessionId,
+                        prompt: async () => makePromptResult(options.sessionId, 'resumed'),
+                    };
+                },
+                close: async () => undefined,
+            }),
+        });
+
+        await manager.openSession(460001, { source: 'manual' });
+        await manager.promptSession(460001, 'follow up 1');
+        failLoadSession = true;
+        await manager.promptSession(460001, 'follow up 2');
+
+        assert.equal(seenNewSessionMcp.length, 2);
+        assert.deepEqual(seenNewSessionMcp[0], mcpServers);
+        assert.deepEqual(seenNewSessionMcp[1], mcpServers);
+        assert.equal(seenLoadSessionMcp.length, 2);
+        assert.deepEqual(seenLoadSessionMcp[0], mcpServers);
+        assert.deepEqual(seenLoadSessionMcp[1], mcpServers);
+    } finally {
+        store.close();
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });

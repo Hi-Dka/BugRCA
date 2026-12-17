@@ -43,6 +43,7 @@ export interface SessionAppConfig {
     formatWorktreeDirName?: SessionConfig['formatWorktreeDirName'];
     buildInitialPrompt?: SessionConfig['buildInitialPrompt'];
     buildFallbackPrompt?: SessionConfig['buildFallbackPrompt'];
+    mcpServers?: SessionConfig['mcpServers'];
 }
 
 /**

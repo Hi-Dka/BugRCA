@@ -24,6 +24,7 @@ export default defineConfig({
         workspaceFilePath: '/path/to/your/bugs.code-workspace',
         // startPoint: 'origin/main',
         // promptTimeoutMs: 600_000,
+        // mcpServers: [],
     },
     agent: {
         provider: 'opencode',
@@ -36,10 +37,13 @@ export default defineConfig({
                     glob: 'allow',
                     grep: 'allow',
                     list: 'allow',
+                    skill: 'allow',
                     edit: 'deny',
                     write: 'deny',
                     bash: 'ask',
                 },
+                // instructions: ['/abs/path/to/BugRCA/prompts/bug-rca-instructions.md'],
+                // skills: ['/abs/path/to/BugRCA/prompts/skills'],
             }),
         },
         // opencodePermissions: {

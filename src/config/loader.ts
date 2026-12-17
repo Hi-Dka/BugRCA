@@ -149,6 +149,21 @@ export function validateBugRcaConfig(
         'session.promptTimeoutMs',
         configPath,
     );
+    const rawMcpServers = rawSession['mcpServers'];
+    if (rawMcpServers !== undefined) {
+        if (!Array.isArray(rawMcpServers)) {
+            throw new ConfigError('session.mcpServers must be an array when provided', configPath);
+        }
+        for (let i = 0; i < rawMcpServers.length; i++) {
+            const item = rawMcpServers[i];
+            if (!isRecord(item) || typeof item['name'] !== 'string' || item['name'].trim() === '') {
+                throw new ConfigError(
+                    `session.mcpServers[${i}] must be an object with a non-empty name`,
+                    configPath,
+                );
+            }
+        }
+    }
 
     const rawAgent = raw['agent'];
     if (!isRecord(rawAgent)) {
