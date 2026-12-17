@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
     ArchiveError,
@@ -703,6 +703,75 @@ function formatBugMarkdown(params: {
     }
 
     return `${lines.join('\n')}\n`;
+}
+
+export interface LinkBugLogResult {
+    mainBugLogDir: string;
+    worktreeBugLogPath: string;
+    created: boolean;
+}
+
+/**
+ * Links `<mainWorkspacePath>/BugLog` into `<worktreePath>/BugLog` using a directory symbolic link
+ * so BugLog artifacts written from a worktree persist in the main workspace after worktree removal.
+ * Keeps `addWorktree` decoupled from BugLog storage concerns.
+ */
+export async function linkBugLogToWorktree(
+    mainWorkspacePath: string,
+    worktreePath: string,
+): Promise<LinkBugLogResult> {
+    if (typeof mainWorkspacePath !== 'string' || mainWorkspacePath.trim().length === 0) {
+        throw new Error('mainWorkspacePath must be a non-empty string');
+    }
+    if (typeof worktreePath !== 'string' || worktreePath.trim().length === 0) {
+        throw new Error('worktreePath must be a non-empty string');
+    }
+
+    const resolvedMain = path.resolve(mainWorkspacePath);
+    const resolvedWorktree = path.resolve(worktreePath);
+    const mainBugLogDir = path.join(resolvedMain, 'BugLog');
+    const worktreeBugLogPath = path.join(resolvedWorktree, 'BugLog');
+
+    await mkdir(mainBugLogDir, { recursive: true });
+    await mkdir(resolvedWorktree, { recursive: true });
+
+    const canonicalMainBugLog = await realpath(mainBugLogDir);
+
+    let existingStat: Awaited<ReturnType<typeof lstat>> | undefined;
+    try {
+        existingStat = await lstat(worktreeBugLogPath);
+    } catch (err) {
+        const errno = (err as { code?: unknown } | null)?.code;
+        if (errno !== 'ENOENT') {
+            throw err;
+        }
+    }
+
+    if (existingStat) {
+        if (!existingStat.isSymbolicLink()) {
+            throw new Error(
+                `Cannot link BugLog at '${worktreeBugLogPath}': non-symlink entry already exists`,
+            );
+        }
+        const rawTarget = await readlink(worktreeBugLogPath);
+        const resolvedTarget = path.resolve(path.dirname(worktreeBugLogPath), rawTarget);
+        const canonicalTarget = await realpath(resolvedTarget).catch(() => resolvedTarget);
+        if (canonicalTarget === canonicalMainBugLog) {
+            return {
+                mainBugLogDir: canonicalMainBugLog,
+                worktreeBugLogPath,
+                created: false,
+            };
+        }
+        await rm(worktreeBugLogPath, { force: true });
+    }
+
+    await symlink(canonicalMainBugLog, worktreeBugLogPath, 'dir');
+    return {
+        mainBugLogDir: canonicalMainBugLog,
+        worktreeBugLogPath,
+        created: true,
+    };
 }
 
 /**

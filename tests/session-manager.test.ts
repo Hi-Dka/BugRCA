@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -32,6 +32,7 @@ import {
     BugSessionStore,
     SessionError,
     SessionManager,
+    linkBugLogToWorktree,
     prepareBugLogDirectory,
     type SessionAgentClient,
     type SessionAgentSession,
@@ -503,10 +504,15 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
         assert.equal(await getCurrentBranch(repoDir), 'main');
         assert.deepEqual(await getStatus(repoDir), fgStatusBefore);
 
-        // Worktree, BugLog (partitioned under log/), and VS Code workspace entry exist
+        // Worktree, BugLog symlink to main repo, and VS Code workspace entry (named by bugId) exist
         const wtPath = firstOpen.session.worktreePath!;
         await access(wtPath);
+        const wtBugLogStat = await lstat(path.join(wtPath, 'BugLog'));
+        assert.equal(wtBugLogStat.isSymbolicLink(), true);
+        assert.equal(await realpath(path.join(wtPath, 'BugLog')), path.join(repoDir, 'BugLog'));
+        assert.ok(firstOpen.session.bugLogDir!.startsWith(path.join(repoDir, 'BugLog')));
         await access(path.join(firstOpen.session.bugLogDir!, 'log', '7-frame.log'));
+        await access(path.join(wtPath, 'BugLog', '45988', path.basename(firstOpen.session.bugLogDir!), 'log', '7-frame.log'));
         assert.match(executedPrompts[0]!.text, /Read bug\.md first/i);
         assert.match(executedPrompts[0]!.text, /grep\/rg/i);
         const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as {
@@ -514,6 +520,7 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
         };
         assert.equal(wsDoc.folders.length, 1);
         assert.equal(wsDoc.folders[0]?.path, wtPath);
+        assert.equal(wsDoc.folders[0]?.name, '45988');
 
         // Concurrent follow-up promptSession calls serialize via fresh clients using loadSession
         const [p1, p2] = await Promise.all([
@@ -704,8 +711,9 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
         assert.deepEqual(sync2.keptManual, [45988]);
         assert.deepEqual(sync2.errors, []);
 
-        // 45999 & 46000 worktrees, branches, and workspace folders are gone; 45988 remains!
+        // 45999 & 46000 worktrees, branches, and workspace folders are gone; BugLog in main repo and 45988 remain!
         await assert.rejects(() => access(bug45999FirstWt));
+        await access(path.join(bug45999FirstLog, 'bug.md'));
         assert.equal(await resolveRef(repoDir, 'rca/bug-45999'), undefined);
         assert.equal(store.getSession(45999)?.status, 'closed');
         assert.equal(store.getSession(46000)?.status, 'closed');
@@ -1138,6 +1146,51 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
         assert.match(capturedPrompt, /grep\/rg/);
     } finally {
         store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('linkBugLogToWorktree links main BugLog safely, is idempotent, rejects real collisions, and preserves logs after worktree deletion', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-link-buglog-'));
+    try {
+        const mainRepo = path.join(tmpRoot, 'main');
+        const worktree = path.join(tmpRoot, 'wt-1');
+        await mkdir(mainRepo, { recursive: true });
+        await mkdir(worktree, { recursive: true });
+
+        const first = await linkBugLogToWorktree(mainRepo, worktree);
+        assert.equal(first.created, true);
+        assert.equal(first.mainBugLogDir, await realpath(path.join(mainRepo, 'BugLog')));
+        assert.equal((await lstat(first.worktreeBugLogPath)).isSymbolicLink(), true);
+
+        // Idempotent when already linked to same main BugLog
+        const second = await linkBugLogToWorktree(mainRepo, worktree);
+        assert.equal(second.created, false);
+
+        // Write a log via worktree symlink and delete worktree; main BugLog survives
+        await mkdir(path.join(worktree, 'BugLog', '12345'), { recursive: true });
+        await writeFile(path.join(worktree, 'BugLog', '12345', 'bug.md'), '# Bug #12345\n', 'utf8');
+        await rm(worktree, { recursive: true, force: true });
+        assert.equal(
+            await readFile(path.join(mainRepo, 'BugLog', '12345', 'bug.md'), 'utf8'),
+            '# Bug #12345\n',
+        );
+
+        // Stale symlink pointing elsewhere is replaced cleanly
+        const staleWt = path.join(tmpRoot, 'wt-stale');
+        const otherTarget = path.join(tmpRoot, 'other');
+        await mkdir(staleWt, { recursive: true });
+        await mkdir(otherTarget, { recursive: true });
+        await symlink(otherTarget, path.join(staleWt, 'BugLog'), 'dir');
+        const replaced = await linkBugLogToWorktree(mainRepo, staleWt);
+        assert.equal(replaced.created, true);
+        assert.equal(await realpath(replaced.worktreeBugLogPath), first.mainBugLogDir);
+
+        // Non-symlink directory already existing in worktree throws safely without overwriting
+        const conflictWt = path.join(tmpRoot, 'wt-conflict');
+        await mkdir(path.join(conflictWt, 'BugLog'), { recursive: true });
+        await assert.rejects(() => linkBugLogToWorktree(mainRepo, conflictWt), /non-symlink/i);
+    } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });

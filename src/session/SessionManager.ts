@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AgentClient } from '../agent';
 import {
@@ -6,13 +6,14 @@ import {
     addWorktree,
     addWorkspaceFolder,
     deleteBranch,
+    getCommonDir,
     logger,
     pruneWorktrees,
     removeWorktree,
     removeWorkspaceFolder,
 } from '../utils';
 import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem, toBugId } from '../zentao';
-import { prepareBugLogDirectory } from './bugLog';
+import { linkBugLogToWorktree, prepareBugLogDirectory } from './bugLog';
 import { SessionError } from './errors/SessionError';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
@@ -41,6 +42,39 @@ function validateAbsolutePath(value: unknown, fieldName: string): string {
         throw SessionError.validation(`${fieldName} must be an absolute path: ${value}`);
     }
     return path.resolve(value);
+}
+
+async function ensureBugLogGitExcluded(repoPath: string): Promise<void> {
+    try {
+        const commonDir = await getCommonDir(repoPath);
+        const infoDir = path.join(commonDir, 'info');
+        const excludePath = path.join(infoDir, 'exclude');
+        await mkdir(infoDir, { recursive: true });
+
+        let content = '';
+        try {
+            content = await readFile(excludePath, 'utf8');
+        } catch (err) {
+            const errno = (err as { code?: unknown } | null)?.code;
+            if (errno !== 'ENOENT') {
+                throw err;
+            }
+        }
+
+        const existingLines = content.split(/\r?\n/).map((line) => line.trim());
+        if (
+            existingLines.includes('/BugLog') ||
+            existingLines.includes('BugLog') ||
+            existingLines.includes('BugLog/')
+        ) {
+            return;
+        }
+
+        const prefix = content.length === 0 || content.endsWith('\n') ? '' : '\n';
+        await writeFile(excludePath, `${content}${prefix}/BugLog\n`, 'utf8');
+    } catch (err) {
+        log.debug(`Skipping .git/info/exclude update for ${repoPath}: ${String(err)}`);
+    }
 }
 
 function defaultInitialPrompt(ctx: InitialPromptContext): string {
@@ -298,9 +332,13 @@ export class SessionManager {
                     createdWorktreePath = wtInfo.path;
 
                     this.throwIfAborted(signal, bugId);
+                    await ensureBugLogGitExcluded(this.config.repoPath);
+                    await linkBugLogToWorktree(this.config.repoPath, wtInfo.path);
+
+                    this.throwIfAborted(signal, bugId);
                     await addWorkspaceFolder(this.config.workspaceFilePath, {
                         path: wtInfo.path,
-                        name: `Bug #${bugId}`,
+                        name: String(bugId),
                     });
                     addedWorkspacePath = wtInfo.path;
 
@@ -317,6 +355,10 @@ export class SessionManager {
                         signal,
                     });
 
+                    const persistentBugLogDir = await realpath(bugLog.bugLogDir).catch(
+                        () => bugLog.bugLogDir,
+                    );
+
                     this.throwIfAborted(signal, bugId);
                     this.config.store.updateProvisionedDetails(bugId, {
                         title: detail.bug.title,
@@ -324,13 +366,8 @@ export class SessionManager {
                         ...(detail.bug.assignedTo !== undefined && {
                             assignedTo: detail.bug.assignedTo,
                         }),
-                        bugLogDir: bugLog.bugLogDir,
+                        bugLogDir: persistentBugLogDir,
                         now: this.config.now().toISOString(),
-                    });
-
-                    await addWorkspaceFolder(this.config.workspaceFilePath, {
-                        path: wtInfo.path,
-                        name: `Bug #${bugId}: ${detail.bug.title}`,
                     });
 
                     this.throwIfAborted(signal, bugId);
