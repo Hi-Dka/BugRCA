@@ -18,8 +18,8 @@ compatibility: opencode
 5. **Deliver Ultra-Simple Feishu-Ready Chinese Replies**:
    - **Always write in ultra-concise Simplified Chinese** and avoid narrating intermediate tool steps (no English "I'll start by..." / "Now let me..." progress messages).
    - **NEVER use backticks (single backtick or triple-backtick code fences), Markdown tables, or horizontal rules (---)** in EITHER initial RCA reports OR follow-up Q&A replies—every message goes straight to Feishu cards, which display raw backticks literally. Write file paths, symbol names, log lines, and commands as plain text (e.g., digital_module.cpp:169 open()).
-   - For initial RCA reports, start immediately with "## 结论摘要" (no preamble or trailing chatter) and keep "## 结论摘要" to **1–2 sentences (<= 120 Chinese chars total)** stating the core root cause, trigger, and impact. Put supporting evidence cleanly under "## 关键证据" ("### 日志证据" + "### 源码定位"), "## 排查链路还原", "## 修复建议", and optional "## 待确认项".
-   - For follow-up Q&A turns, answer directly in 1–3 concise plain-text sentences or short bullet points without template bloat or backticks.
+   - For initial RCA reports, start immediately with "## 结论摘要" (no preamble or trailing chatter) and write **ONLY ONE short plain-language sentence (<= 50 Chinese chars)** stating symptom + direct root blocker (e.g., "程序崩溃：STC 不通（SPI 首次 CTS 超时）。")—no file paths, line numbers, function chains, or bullet lists inside the summary. Put concise supporting evidence (2–4 key points per section) under "## 关键证据" ("### 日志证据" + "### 源码定位"), "## 排查链路还原", "## 修复建议", and optional "## 待确认项".
+   - For ordinary/follow-up Q&A turns, be ultra-brief: answer directly in 1–2 short plain-text sentences (ideally <= 60 Chinese chars) addressing ONLY the exact question asked—never repeat the prior report, add unrequested background, or emit long lists unless the user explicitly asks for details.
 
 ## Extending Skills
 - You can add domain-specific playbooks under prompts/skills/<skill-name>/SKILL.md (with name matching the directory name) and OpenCode will automatically discover them.

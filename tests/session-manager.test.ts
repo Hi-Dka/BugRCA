@@ -1328,16 +1328,21 @@ test('SessionManager.syncWithZenTao runs concurrent bug analysis up to configure
         let seenPrompts = 0;
         let releaseFirstPair: (() => void) | undefined;
         let firstPairTimer: ReturnType<typeof setTimeout> | undefined;
-        const firstPairGate = new Promise<void>((resolve) => {
-            releaseFirstPair = () => {
-                if (firstPairTimer !== undefined) {
-                    clearTimeout(firstPairTimer);
-                    firstPairTimer = undefined;
+        const waitFirstPair = (): Promise<void> =>
+            new Promise<void>((resolve) => {
+                releaseFirstPair = () => {
+                    if (firstPairTimer !== undefined) {
+                        clearTimeout(firstPairTimer);
+                        firstPairTimer = undefined;
+                    }
+                    resolve();
+                };
+                if (inFlightPrompts >= 2) {
+                    releaseFirstPair();
+                    return;
                 }
-                resolve();
-            };
-            firstPairTimer = setTimeout(resolve, 400);
-        });
+                firstPairTimer = setTimeout(resolve, 1500);
+            });
 
         const manager = new SessionManager({
             repoPath: repoDir,
@@ -1363,7 +1368,7 @@ test('SessionManager.syncWithZenTao runs concurrent bug analysis up to configure
                         }
                         try {
                             if (promptNum === 1) {
-                                await firstPairGate;
+                                await waitFirstPair();
                             } else {
                                 await new Promise((resolve) => setTimeout(resolve, 10));
                             }

@@ -1317,6 +1317,36 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
     assert.doesNotMatch(brief.summary, /免责长句/);
     assert.doesNotMatch(brief.summary, /`/);
     assert.match(brief.summary, /展开查看/);
+
+    // Short multi-sentence and multi-bullet summaries also collapse strictly to sentence 1 / line 1
+    const multiSentenceReport = [
+        '## 结论摘要',
+        '程序崩溃：STC 不通。这里还有很长的第二句补充解释各种可能的原因与上下文。',
+        '- 补充要点：不应在默认卡片首屏展开。',
+        '',
+        '## 关键证据',
+        ...Array.from({ length: 12 }, (_, idx) => `- 日志记录第 ${idx + 1} 条详细信息用于触发折叠。`),
+    ].join('\n');
+
+    const oneLineBrief = buildBriefReportSummary(multiSentenceReport);
+    assert.equal(oneLineBrief.collapsible, true);
+    assert.match(oneLineBrief.summary, /\*\*▸ 结论摘要\*\*\n程序崩溃：STC 不通。/);
+    assert.doesNotMatch(oneLineBrief.summary, /第二句补充解释/);
+    assert.doesNotMatch(oneLineBrief.summary, /补充要点/);
+    assert.match(oneLineBrief.summary, /展开查看/);
+
+    const formattedExpanded = formatMarkdownForFeishuCard(multiSentenceReport);
+    assert.match(formattedExpanded, /第二句补充解释/);
+    assert.match(formattedExpanded, /日志记录第 12 条/);
+    assert.doesNotMatch(formattedExpanded, /`/);
+
+    // Repeating preamble before ## 结论摘要 retains both preamble and 1-sentence conclusion
+    const withPreamble = `Bug #59888 已完成分析，无需重复分析。\n\n${multiSentenceReport}`;
+    const preambleBrief = buildBriefReportSummary(withPreamble);
+    assert.equal(preambleBrief.collapsible, true);
+    assert.match(preambleBrief.summary, /已完成分析，无需重复分析/);
+    assert.match(preambleBrief.summary, /程序崩溃：STC 不通。/);
+    assert.doesNotMatch(preambleBrief.summary, /第二句补充解释/);
 });
 
 test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', async () => {

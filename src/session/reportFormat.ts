@@ -389,6 +389,35 @@ export function extractFinalResponseFromPromptResult(promptResult: {
     return normalizeRcaReportMarkdown(rawFallback) || rawFallback;
 }
 
+function extractFirstSummarySentenceBlock(section: StructuredReportSection): string {
+    const headingLine = section.rawBlock.split('\n')[0]?.trim() ?? `## ${section.heading}`;
+    const bodyLines = section.body
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .filter((line) => line.trim().length > 0);
+    if (bodyLines.length === 0) {
+        return headingLine;
+    }
+
+    const firstLine = bodyLines[0]!;
+    let sentenceEnd = -1;
+    for (let i = 0; i < firstLine.length; i++) {
+        const ch = firstLine[i];
+        if ((ch === '。' || ch === '！' || ch === '!') && i >= 6) {
+            sentenceEnd = i + 1;
+            break;
+        }
+        if (ch === '.' && (i === firstLine.length - 1 || firstLine[i + 1] === ' ') && i >= 10) {
+            sentenceEnd = i + 1;
+            break;
+        }
+    }
+
+    const firstSentence =
+        sentenceEnd > 0 ? firstLine.slice(0, sentenceEnd).trimEnd() : firstLine.trimEnd();
+    return `${headingLine}\n${firstSentence}`;
+}
+
 /**
  * Extracts a concise, conclusion-first preview from a structured RCA report (or falls back to
  * bounded leading lines for unstructured / interrupted output).
@@ -422,17 +451,18 @@ export function extractCollapsedReportPreview(
     if (summarySection && parsed.sections.length > 1) {
         const structuredMaxChars = limits.maxStructuredSummaryChars ?? 560;
         const structuredMaxLines = limits.maxStructuredSummaryLines ?? 10;
-        const combined = parsed.preamble
-            ? `${parsed.preamble}\n\n${summarySection.rawBlock}`
-            : summarySection.rawBlock;
+        const singleSentenceBlock = extractFirstSummarySentenceBlock(summarySection);
         const { text: boundedSummary } = truncateLineBudget(
-            combined,
+            singleSentenceBlock,
             structuredMaxChars,
             structuredMaxLines,
             true,
         );
+        const previewMarkdown = parsed.preamble
+            ? `${parsed.preamble}\n\n${boundedSummary}`
+            : boundedSummary;
         return {
-            previewMarkdown: boundedSummary,
+            previewMarkdown,
             collapsible: true,
             totalChars: trimmed.length,
         };

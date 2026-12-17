@@ -133,7 +133,7 @@ function defaultInitialPrompt(ctx: InitialPromptContext): string {
         '2. For large logs (especially timestamped files under logcat/tmp/), DO NOT read entire log directories or giant files into context; pick only timestamped .log files around the fault time or filter with grep/rg.',
         '3. Prefer built-in read/grep/glob/list tools whenever possible. When using shell commands, run ONLY simple read-only commands (ls, grep, rg, head, tail, sed -n \'<start>,<end>p\', find, git log/show/diff/status/blame) joined by &&, ;, ||, or |. NEVER use for/while loops, subshells, $(), backticks, or output redirection to files (only 2>/dev/null and 2>&1 are permitted), otherwise the permission guard will reject the command and abort the turn.',
         '4. Stay strictly read-only: NEVER call write/edit tools or attempt to create report.md directly. Return your structured report directly as your reply; BugRCA will automatically persist it to report.md and deliver it to Feishu.',
-        '5. Output ALL text in ultra-simple, concise Simplified Chinese ONLY (both this report and all future Q&A go straight to Feishu cards). Do NOT emit English/Chinese step narration during tool calls, and NEVER use backticks (single or triple), fenced code blocks, Markdown tables, or horizontal rules (---) — write filenames, paths, and symbol names as plain text (e.g. file.cpp:123 func()). Start directly with "## 结论摘要" using ONLY 1-2 short sentences (<= 120 chars, no file paths/line numbers/disclaimers inside the summary), then put concise bullets under "## 关键证据" ("### 日志证据" & "### 源码定位"), "## 排查链路还原", "## 修复建议", and optional "## 待确认项".',
+        '5. Output ALL text in ultra-simple, concise Simplified Chinese ONLY (both this report and all future Q&A go straight to Feishu cards). Do NOT emit English/Chinese step narration during tool calls, and NEVER use backticks (single or triple), fenced code blocks, Markdown tables, or horizontal rules (---) — write filenames, paths, and symbol names as plain text (e.g. file.cpp:123 func()). Start directly with "## 结论摘要" using ONLY ONE short plain sentence (<= 50 chars, e.g. "程序崩溃：STC 不通（SPI 首次 CTS 超时）。", no file paths/line numbers/disclaimers/bullet lists inside the summary), then put concise key bullets (2-4 items per section) under "## 关键证据" ("### 日志证据" & "### 源码定位"), "## 排查链路还原", "## 修复建议", and optional "## 待确认项". For all subsequent follow-up Q&A in this session, keep answers strictly to 1-2 short plain sentences (<= 60 chars) unless the user asks for details.',
     );
 
     return sections.join('\n');
@@ -151,7 +151,7 @@ function defaultFallbackPrompt(ctx: FallbackPromptContext): string {
     }
     parts.push(`User follow-up:\n${ctx.userPrompt}`);
     parts.push(
-        'Output requirements: Reply directly in ultra-simple, concise Simplified Chinese ONLY (delivered straight to a Feishu card). Do NOT emit tool step narration, backticks (single or triple), fenced code blocks, Markdown tables, or horizontal rules — write all filenames, paths, and symbols as plain text.',
+        'Output requirements: Reply directly in ultra-short Simplified Chinese ONLY (1-2 concise plain sentences, ideally <= 60 chars; straight to the point without repeating prior analysis or listing unrequested details unless explicitly asked). Do NOT emit tool step narration, backticks (single or triple), fenced code blocks, Markdown tables, or horizontal rules — write all filenames, paths, and symbols as plain text.',
     );
     return parts.join('\n\n');
 }
