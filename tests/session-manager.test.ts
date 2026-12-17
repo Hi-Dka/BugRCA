@@ -1403,3 +1403,149 @@ test('SessionManager.syncWithZenTao runs concurrent bug analysis up to configure
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('report.md and summary record initial/cold-force/interrupted-resume analyses only, never follow-up Q&A', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-report-policy-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const bugStatuses = new Map<number, string>([
+            [59101, 'active'],
+            [59102, 'closed'],
+            [59103, 'active'],
+        ]);
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [{ id: toBugId(59101), title: 'Poller Bug' }],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Bug ${bugId}`,
+                    status: bugStatuses.get(bugId) ?? 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath): Promise<DownloadFileResult> => ({
+                path: destPath,
+                bytesWritten: 0,
+            }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: () => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-report-init',
+                    prompt: async (input) => {
+                        const text = String(input);
+                        if (text.includes('#59103')) {
+                            return {
+                                sessionId: 'acp-report-init',
+                                stopReason: 'cancelled',
+                                text: '## 结论摘要\n中断前的半截结论。',
+                                thoughts: '',
+                                updates: [],
+                                response: { stopReason: 'cancelled' },
+                            };
+                        }
+                        if (text.includes('#59102')) {
+                            return makePromptResult('acp-report-init', '## 结论摘要\n冷启动 force 首轮报告。');
+                        }
+                        return makePromptResult('acp-report-init', '## 结论摘要\nPoller 首轮根因报告。');
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (input) => {
+                        const text = String(input);
+                        if (text.includes('CONTINUE_REPORT')) {
+                            return makePromptResult(sessionId, '## 结论摘要\n续跑补全后的完整根因报告。');
+                        }
+                        return makePromptResult(sessionId, '追问回答：只是定位到一个变量。');
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        // 1. Poller initial open writes report.md and initialStopReason=end_turn
+        await manager.syncWithZenTao();
+        const pollerSession = store.getSession(59101);
+        assert.ok(pollerSession?.bugLogDir);
+        assert.equal(pollerSession.initialStopReason, 'end_turn');
+        assert.equal(pollerSession.summary, '## 结论摘要\nPoller 首轮根因报告。');
+        const pollerReportBefore = await readFile(path.join(pollerSession.bugLogDir, 'report.md'), 'utf8');
+        assert.match(pollerReportBefore, /Poller 首轮根因报告/);
+
+        // Follow-up Q&A must NOT alter report.md or overwrite session.summary
+        await manager.promptSession(59101, '这个变量在哪里？');
+        const pollerReportAfter = await readFile(path.join(pollerSession.bugLogDir, 'report.md'), 'utf8');
+        assert.equal(pollerReportAfter, pollerReportBefore);
+        assert.doesNotMatch(pollerReportAfter, /追问记录/);
+        assert.equal(store.getSession(59101)?.summary, '## 结论摘要\nPoller 首轮根因报告。');
+
+        // 2. Cold force open writes report.md too; follow-up still leaves it untouched
+        const forcedCold = await manager.forceOpenSession(59102, { source: 'feishu' });
+        assert.ok(forcedCold.session.bugLogDir);
+        const forceReportBefore = await readFile(
+            path.join(forcedCold.session.bugLogDir, 'report.md'),
+            'utf8',
+        );
+        assert.match(forceReportBefore, /冷启动 force 首轮报告/);
+        await manager.promptSession(59102, '追问一条问题');
+        assert.equal(
+            await readFile(path.join(forcedCold.session.bugLogDir, 'report.md'), 'utf8'),
+            forceReportBefore,
+        );
+        assert.equal(store.getSession(59102)?.summary, '## 结论摘要\n冷启动 force 首轮报告。');
+
+        // 3. Interrupted open -> resume_analysis replaces report.md & updates summary/initialStopReason
+        const interrupted = await manager.openSession(59103, { source: 'feishu' });
+        assert.equal(interrupted.action, 'opened');
+        assert.ok(interrupted.session.bugLogDir);
+        assert.equal(interrupted.session.initialStopReason, 'cancelled');
+        const interruptedReport = await readFile(
+            path.join(interrupted.session.bugLogDir, 'report.md'),
+            'utf8',
+        );
+        assert.match(interruptedReport, /分析状态：\*\* 中断（cancelled）/);
+
+        await manager.promptSession(59103, 'CONTINUE_REPORT', { mode: 'resume_analysis' });
+        const completedReport = await readFile(
+            path.join(interrupted.session.bugLogDir, 'report.md'),
+            'utf8',
+        );
+        assert.match(completedReport, /分析状态：\*\* 已完成/);
+        assert.match(completedReport, /续跑补全后的完整根因报告/);
+        assert.doesNotMatch(completedReport, /追问记录/);
+        assert.doesNotMatch(completedReport, /中断前的半截结论/);
+        assert.equal(store.getSession(59103)?.initialStopReason, 'end_turn');
+        assert.equal(store.getSession(59103)?.summary, '## 结论摘要\n续跑补全后的完整根因报告。');
+
+        // Once initialStopReason is end_turn, even resume_analysis will not overwrite report.md again
+        await manager.promptSession(59103, 'follow up after completed resume', {
+            mode: 'resume_analysis',
+        });
+        assert.equal(
+            await readFile(path.join(interrupted.session.bugLogDir, 'report.md'), 'utf8'),
+            completedReport,
+        );
+        assert.equal(store.getSession(59103)?.summary, '## 结论摘要\n续跑补全后的完整根因报告。');
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

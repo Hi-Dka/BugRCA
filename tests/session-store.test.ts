@@ -364,3 +364,87 @@ test('BugSessionStore migrates legacy 4-state bug_sessions CHECK constraint with
         await rm(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('BugSessionStore upgrades 6-state bug_sessions without initial_stop_reason and persists initialStopReason', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'bugrca-migrate-stop-reason-'));
+    const dbPath = path.join(tmpDir, 'v2.sqlite');
+    try {
+        const prevDb = new DatabaseSync(dbPath);
+        prevDb.exec(`
+            CREATE TABLE bug_sessions (
+                bug_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('analyzing', 'active', 'force', 'closed', 'force_closed', 'failed')),
+                trigger_source TEXT NOT NULL CHECK (trigger_source IN ('poller', 'feishu', 'manual')),
+                track_assigntome INTEGER NOT NULL CHECK (track_assigntome IN (0, 1)),
+                zentao_status TEXT,
+                assigned_to TEXT,
+                provider TEXT NOT NULL CHECK (provider IN ('opencode', 'agy')),
+                agent_session_id TEXT,
+                branch_name TEXT,
+                worktree_path TEXT,
+                bug_log_dir TEXT,
+                summary TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                closed_at TEXT
+            );
+            INSERT INTO bug_sessions (
+                bug_id, title, status, trigger_source, track_assigntome, provider,
+                agent_session_id, branch_name, worktree_path, summary, created_at, updated_at
+            ) VALUES (
+                50002, 'Pre-migration bug', 'active', 'feishu', 1, 'opencode',
+                'acp-old', 'rca/bug-50002', '/tmp/wt/bug-50002', 'Initial summary',
+                '2026-12-17T00:00:00.000Z', '2026-12-17T00:00:00.000Z'
+            );
+        `);
+        prevDb.close();
+
+        const store = new BugSessionStore({ dbPath });
+        try {
+            const existing = store.getSession(50002);
+            assert.equal(existing?.summary, 'Initial summary');
+            assert.equal(existing?.initialStopReason, undefined);
+
+            const updated = store.updateTurnResult(50002, {
+                initialStopReason: 'end_turn',
+                summary: 'Completed summary',
+            });
+            assert.equal(updated.initialStopReason, 'end_turn');
+            assert.equal(updated.summary, 'Completed summary');
+
+            store.claimForOpen({
+                bugId: 50003,
+                title: 'New bug',
+                triggerSource: 'feishu',
+                trackAssigntome: true,
+                provider: 'opencode',
+                branchName: 'rca/bug-50003',
+                worktreePath: '/tmp/wt/bug-50003',
+            });
+            const active = store.markActive(50003, {
+                agentSessionId: 'acp-50003',
+                summary: 'Partial',
+                initialStopReason: 'cancelled',
+            });
+            assert.equal(active.initialStopReason, 'cancelled');
+
+            store.markClosed(50003);
+            store.claimForOpen({
+                bugId: 50003,
+                title: 'Reopened bug',
+                triggerSource: 'feishu',
+                trackAssigntome: true,
+                provider: 'opencode',
+                branchName: 'rca/bug-50003',
+                worktreePath: '/tmp/wt/bug-50003',
+            });
+            assert.equal(store.getSession(50003)?.initialStopReason, undefined);
+        } finally {
+            store.close();
+        }
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true });
+    }
+});

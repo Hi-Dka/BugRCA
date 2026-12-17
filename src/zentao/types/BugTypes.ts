@@ -27,6 +27,8 @@ export function toBugActionHistoryId(id: number, path = 'BugActionHistoryId'): B
 export interface ZenTaoBugListItem {
     id: BugId;
     title: string;
+    status?: string;
+    assignedTo?: string;
 }
 
 export interface ZenTaoBugListData {

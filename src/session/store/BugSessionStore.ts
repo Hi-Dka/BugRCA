@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS bug_sessions (
     worktree_path TEXT,
     bug_log_dir TEXT,
     summary TEXT,
+    initial_stop_reason TEXT,
     error_message TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -144,6 +145,12 @@ function parseBugSessionRow(raw: unknown, rowPath: string): BugSessionRecord {
     const summary = parseNullableString(row['summary'], `${rowPath}.summary`);
     if (summary !== null) record.summary = summary;
 
+    const initialStopReason = parseNullableString(
+        row['initial_stop_reason'],
+        `${rowPath}.initial_stop_reason`,
+    );
+    if (initialStopReason !== null) record.initialStopReason = initialStopReason;
+
     const errorMessage = parseNullableString(row['error_message'], `${rowPath}.error_message`);
     if (errorMessage !== null) record.errorMessage = errorMessage;
 
@@ -213,12 +220,14 @@ export interface MarkSessionActiveInput {
     agentSessionId: string;
     status?: 'active' | 'force' | undefined;
     summary?: string | undefined;
+    initialStopReason?: string | undefined;
     now?: string | undefined;
 }
 
 export interface UpdateTurnResultInput {
     agentSessionId?: string | undefined;
     summary?: string | undefined;
+    initialStopReason?: string | undefined;
     now?: string | undefined;
 }
 
@@ -250,6 +259,17 @@ export class BugSessionStore extends StorageClient {
         super(config);
         this.migrateLegacyBugSessionsTableIfNeeded();
         this.exec(SCHEMA_SQL);
+        this.ensureBugSessionsColumns();
+    }
+
+    private ensureBugSessionsColumns(): void {
+        const columns = this.db.prepare('PRAGMA table_info(bug_sessions)').all() as Array<{
+            name?: unknown;
+        }>;
+        const hasInitialStopReason = columns.some((col) => col.name === 'initial_stop_reason');
+        if (!hasInitialStopReason) {
+            this.exec('ALTER TABLE bug_sessions ADD COLUMN initial_stop_reason TEXT;');
+        }
     }
 
     private migrateLegacyBugSessionsTableIfNeeded(): void {
@@ -369,6 +389,7 @@ export class BugSessionStore extends StorageClient {
                         worktree_path: worktreePath,
                         bug_log_dir: null,
                         summary: null,
+                        initial_stop_reason: null,
                         error_message: null,
                         updated_at: now,
                         closed_at: null,
@@ -402,6 +423,7 @@ export class BugSessionStore extends StorageClient {
                 worktree_path: worktreePath,
                 bug_log_dir: null,
                 summary: null,
+                initial_stop_reason: null,
                 error_message: null,
                 created_at: now,
                 updated_at: now,
@@ -467,6 +489,7 @@ export class BugSessionStore extends StorageClient {
                 status: targetStatus,
                 agent_session_id: agentSessionId,
                 summary: input.summary ?? null,
+                initial_stop_reason: input.initialStopReason ?? null,
                 error_message: null,
                 updated_at: now,
             },
@@ -553,6 +576,9 @@ export class BugSessionStore extends StorageClient {
         }
         if (input.summary !== undefined) {
             updates['summary'] = input.summary;
+        }
+        if (input.initialStopReason !== undefined) {
+            updates['initial_stop_reason'] = input.initialStopReason;
         }
 
         const affected = this.update('bug_sessions', updates, { bug_id: validBugId });

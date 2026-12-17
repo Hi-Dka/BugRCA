@@ -1,9 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-    appendFile,
     lstat,
     mkdir,
-    readFile,
     readlink,
     realpath,
     rm,
@@ -984,16 +982,6 @@ export interface WriteBugReportOptions {
     createdAt?: Date | undefined;
 }
 
-export interface AppendBugReportFollowUpOptions {
-    bugLogDir: string;
-    bugId: BugId | number;
-    title: string;
-    prompt: string;
-    answer: string;
-    stopReason?: string | undefined;
-    timestamp?: Date | undefined;
-}
-
 function formatReadableTimestamp(date: Date): string {
     return (
         `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ` +
@@ -1026,50 +1014,5 @@ export async function writeBugReportMarkdown(options: WriteBugReportOptions): Pr
 
     await mkdir(options.bugLogDir, { recursive: true });
     await writeFile(reportPath, sections.join('\n'), 'utf8');
-    return reportPath;
-}
-
-/**
- * Appends a follow-up Q&A section to `<bugLogDir>/report.md`, creating the report file
- * with a minimal header if it does not exist yet.
- */
-export async function appendBugReportFollowUp(
-    options: AppendBugReportFollowUpOptions,
-): Promise<string> {
-    const reportPath = path.join(options.bugLogDir, 'report.md');
-    const timestamp = formatReadableTimestamp(options.timestamp ?? new Date());
-    const statusSuffix =
-        options.stopReason && options.stopReason !== 'end_turn'
-            ? `（中断：${options.stopReason}）`
-            : '';
-    const answer = normalizeRcaReportMarkdown(options.answer) || options.answer.trim();
-
-    await mkdir(options.bugLogDir, { recursive: true });
-    try {
-        await readFile(reportPath, 'utf8');
-    } catch {
-        const header = [
-            `# Bug #${options.bugId} RCA 分析报告`,
-            '',
-            `- **标题：** ${options.title}`,
-            `- **更新时间：** ${timestamp}`,
-            '',
-        ].join('\n');
-        await writeFile(reportPath, header, 'utf8');
-    }
-
-    const entry = [
-        '',
-        `## 追问记录 (${timestamp})${statusSuffix}`,
-        '',
-        '**问题：**',
-        options.prompt.trim(),
-        '',
-        '**回复：**',
-        answer,
-        '',
-    ].join('\n');
-
-    await appendFile(reportPath, entry, 'utf8');
     return reportPath;
 }

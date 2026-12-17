@@ -310,6 +310,29 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
         );
         assert.ok(pollSyncCount >= 1);
 
+        // Verify createBugRcaApp wired ZenTao into FeishuRouter for live /<bugId> status queries
+        let getDetailCalls = 0;
+        const origGetBugDetail = mockZenTao.getBugDetail;
+        mockZenTao.getBugDetail = async (id) => {
+            getDetailCalls += 1;
+            return origGetBugDetail(id);
+        };
+        await messageHandler!({
+            messageId: 'msg_status_1',
+            chatId: 'chat_1',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/453560 status',
+            content: '{"text":"/453560 status"}',
+            sender: { openId: 'ou_1' },
+            raw: {},
+        });
+        await app.router.waitForIdle();
+        assert.equal(getDetailCalls, 1);
+        const statusReply = replies.find((r) => r.messageId === 'msg_status_1');
+        assert.ok(statusReply);
+        assert.match(JSON.stringify(statusReply.card), /\*\*报告状态\*\*\\n已完成/);
+
         // Concurrent/repeated stop calls cleanly terminate without error
         await Promise.all([app.stop(), app.stop()]);
         assert.equal(notificationStopped, true);

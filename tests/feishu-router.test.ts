@@ -31,7 +31,10 @@ import {
     FeishuRouter,
     buildBriefReportSummary,
     buildBugCard,
+    buildBugListCard,
     buildFormatErrorCard,
+    buildHelpCard,
+    buildSingleBugStatusCard,
     buildZenTaoBugUrl,
     formatMarkdownForFeishuCard,
     parseFeishuCommand,
@@ -109,8 +112,51 @@ test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact c
 
     assert.equal(parseFeishuCommand(makeMessageEvent({ text: '/59888 FORCE' })).kind, 'force');
     assert.equal(parseFeishuCommand(makeMessageEvent({ text: '/59888 close' })).kind, 'close');
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/59888 STATUS ' })), {
+        kind: 'bug_status',
+        bugId: toBugId(59888),
+        rawText: '/59888 STATUS',
+    });
+
+    // Global /help, /status, and /list commands
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: ' /HELP ' })), {
+        kind: 'help',
+        rawText: '/HELP',
+    });
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/status' })), {
+        kind: 'list',
+        rawText: '/status',
+    });
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/list' })), {
+        kind: 'list',
+        rawText: '/list',
+    });
+    for (const filter of ['active', 'FAILED', 'Closed', 'all'] as const) {
+        assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: `/list ${filter}` })), {
+            kind: 'list',
+            filter: filter.toLowerCase() as 'active' | 'failed' | 'closed' | 'all',
+            rawText: `/list ${filter}`,
+        });
+    }
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/status active' })), {
+        kind: 'list',
+        filter: 'active',
+        rawText: '/status active',
+    });
+    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/list unknown_filter' })), {
+        kind: 'invalid',
+        reason: 'invalid_list_filter',
+        invalidFilter: 'unknown_filter',
+    });
 
     // Multi-word prompts starting with command words are routed as prompts, not commands
+    const multiWordStatusPrompt = parseFeishuCommand(
+        makeMessageEvent({ text: '/59888 status code is -1' }),
+    );
+    assert.equal(multiWordStatusPrompt.kind, 'prompt');
+    if (multiWordStatusPrompt.kind === 'prompt') {
+        assert.equal(multiWordStatusPrompt.prompt, 'status code is -1');
+    }
     const multiWord = parseFeishuCommand(
         makeMessageEvent({ text: '/59888 close button fails to save\nLine 2' }),
     );
@@ -164,6 +210,69 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
         reason: 'missing_bug_id',
     }).build();
     assert.equal(missingPrefixCard.header?.title.content, '指令格式错误');
+    assert.match(JSON.stringify(missingPrefixCard.elements), /\/status/);
+
+    const badFilterCard = buildFormatErrorCard(() => new CardBuilder(), {
+        kind: 'invalid',
+        reason: 'invalid_list_filter',
+        invalidFilter: '`bad`',
+    }).build();
+    assert.equal(badFilterCard.header?.title.content, '指令参数错误');
+    assert.match(JSON.stringify(badFilterCard.elements), /bad/);
+    assert.doesNotMatch(JSON.stringify(badFilterCard), /`/);
+
+    const helpCard = buildHelpCard(() => new CardBuilder()).build();
+    assert.equal(helpCard.header?.title.content, 'BugRCA 指令说明');
+    const helpJson = JSON.stringify(helpCard);
+    assert.match(helpJson, /\/status 或 \/list/);
+    assert.match(helpJson, /\/<bugId> status/);
+    assert.doesNotMatch(helpJson, /`/);
+
+    const listCard = buildBugListCard(() => new CardBuilder(), {
+        zenTaoTotalCount: 25,
+        zenTaoWarning: 'timeout',
+        counts: {
+            pendingTracker: 1,
+            analyzing: 1,
+            active: 2,
+            force: 0,
+            failed: 1,
+            closed: 3,
+            forceClosed: 1,
+        },
+        sections: [
+            {
+                heading: '禅道指派中',
+                entries: Array.from({ length: 12 }, (_, idx) => ({
+                    bugId: toBugId(60000 + idx),
+                    title: `Audio \`fail\` case ${idx + 1} with long description`,
+                    url: `https://zd.bicv.com/bug-view-${60000 + idx}.html`,
+                    inZenTaoAssigned: true,
+                    zentaoStatus: 'active',
+                    localStatus: idx === 0 ? 'analyzing' : 'active',
+                    assignedTo: 'alice',
+                })),
+            },
+        ],
+        maxMarkdownLength: 520,
+    }).build();
+    assert.equal(listCard.header?.title.content, 'Bug 状态列表');
+    assert.equal(listCard.header?.template, 'orange');
+    const listJson = JSON.stringify(listCard);
+    assert.match(listJson, /实时拉取禅道失败/);
+    assert.match(listJson, /已省略其余 \d+ 项/);
+    assert.doesNotMatch(listJson, /`/);
+
+    const singleCard = buildSingleBugStatusCard(() => new CardBuilder(), {
+        bugId: 463845,
+        color: 'green',
+        bugTitle: '`Radio` Mute',
+        bugUrl: 'https://zd.bicv.com/bug-view-463845.html',
+        fields: [{ label: '本地会话', value: 'active' }],
+        detailLines: ['- 报告状态：已完成 (`end_turn`)'],
+    }).build();
+    assert.equal(singleCard.header?.title.content, 'Bug #463845');
+    assert.doesNotMatch(JSON.stringify(singleCard), /`/);
 });
 
 interface RecordedReply {
@@ -858,13 +967,15 @@ test('FeishuRouter persists report.md, supports expand/collapse report toggling,
                 /调整 digital_module\.cpp/,
             );
 
-            // 5. Verify report.md persisted inside bugLogDir with both initial and follow-up output
+            // 5. Verify report.md replaced by completed resumed report (no partial snippet or 追问记录)
             const session = store.getSession(59201);
             assert.ok(session?.bugLogDir);
+            assert.equal(session.initialStopReason, 'end_turn');
             const reportContent = await readFile(path.join(session.bugLogDir, 'report.md'), 'utf8');
             assert.match(reportContent, /Bug #59201 RCA 分析报告/);
-            assert.match(reportContent, /Partial interrupted lead-in/);
-            assert.match(reportContent, /追问记录/);
+            assert.match(reportContent, /分析状态：\*\* 已完成/);
+            assert.doesNotMatch(reportContent, /Partial interrupted lead-in/);
+            assert.doesNotMatch(reportContent, /追问记录/);
             assert.match(reportContent, /调整 digital_module\.cpp/);
 
             // 6. Verify fallback toggle works on a fresh FeishuRouter instance (simulating restart)
@@ -1296,6 +1407,211 @@ test('Feishu cards and follow-up Q&A strip inline/triple backticks everywhere', 
         const closeText = cardText(notification.repliesFor('m_nobt_close')[0]!.payload);
         assert.doesNotMatch(closeText, /`/);
         assert.doesNotMatch(closeText, /##\s/);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status with live ZenTao merge and fallback', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-status-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const reportBugDir = path.join(tmpRoot, 'buglog-61001');
+        await writeBugReportMarkdown({
+            bugLogDir: reportBugDir,
+            bugId: 61001,
+            title: 'Active radio bug',
+            reportText: '## 结论摘要\n已完成结论。',
+            stopReason: 'end_turn',
+        });
+
+        store.claimForOpen({
+            bugId: 61001,
+            title: 'Active radio bug',
+            triggerSource: 'feishu',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-61001',
+            worktreePath: '/tmp/wt/bug-61001',
+        });
+        store.updateProvisionedDetails(61001, {
+            zentaoStatus: 'active',
+            assignedTo: 'alice',
+            bugLogDir: reportBugDir,
+        });
+        store.markActive(61001, {
+            agentSessionId: 'acp-61001',
+            status: 'active',
+            summary: '## 结论摘要\n已完成结论。',
+            initialStopReason: 'end_turn',
+        });
+
+        store.claimForOpen({
+            bugId: 61002,
+            title: 'Failed boot bug',
+            triggerSource: 'poller',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-61002',
+            worktreePath: '/tmp/wt/bug-61002',
+        });
+        store.markFailed(61002, { errorMessage: 'socket hang up', clearWorkspacePaths: true });
+
+        store.claimForOpen({
+            bugId: 61003,
+            title: 'Closed old bug',
+            triggerSource: 'feishu',
+            trackAssigntome: false,
+            provider: 'opencode',
+            branchName: 'rca/bug-61003',
+            worktreePath: '/tmp/wt/bug-61003',
+        });
+        store.markClosed(61003, { status: 'closed', zentaoStatus: 'closed' });
+
+        let agentInvocations = 0;
+        let failZenTao = false;
+        const manager: ConstructorParameters<typeof FeishuRouter>[0]['sessionManager'] = {
+            openSession: async () => {
+                agentInvocations += 1;
+                throw new Error('openSession should not be called by status query');
+            },
+            forceOpenSession: async () => {
+                agentInvocations += 1;
+                throw new Error('forceOpenSession should not be called by status query');
+            },
+            promptSession: async () => {
+                agentInvocations += 1;
+                throw new Error('promptSession should not be called by status query');
+            },
+            forceCloseSession: async () => {
+                agentInvocations += 1;
+                throw new Error('forceCloseSession should not be called by status query');
+            },
+        };
+
+        const zentao = {
+            getAllBugs: async (): Promise<ZenTaoBugListItem[]> => {
+                if (failZenTao) {
+                    throw new Error('ZenTao 502 Bad Gateway');
+                }
+                return [
+                    {
+                        id: toBugId(61001),
+                        title: 'Active radio bug (live)',
+                        status: 'active',
+                        assignedTo: 'alice',
+                    },
+                    {
+                        id: toBugId(61004),
+                        title: 'Brand new unassigned local bug',
+                        status: 'active',
+                        assignedTo: 'alice',
+                    },
+                ];
+            },
+            getBugDetail: async (bugId: ReturnType<typeof toBugId>) => {
+                if (failZenTao) {
+                    throw new Error('ZenTao unreachable');
+                }
+                if (bugId === 999999) {
+                    throw new Error('Bug 999999 not found');
+                }
+                return {
+                    bug: {
+                        id: bugId,
+                        title: bugId === 61004 ? 'Brand new unassigned local bug' : `Live title ${bugId}`,
+                        status: bugId === 61001 ? 'resolved' : 'active',
+                        steps: 'Steps',
+                        assignedTo: 'bob',
+                        files: {},
+                    },
+                    actions: [],
+                };
+            },
+        };
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentao,
+            zentaoBaseUrl: 'https://zd.example.com',
+        });
+        router.start();
+
+        // 1. /help
+        await notification.emit(makeMessageEvent({ messageId: 'm_help', text: '/help' }));
+        const helpCard = notification.repliesFor('m_help')[0]!.payload;
+        assert.equal(helpCard.header?.title.content, 'BugRCA 指令说明');
+        assert.doesNotMatch(JSON.stringify(helpCard), /`/);
+
+        // 2. /status merges live ZenTao + local sessions
+        await notification.emit(makeMessageEvent({ messageId: 'm_status', text: '/status' }));
+        await router.waitForIdle();
+        const statusCard = notification.repliesFor('m_status')[0]!.payload;
+        const statusText = cardText(statusCard);
+        assert.match(statusText, /禅道指派 2 项 · 待启动 1 · 分析中 0 · 活跃 1 · 锁定 0 · 失败 1 · 已关闭 1/);
+        assert.match(statusText, /#61001/);
+        assert.match(statusText, /#61004.*本地:未启动/);
+        assert.match(statusText, /#61002.*本地:failed/);
+        assert.doesNotMatch(statusText, /#61003/);
+        assert.doesNotMatch(JSON.stringify(statusCard), /`/);
+
+        // 3. /list closed & /list failed filters
+        await notification.emit(makeMessageEvent({ messageId: 'm_list_closed', text: '/list closed' }));
+        await notification.emit(makeMessageEvent({ messageId: 'm_list_bad', text: '/list bogus' }));
+        await router.waitForIdle();
+        const closedText = cardText(notification.repliesFor('m_list_closed')[0]!.payload);
+        assert.match(closedText, /#61003/);
+        assert.doesNotMatch(closedText, /#61001/);
+        assert.equal(
+            notification.repliesFor('m_list_bad')[0]!.payload.header?.title.content,
+            '指令参数错误',
+        );
+
+        // 4. Single bug status: merged existing + report.md readiness, tracker-only bug, missing bug
+        await notification.emit(makeMessageEvent({ messageId: 'm_61001', text: '/61001 status' }));
+        await notification.emit(makeMessageEvent({ messageId: 'm_61004', text: '/61004 status' }));
+        await notification.emit(makeMessageEvent({ messageId: 'm_999999', text: '/999999 status' }));
+        await router.waitForIdle();
+
+        const card61001 = notification.repliesFor('m_61001')[0]!.payload;
+        const text61001 = cardText(card61001);
+        assert.match(text61001, /\*\*禅道状态\*\*\\nresolved/);
+        assert.match(text61001, /\*\*本地会话\*\*\\nactive/);
+        assert.match(text61001, /\*\*指派人\*\*\\nbob/);
+        assert.match(text61001, /\*\*报告状态\*\*\\n已完成/);
+        assert.match(text61001, /rca\/bug-61001/);
+        assert.doesNotMatch(JSON.stringify(card61001), /`/);
+
+        const text61004 = cardText(notification.repliesFor('m_61004')[0]!.payload);
+        assert.match(text61004, /本地尚未创建分析会话/);
+        assert.match(text61004, /\/61004 analysis/);
+
+        const text999999 = cardText(notification.repliesFor('m_999999')[0]!.payload);
+        assert.match(text999999, /未找到 Bug #999999/);
+        assert.match(text999999, /Bug 999999 not found/);
+
+        // 5. Graceful degradation when ZenTao fails
+        failZenTao = true;
+        await notification.emit(makeMessageEvent({ messageId: 'm_degrade_list', text: '/list' }));
+        await notification.emit(makeMessageEvent({ messageId: 'm_degrade_bug', text: '/61001 status' }));
+        await router.waitForIdle();
+
+        const degradeListCard = notification.repliesFor('m_degrade_list')[0]!.payload;
+        assert.equal(degradeListCard.header?.template, 'orange');
+        assert.match(cardText(degradeListCard), /ZenTao 502 Bad Gateway/);
+        assert.match(cardText(degradeListCard), /#61001/);
+
+        const degradeBugCard = notification.repliesFor('m_degrade_bug')[0]!.payload;
+        assert.equal(degradeBugCard.header?.template, 'orange');
+        assert.match(cardText(degradeBugCard), /ZenTao unreachable/);
+        assert.match(cardText(degradeBugCard), /已完成/);
+
+        // Read-only status queries must never invoke AI agent turns
+        assert.equal(agentInvocations, 0);
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

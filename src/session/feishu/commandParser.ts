@@ -1,15 +1,17 @@
 import { type MessageEvent } from '../../notification';
 import { ParseError } from '../../utils';
 import { type BugId, toBugId } from '../../zentao';
-import { type ParsedFeishuCommand } from './types';
+import { type FeishuBugListFilter, type ParsedFeishuCommand } from './types';
 
+const GLOBAL_COMMAND_PATTERN = /^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/;
 const BUG_PREFIX_PATTERN = /^\/(\d+)(?:\s+([\s\S]*))?$/;
 
 const ANALYSIS_ALIASES = new Set(['analysis', 'analyse', 'analyze']);
+const LIST_FILTERS = new Set<string>(['active', 'failed', 'closed', 'all']);
 
 /**
- * Parses an inbound Feishu `MessageEvent` according to the strict personal-assistant
- * `/<bugId> <command-or-prompt>` protocol. Non-`p2p` messages are ignored.
+ * Parses an inbound Feishu `MessageEvent` into global read-only queries (`/status`, `/list`,
+ * `/help`) or bug-scoped `/<bugId> <command-or-prompt>` actions. Non-`p2p` messages are ignored.
  */
 export function parseFeishuCommand(event: MessageEvent): ParsedFeishuCommand {
     if (event.chatType !== 'p2p') {
@@ -23,6 +25,33 @@ export function parseFeishuCommand(event: MessageEvent): ParsedFeishuCommand {
     const rawText = (event.text ?? '').trim();
     if (rawText.length === 0) {
         return { kind: 'invalid', reason: 'empty' };
+    }
+
+    const globalMatch = GLOBAL_COMMAND_PATTERN.exec(rawText);
+    if (globalMatch) {
+        const command = globalMatch[1]!.toLowerCase();
+        const arg = (globalMatch[2] ?? '').trim();
+        if (command === 'help' && arg.length === 0) {
+            return { kind: 'help', rawText };
+        }
+        if (command === 'status' || command === 'list') {
+            if (arg.length === 0) {
+                return { kind: 'list', rawText };
+            }
+            const normalizedFilter = arg.toLowerCase();
+            if (LIST_FILTERS.has(normalizedFilter)) {
+                return {
+                    kind: 'list',
+                    filter: normalizedFilter as FeishuBugListFilter,
+                    rawText,
+                };
+            }
+            return {
+                kind: 'invalid',
+                reason: 'invalid_list_filter',
+                invalidFilter: arg,
+            };
+        }
     }
 
     const match = BUG_PREFIX_PATTERN.exec(rawText);
@@ -53,6 +82,9 @@ export function parseFeishuCommand(event: MessageEvent): ParsedFeishuCommand {
     const lowerToken = remainder.toLowerCase();
     if (ANALYSIS_ALIASES.has(lowerToken)) {
         return { kind: 'analysis', bugId, rawText };
+    }
+    if (lowerToken === 'status') {
+        return { kind: 'bug_status', bugId, rawText };
     }
     if (lowerToken === 'force') {
         return { kind: 'force', bugId, rawText };

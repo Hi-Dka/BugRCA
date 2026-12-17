@@ -14,7 +14,6 @@ import {
 } from '../utils';
 import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem, toBugId } from '../zentao';
 import {
-    appendBugReportFollowUp,
     linkBugLogToWorktree,
     prepareBugLogDirectory,
     writeBugReportMarkdown,
@@ -509,6 +508,7 @@ export class SessionManager {
                         agentSessionId: acpSession.sessionId,
                         status: isForceMode ? 'force' : 'active',
                         summary: normalizedReportText,
+                        initialStopReason: promptResult.stopReason,
                         now: this.config.now().toISOString(),
                     });
 
@@ -701,27 +701,38 @@ export class SessionManager {
                     const normalizedAnswer =
                         extractFinalResponseFromPromptResult(promptResult) ||
                         promptResult.text.trim();
-                    if (session.bugLogDir && normalizedAnswer.length > 0) {
-                        await appendBugReportFollowUp({
+                    const isResumingInterruptedReport =
+                        options.mode === 'resume_analysis' &&
+                        session.initialStopReason !== undefined &&
+                        session.initialStopReason !== 'end_turn';
+
+                    if (
+                        isResumingInterruptedReport &&
+                        session.bugLogDir &&
+                        normalizedAnswer.length > 0
+                    ) {
+                        await writeBugReportMarkdown({
                             bugLogDir: session.bugLogDir,
                             bugId,
                             title: session.title,
-                            prompt,
-                            answer: normalizedAnswer,
+                            reportText: normalizedAnswer,
                             stopReason: promptResult.stopReason,
-                            timestamp: this.config.now(),
+                            createdAt: this.config.now(),
                         }).catch((reportErr: unknown) => {
                             log.warn(
-                                `Failed appending report.md follow-up for bug ${bugId} in ${session.bugLogDir}: ${String(reportErr)}`,
+                                `Failed updating report.md after resume for bug ${bugId} in ${session.bugLogDir}: ${String(reportErr)}`,
                             );
                         });
                     }
 
-                    const nextSummary =
-                        normalizedAnswer.length > 0 ? normalizedAnswer : session.summary;
                     const updated = this.config.store.updateTurnResult(bugId, {
                         agentSessionId: acpSession.sessionId,
-                        ...(nextSummary !== undefined && { summary: nextSummary }),
+                        ...(isResumingInterruptedReport && normalizedAnswer.length > 0
+                            ? {
+                                  summary: normalizedAnswer,
+                                  initialStopReason: promptResult.stopReason,
+                              }
+                            : {}),
                         now: this.config.now().toISOString(),
                     });
 

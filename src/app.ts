@@ -147,6 +147,7 @@ export function createBugRcaApp(
         notification,
         sessionManager,
         store,
+        zentao,
         zentaoBaseUrl: config.zentao.baseUrl,
         ...(config.feishu.defaultUserId !== undefined && {
             defaultUserId: config.feishu.defaultUserId,

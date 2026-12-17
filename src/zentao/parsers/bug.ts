@@ -24,9 +24,29 @@ import {
     type ZenTaoBugListItem,
 } from '../types';
 
+const parseOptionalAssignedTo: Parser<string> = (value: unknown, path: string): string => {
+    if (typeof value === 'string') {
+        return value;
+    }
+    if (isRecord(value)) {
+        const realname = typeof value['realname'] === 'string' ? value['realname'].trim() : '';
+        if (realname) {
+            return realname;
+        }
+        const account = typeof value['account'] === 'string' ? value['account'].trim() : '';
+        if (account) {
+            return account;
+        }
+        return '';
+    }
+    throw new ParseError(path, 'string or user object', value);
+};
+
 const parseBugListItem = parseShape<ZenTaoBugListItem>({
     id: parseId(toBugId),
     title: parseString,
+    status: optional(parseString),
+    assignedTo: optional(parseOptionalAssignedTo),
 });
 
 const parseBugListPayload = parseShape<ZenTaoBugListData>({

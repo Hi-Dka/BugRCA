@@ -53,6 +53,7 @@ export interface BugSessionRecord {
     worktreePath?: string;
     bugLogDir?: string;
     summary?: string;
+    initialStopReason?: string;
     errorMessage?: string;
     createdAt: string;
     updatedAt: string;
@@ -251,10 +252,13 @@ export interface PollerOpenNotificationOutcome {
     promptResult?: PromptResult | undefined;
 }
 
+export type PromptSessionMode = 'follow_up' | 'resume_analysis';
+
 /**
  * Options for sending a follow-up prompt via `SessionManager.promptSession`.
  */
 export interface PromptSessionOptions {
+    mode?: PromptSessionMode | undefined;
     timeoutMs?: number | undefined;
     replyTarget?: FeishuReplyTarget | undefined;
     signal?: AbortSignal | undefined;

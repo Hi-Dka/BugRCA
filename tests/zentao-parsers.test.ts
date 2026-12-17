@@ -76,6 +76,25 @@ test('parseBugListData parses list items and rejects invalid ids or titles', () 
         { id: 13, title: 'Timeout on save' },
     ]);
 
+    const extendedItems = parseBugListData({
+        status: 'success',
+        bugs: [
+            { id: 14, title: 'Radio mute', status: 'active', assignedTo: 'alice' },
+            {
+                id: 15,
+                title: 'Audio noise',
+                status: 'resolved',
+                assignedTo: { id: 7, account: 'bob', realname: 'Bob Zhang' },
+            },
+            { id: 16, title: 'Crash', status: null, assignedTo: null },
+        ],
+    });
+    assert.deepEqual(extendedItems, [
+        { id: 14, title: 'Radio mute', status: 'active', assignedTo: 'alice' },
+        { id: 15, title: 'Audio noise', status: 'resolved', assignedTo: 'Bob Zhang' },
+        { id: 16, title: 'Crash' },
+    ]);
+
     assert.throws(
         () => parseBugListData({ bugs: [{ id: 0, title: 'bad id' }] }),
         (err: unknown) => err instanceof ParseError && err.path === 'response.bugs[0].id',

@@ -9,10 +9,11 @@ import {
     type SendCardOptions,
     type SendMessageResult,
 } from '../../notification';
-import { type BugId } from '../../zentao';
+import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem } from '../../zentao';
 import {
     type ActiveOpenSessionResult,
     type BugSessionRecord,
+    type BugSessionStatus,
     type CloseSessionResult,
     type CreateFeishuBindingInput,
     type FeishuBindingRecord,
@@ -48,10 +49,19 @@ export interface FeishuNotificationAdapter {
  */
 export interface FeishuSessionStore {
     getSession(bugId: BugId | number): BugSessionRecord | undefined;
+    listSessions?: ((filter?: { status?: BugSessionStatus }) => BugSessionRecord[]) | undefined;
     bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
     listFeishuBindingsByBugId?: ((bugId: BugId | number) => FeishuBindingRecord[]) | undefined;
     saveDefaultFeishuTarget?: ((target: ReceiverTarget, now?: string) => void) | undefined;
     getDefaultFeishuTarget?: (() => ReceiverTarget | undefined) | undefined;
+}
+
+/**
+ * Minimal read-only ZenTao contract consumed by {@link FeishuRouter} for real-time status queries.
+ */
+export interface FeishuZenTaoReader {
+    getAllBugs(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoBugListItem[]>;
+    getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData>;
 }
 
 /**
@@ -71,6 +81,8 @@ export interface FeishuSessionManager {
     forceCloseSession(bugId: BugId | number): Promise<CloseSessionResult>;
 }
 
+export type FeishuBugListFilter = 'active' | 'failed' | 'closed' | 'all';
+
 /**
  * Validation failure reason when parsing an inbound Feishu private message.
  */
@@ -79,7 +91,8 @@ export type InvalidFeishuCommandReason =
     | 'empty'
     | 'missing_bug_id'
     | 'invalid_bug_id'
-    | 'missing_action';
+    | 'missing_action'
+    | 'invalid_list_filter';
 
 /**
  * Discriminated union produced by `parseFeishuCommand`.
@@ -93,6 +106,21 @@ export type ParsedFeishuCommand =
           kind: 'invalid';
           reason: InvalidFeishuCommandReason;
           bugId?: BugId;
+          invalidFilter?: string;
+      }
+    | {
+          kind: 'help';
+          rawText: string;
+      }
+    | {
+          kind: 'list';
+          filter?: FeishuBugListFilter;
+          rawText: string;
+      }
+    | {
+          kind: 'bug_status';
+          bugId: BugId;
+          rawText: string;
       }
     | {
           kind: 'analysis';
@@ -123,6 +151,7 @@ export interface FeishuRouterConfig {
     notification: FeishuNotificationAdapter;
     sessionManager: FeishuSessionManager;
     store: FeishuSessionStore;
+    zentao?: FeishuZenTaoReader | undefined;
     zentaoBaseUrl?: string | undefined;
     defaultUserId?: string | undefined;
     defaultOpenId?: string | undefined;
