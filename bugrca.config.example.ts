@@ -27,15 +27,29 @@ export default defineConfig({
     agent: {
         provider: 'opencode',
         // timeoutMs: 300_000,
-        opencodePermissions: {
-            read: 'allow',
-            glob: 'allow',
-            grep: 'allow',
-            list: 'allow',
-            edit: 'deny',
-            write: 'deny',
-            bash: 'ask',
+        env: {
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+                model: 'bicv_api/deepseek-flash',
+                permission: {
+                    read: 'allow',
+                    glob: 'allow',
+                    grep: 'allow',
+                    list: 'allow',
+                    edit: 'deny',
+                    write: 'deny',
+                    bash: 'ask',
+                },
+            }),
         },
+        // opencodePermissions: {
+        //     read: 'allow',
+        //     glob: 'allow',
+        //     grep: 'allow',
+        //     list: 'allow',
+        //     edit: 'deny',
+        //     write: 'deny',
+        //     bash: 'ask',
+        // },
         onPermissionRequest: createReadOnlyExecutePermissionHandler(),
     },
     storage: {

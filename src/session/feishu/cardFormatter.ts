@@ -95,8 +95,7 @@ export function truncateCardMarkdown(
 
 /**
  * Builds a standardized Markdown card titled `Bug #<bugId>` using {@link CardBuilder},
- * rendering a clickable ZenTao title link at the top of the card body and a jump button when
- * `bugUrl` is available.
+ * rendering a clickable ZenTao title link at the top of the card body when `bugUrl` is available.
  */
 export function buildBugCard(
     createCard: () => CardBuilder,
@@ -139,13 +138,6 @@ export function buildBugCard(
         options.bugLogDir,
     );
     card.addMarkdown(text);
-
-    if (trimmedUrl) {
-        card.addButton('在禅道中打开', {
-            url: trimmedUrl,
-            type: 'default',
-        });
-    }
 
     return card;
 }

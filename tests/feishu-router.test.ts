@@ -138,7 +138,8 @@ test('cardFormatter builds Bug #<bugId> Markdown cards and truncates oversized b
         '**[\\[Radio\\] Can not play](https://zd.bicv.com/bug-view-59888.html)**',
     );
     assert.match(serializedElements, /"tag":"hr"/);
-    assert.match(serializedElements, /"url":"https:\/\/zd\.bicv\.com\/bug-view-59888\.html"/);
+    assert.doesNotMatch(serializedElements, /"tag":"action"/);
+    assert.doesNotMatch(serializedElements, /在禅道中打开/);
     assert.match(serializedElements, /Root cause identified\./);
 
     const missingActionCard = buildFormatErrorCard(() => new CardBuilder(), {
