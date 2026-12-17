@@ -1289,3 +1289,117 @@ test('SessionManager forwards configured mcpServers to newSession, loadSession, 
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('SessionManager.syncWithZenTao runs concurrent bug analysis up to configured concurrency without Git races', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-sync-concurrency-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+        const assignedBugIds = [461001, 461002, 461003, 461004].map((id) => toBugId(id));
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () =>
+                assignedBugIds.map((id) => ({
+                    id,
+                    title: `Concurrent Bug ${id}`,
+                    status: 'active',
+                })),
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    product: 1,
+                    title: `Concurrent Bug ${bugId}`,
+                    status: 'active',
+                    steps: '<p>Repro</p>',
+                    assignedTo: 'yangxinxin',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async () => {
+                throw new Error('no downloads expected');
+            },
+        };
+
+        let inFlightPrompts = 0;
+        let maxInFlightPrompts = 0;
+        let seenPrompts = 0;
+        let releaseFirstPair: (() => void) | undefined;
+        let firstPairTimer: ReturnType<typeof setTimeout> | undefined;
+        const firstPairGate = new Promise<void>((resolve) => {
+            releaseFirstPair = () => {
+                if (firstPairTimer !== undefined) {
+                    clearTimeout(firstPairTimer);
+                    firstPairTimer = undefined;
+                }
+                resolve();
+            };
+            firstPairTimer = setTimeout(resolve, 400);
+        });
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (cwd): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: `acp-${path.basename(cwd)}`,
+                    prompt: async () => {
+                        seenPrompts += 1;
+                        const promptNum = seenPrompts;
+                        inFlightPrompts += 1;
+                        if (inFlightPrompts > maxInFlightPrompts) {
+                            maxInFlightPrompts = inFlightPrompts;
+                        }
+                        if (inFlightPrompts >= 2) {
+                            releaseFirstPair?.();
+                        }
+                        try {
+                            if (promptNum === 1) {
+                                await firstPairGate;
+                            } else {
+                                await new Promise((resolve) => setTimeout(resolve, 10));
+                            }
+                            return makePromptResult(`acp-${path.basename(cwd)}`, 'Analyzed');
+                        } finally {
+                            inFlightPrompts -= 1;
+                        }
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await assert.rejects(
+            () => manager.syncWithZenTao({ concurrency: 0 }),
+            /positive integer/,
+        );
+        await assert.rejects(
+            () => manager.syncWithZenTao({ concurrency: 1.5 }),
+            /positive integer/,
+        );
+
+        const res = await manager.syncWithZenTao({ concurrency: 2 });
+        assert.equal(maxInFlightPrompts, 2);
+        assert.deepEqual(res.opened, assignedBugIds);
+        assert.deepEqual(res.errors, []);
+
+        for (const id of assignedBugIds) {
+            assert.equal(store.getSession(id)?.status, 'active');
+        }
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

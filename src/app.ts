@@ -173,7 +173,10 @@ export function createBugRcaApp(
 
         const executeCycle = async (): Promise<void> => {
             try {
-                const res = await sessionManager.syncWithZenTao({ signal: controller.signal });
+                const res = await sessionManager.syncWithZenTao({
+                    signal: controller.signal,
+                    concurrency: config.poller.concurrency,
+                });
                 log.info(
                     `ZenTao sync complete: opened=${res.opened.length}, reopened=${res.reopened.length}, closed=${res.closed.length}, errors=${res.errors.length}`,
                 );
@@ -220,7 +223,9 @@ export function createBugRcaApp(
 
             started = true;
             if (config.poller.enabled) {
-                log.info(`Starting ZenTao poller (interval=${config.poller.intervalMs}ms)`);
+                log.info(
+                    `Starting ZenTao poller (interval=${config.poller.intervalMs}ms, concurrency=${config.poller.concurrency})`,
+                );
                 void runPollCycle();
             }
             log.info('BugRCA app started');

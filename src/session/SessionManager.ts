@@ -208,6 +208,38 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
     };
 }
 
+async function mapWithConcurrency<T, R>(
+    items: readonly T[],
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    onAborted: () => Error,
+    worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+    if (items.length === 0) {
+        return [];
+    }
+    const results = new Array<R>(items.length);
+    const workerCount = Math.min(concurrency, items.length);
+    let nextIndex = 0;
+
+    const runWorker = async (): Promise<void> => {
+        while (true) {
+            if (signal?.aborted) {
+                throw onAborted();
+            }
+            const index = nextIndex;
+            nextIndex += 1;
+            if (index >= items.length) {
+                return;
+            }
+            results[index] = await worker(items[index]!);
+        }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    return results;
+}
+
 /**
  * Orchestrates single-bug RCA windows across SQLite persistence, Git worktrees,
  * VS Code `.code-workspace` registration, ZenTao `BugLog` materialization, and
@@ -215,7 +247,7 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
  */
 export class SessionManager {
     private readonly config: ResolvedSessionConfig;
-    private readonly bugLocks = new Map<number, Promise<void>>();
+    private readonly locks = new Map<string, Promise<void>>();
     private readonly inFlightControllers = new Map<number, Set<AbortController>>();
 
     constructor(config: SessionConfig) {
@@ -342,26 +374,29 @@ export class SessionManager {
                 let client: SessionAgentClient | undefined;
 
                 try {
-                    this.throwIfAborted(signal, bugId);
-                    await mkdir(this.config.worktreeRootDir, { recursive: true });
-                    await pruneWorktrees(this.config.repoPath).catch((pruneErr: unknown) => {
-                        log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
-                    });
-
-                    this.throwIfAborted(signal, bugId);
                     const startPoint = options.startPoint ?? this.config.startPoint;
-                    const wtInfo = await addWorktree(this.config.repoPath, {
-                        path: worktreePath,
-                        branch: branchName,
-                        branchMode: 'reset',
-                        ...(startPoint !== undefined && { startPoint }),
-                        signal,
-                    });
-                    createdWorktreePath = wtInfo.path;
+                    const wtInfo = await this.withRepoLock(async () => {
+                        this.throwIfAborted(signal, bugId);
+                        await mkdir(this.config.worktreeRootDir, { recursive: true });
+                        await pruneWorktrees(this.config.repoPath).catch((pruneErr: unknown) => {
+                            log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
+                        });
 
-                    this.throwIfAborted(signal, bugId);
-                    await ensureBugLogGitExcluded(this.config.repoPath);
-                    await linkBugLogToWorktree(this.config.repoPath, wtInfo.path);
+                        this.throwIfAborted(signal, bugId);
+                        const info = await addWorktree(this.config.repoPath, {
+                            path: worktreePath,
+                            branch: branchName,
+                            branchMode: 'reset',
+                            ...(startPoint !== undefined && { startPoint }),
+                            signal,
+                        });
+                        createdWorktreePath = info.path;
+
+                        this.throwIfAborted(signal, bugId);
+                        await ensureBugLogGitExcluded(this.config.repoPath);
+                        await linkBugLogToWorktree(this.config.repoPath, info.path);
+                        return info;
+                    });
 
                     this.throwIfAborted(signal, bugId);
                     await addWorkspaceFolder(this.config.workspaceFilePath, {
@@ -489,18 +524,21 @@ export class SessionManager {
                     }
 
                     if (createdWorktreePath !== undefined) {
-                        await removeWorktree(this.config.repoPath, createdWorktreePath, {
-                            force: true,
-                        }).catch((wtErr: unknown) => {
-                            if (!(wtErr instanceof GitError && wtErr.kind === 'not_found')) {
-                                log.warn(
-                                    `Rollback failed removing worktree for bug ${bugId}: ${String(wtErr)}`,
-                                );
-                            }
+                        const wtPathToRemove = createdWorktreePath;
+                        await this.withRepoLock(async () => {
+                            await removeWorktree(this.config.repoPath, wtPathToRemove, {
+                                force: true,
+                            }).catch((wtErr: unknown) => {
+                                if (!(wtErr instanceof GitError && wtErr.kind === 'not_found')) {
+                                    log.warn(
+                                        `Rollback failed removing worktree for bug ${bugId}: ${String(wtErr)}`,
+                                    );
+                                }
+                            });
+                            await deleteBranch(this.config.repoPath, branchName, {
+                                force: true,
+                            }).catch(() => undefined);
                         });
-                        await deleteBranch(this.config.repoPath, branchName, { force: true }).catch(
-                            () => undefined,
-                        );
                     }
 
                     const normalized = this.normalizeRunError(
@@ -737,34 +775,42 @@ export class SessionManager {
 
             if (session.worktreePath !== undefined) {
                 await removeWorkspaceFolder(this.config.workspaceFilePath, session.worktreePath);
-
-                try {
-                    await removeWorktree(this.config.repoPath, session.worktreePath, {
-                        force: true,
-                    });
-                } catch (err) {
-                    if (err instanceof GitError && err.kind === 'not_found') {
-                        await pruneWorktrees(this.config.repoPath);
-                    } else {
-                        throw SessionError.fromError(err, {
-                            bugId,
-                            prefix: `Failed removing worktree for bug ${bugId}`,
-                        });
-                    }
-                }
             }
 
-            if (session.branchName !== undefined) {
-                try {
-                    await deleteBranch(this.config.repoPath, session.branchName, { force: true });
-                } catch (err) {
-                    if (!(err instanceof GitError && err.kind === 'not_found')) {
-                        throw SessionError.fromError(err, {
-                            bugId,
-                            prefix: `Failed deleting branch '${session.branchName}' for bug ${bugId}`,
-                        });
+            if (session.worktreePath !== undefined || session.branchName !== undefined) {
+                await this.withRepoLock(async () => {
+                    if (session.worktreePath !== undefined) {
+                        try {
+                            await removeWorktree(this.config.repoPath, session.worktreePath, {
+                                force: true,
+                            });
+                        } catch (err) {
+                            if (err instanceof GitError && err.kind === 'not_found') {
+                                await pruneWorktrees(this.config.repoPath);
+                            } else {
+                                throw SessionError.fromError(err, {
+                                    bugId,
+                                    prefix: `Failed removing worktree for bug ${bugId}`,
+                                });
+                            }
+                        }
                     }
-                }
+
+                    if (session.branchName !== undefined) {
+                        try {
+                            await deleteBranch(this.config.repoPath, session.branchName, {
+                                force: true,
+                            });
+                        } catch (err) {
+                            if (!(err instanceof GitError && err.kind === 'not_found')) {
+                                throw SessionError.fromError(err, {
+                                    bugId,
+                                    prefix: `Failed deleting branch '${session.branchName}' for bug ${bugId}`,
+                                });
+                            }
+                        }
+                    }
+                });
             }
 
             const closedSession = this.config.store.markClosed(bugId, {
@@ -799,7 +845,20 @@ export class SessionManager {
      * - For `active` sessions absent from `getAllBugs()`, verifies current state via `getBugDetail`
      *   and runs `closeSession` when closed, resolved, or reassigned away.
      */
-    async syncWithZenTao(options: { signal?: AbortSignal | undefined } = {}): Promise<SyncResult> {
+    async syncWithZenTao(
+        options: {
+            signal?: AbortSignal | undefined;
+            concurrency?: number | undefined;
+        } = {},
+    ): Promise<SyncResult> {
+        const concurrency = options.concurrency ?? 1;
+        if (!Number.isInteger(concurrency) || concurrency <= 0) {
+            throw SessionError.validation('concurrency must be a positive integer');
+        }
+        if (options.signal?.aborted) {
+            throw SessionError.state('ZenTao diff-sync aborted');
+        }
+
         let assignedList: ZenTaoBugListItem[];
         try {
             assignedList = await this.config.zentao.getAllBugs(
@@ -839,11 +898,11 @@ export class SessionManager {
             errors: [],
         };
 
+        const openTargets: ZenTaoBugListItem[] = [];
         for (const item of assignedById.values()) {
             if (options.signal?.aborted) {
                 throw SessionError.state('ZenTao diff-sync aborted');
             }
-
             if (analyzingIds.has(item.id) || activeIds.has(item.id) || forceIds.has(item.id)) {
                 result.skippedActive.push(item.id);
                 continue;
@@ -851,78 +910,120 @@ export class SessionManager {
             if (forceClosedIds.has(item.id)) {
                 continue;
             }
+            openTargets.push(item);
+        }
 
-            try {
-                const outcome = await this.openSession(item.id, {
-                    source: 'poller',
-                    trackAssigntome: true,
-                    ...(options.signal !== undefined && { signal: options.signal }),
-                });
-                if (outcome.action === 'opened') {
-                    result.opened.push(item.id);
-                } else if (outcome.action === 'reopened') {
-                    result.reopened.push(item.id);
-                } else {
-                    result.skippedActive.push(item.id);
+        const openOutcomes = await mapWithConcurrency(
+            openTargets,
+            concurrency,
+            options.signal,
+            () => SessionError.state('ZenTao diff-sync aborted'),
+            async (item) => {
+                try {
+                    const outcome = await this.openSession(item.id, {
+                        source: 'poller',
+                        trackAssigntome: true,
+                        ...(options.signal !== undefined && { signal: options.signal }),
+                    });
+                    return { bugId: item.id, action: outcome.action };
+                } catch (err) {
+                    if (options.signal?.aborted) {
+                        throw SessionError.state('ZenTao diff-sync aborted');
+                    }
+                    return {
+                        bugId: item.id,
+                        action: 'error' as const,
+                        message: err instanceof Error ? err.message : String(err),
+                    };
                 }
-            } catch (err) {
+            },
+        );
+
+        for (const entry of openOutcomes) {
+            if (entry.action === 'opened') {
+                result.opened.push(entry.bugId);
+            } else if (entry.action === 'reopened') {
+                result.reopened.push(entry.bugId);
+            } else if (entry.action === 'error') {
                 result.errors.push({
-                    bugId: item.id,
+                    bugId: entry.bugId,
                     phase: 'open',
-                    message: err instanceof Error ? err.message : String(err),
+                    message: entry.message,
                 });
+            } else {
+                result.skippedActive.push(entry.bugId);
             }
         }
 
-        for (const session of activeSessions) {
-            if (options.signal?.aborted) {
-                throw SessionError.state('ZenTao diff-sync aborted');
-            }
-
-            if (assignedById.has(session.bugId)) {
-                continue;
-            }
-
-            let detail;
-            try {
-                detail = await this.config.zentao.getBugDetail(session.bugId);
-            } catch (err) {
-                result.errors.push({
-                    bugId: session.bugId,
-                    phase: 'verify',
-                    message: err instanceof Error ? err.message : String(err),
-                });
-                continue;
-            }
-
-            const zentaoStatus = detail.bug.status;
-            const currentAssignedTo = detail.bug.assignedTo;
-            const isTerminalStatus = zentaoStatus === 'closed' || zentaoStatus === 'resolved';
-            const isReassigned =
-                session.trackAssigntome &&
-                (zentaoStatus !== 'active' ||
-                    (session.assignedTo !== undefined
-                        ? currentAssignedTo !== session.assignedTo
-                        : true));
-
-            if (!isTerminalStatus && !isReassigned) {
-                result.keptManual.push(session.bugId);
-                continue;
-            }
-
-            try {
-                const closedRes = await this.closeSession(session.bugId, {
-                    zentaoStatus,
-                    ...(currentAssignedTo !== undefined && { assignedTo: currentAssignedTo }),
-                });
-                if (closedRes.closed) {
-                    result.closed.push(session.bugId);
+        const staleSessions = activeSessions.filter((session) => !assignedById.has(session.bugId));
+        const verifyOutcomes = await mapWithConcurrency(
+            staleSessions,
+            concurrency,
+            options.signal,
+            () => SessionError.state('ZenTao diff-sync aborted'),
+            async (session) => {
+                let detail;
+                try {
+                    detail = await this.config.zentao.getBugDetail(session.bugId);
+                } catch (err) {
+                    if (options.signal?.aborted) {
+                        throw SessionError.state('ZenTao diff-sync aborted');
+                    }
+                    return {
+                        bugId: session.bugId,
+                        outcome: 'error' as const,
+                        phase: 'verify' as const,
+                        message: err instanceof Error ? err.message : String(err),
+                    };
                 }
-            } catch (err) {
+
+                const zentaoStatus = detail.bug.status;
+                const currentAssignedTo = detail.bug.assignedTo;
+                const isTerminalStatus = zentaoStatus === 'closed' || zentaoStatus === 'resolved';
+                const isReassigned =
+                    session.trackAssigntome &&
+                    (zentaoStatus !== 'active' ||
+                        (session.assignedTo !== undefined
+                            ? currentAssignedTo !== session.assignedTo
+                            : true));
+
+                if (!isTerminalStatus && !isReassigned) {
+                    return { bugId: session.bugId, outcome: 'keptManual' as const };
+                }
+
+                try {
+                    const closedRes = await this.closeSession(session.bugId, {
+                        zentaoStatus,
+                        ...(currentAssignedTo !== undefined && { assignedTo: currentAssignedTo }),
+                    });
+                    return {
+                        bugId: session.bugId,
+                        outcome: closedRes.closed ? ('closed' as const) : ('noop' as const),
+                    };
+                } catch (err) {
+                    if (options.signal?.aborted) {
+                        throw SessionError.state('ZenTao diff-sync aborted');
+                    }
+                    return {
+                        bugId: session.bugId,
+                        outcome: 'error' as const,
+                        phase: 'close' as const,
+                        message: err instanceof Error ? err.message : String(err),
+                    };
+                }
+            },
+        );
+
+        for (const entry of verifyOutcomes) {
+            if (entry.outcome === 'closed') {
+                result.closed.push(entry.bugId);
+            } else if (entry.outcome === 'keptManual') {
+                result.keptManual.push(entry.bugId);
+            } else if (entry.outcome === 'error') {
                 result.errors.push({
-                    bugId: session.bugId,
-                    phase: 'close',
-                    message: err instanceof Error ? err.message : String(err),
+                    bugId: entry.bugId,
+                    phase: entry.phase,
+                    message: entry.message,
                 });
             }
         }
@@ -999,8 +1100,16 @@ export class SessionManager {
         return SessionError.fromError(err, { bugId, prefix });
     }
 
-    private async withBugLock<T>(bugId: number, task: () => Promise<T>): Promise<T> {
-        const previous = this.bugLocks.get(bugId) ?? Promise.resolve();
+    private withBugLock<T>(bugId: number, task: () => Promise<T>): Promise<T> {
+        return this.withLock(`bug:${bugId}`, task);
+    }
+
+    private withRepoLock<T>(task: () => Promise<T>): Promise<T> {
+        return this.withLock('repo', task);
+    }
+
+    private async withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+        const previous = this.locks.get(key) ?? Promise.resolve();
         let release!: () => void;
         const current = new Promise<void>((resolve) => {
             release = resolve;
@@ -1009,15 +1118,15 @@ export class SessionManager {
             () => current,
             () => current,
         );
-        this.bugLocks.set(bugId, tail);
+        this.locks.set(key, tail);
 
         await previous.catch(() => undefined);
         try {
             return await task();
         } finally {
             release();
-            if (this.bugLocks.get(bugId) === tail) {
-                this.bugLocks.delete(bugId);
+            if (this.locks.get(key) === tail) {
+                this.locks.delete(key);
             }
         }
     }

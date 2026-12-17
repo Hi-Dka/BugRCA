@@ -63,5 +63,6 @@ export default defineConfig({
     poller: {
         enabled: true,
         intervalMs: 60_000,
+        // concurrency: 1, // 每轮后台轮询同时分析/校验的最大 Bug 并发数（默认 1，可改为 2 等正整数）
     },
 });

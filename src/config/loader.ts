@@ -6,6 +6,7 @@ import { type BugRcaConfig, type ResolvedBugRcaConfig } from './types';
 
 const DEFAULT_CONFIG_FILENAME = 'bugrca.config.ts';
 const DEFAULT_POLLER_INTERVAL_MS = 60_000;
+const DEFAULT_POLLER_CONCURRENCY = 1;
 
 /**
  * Error raised when locating, importing, or validating a `bugrca.config.ts` file fails.
@@ -45,6 +46,20 @@ function assertOptionalPositiveNumber(
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
         throw new ConfigError(`${fieldPath} must be a positive finite number`, configPath);
+    }
+    return value;
+}
+
+function assertOptionalPositiveInteger(
+    value: unknown,
+    fieldPath: string,
+    configPath?: string,
+): number | undefined {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+        throw new ConfigError(`${fieldPath} must be a positive integer`, configPath);
     }
     return value;
 }
@@ -91,14 +106,11 @@ export function validateBugRcaConfig(
         'zentao.password',
         configPath,
     );
-    const zentaoProductConcurrency = assertOptionalPositiveNumber(
+    const zentaoProductConcurrency = assertOptionalPositiveInteger(
         rawZenTao['productConcurrency'],
         'zentao.productConcurrency',
         configPath,
     );
-    if (zentaoProductConcurrency !== undefined && !Number.isInteger(zentaoProductConcurrency)) {
-        throw new ConfigError('zentao.productConcurrency must be a positive integer', configPath);
-    }
 
     const rawFeishu = raw['feishu'];
     if (!isRecord(rawFeishu)) {
@@ -207,6 +219,12 @@ export function validateBugRcaConfig(
     const pollerIntervalMs =
         assertOptionalPositiveNumber(rawPoller?.['intervalMs'], 'poller.intervalMs', configPath) ??
         DEFAULT_POLLER_INTERVAL_MS;
+    const pollerConcurrency =
+        assertOptionalPositiveInteger(
+            rawPoller?.['concurrency'],
+            'poller.concurrency',
+            configPath,
+        ) ?? DEFAULT_POLLER_CONCURRENCY;
 
     const feishuConfig: ResolvedBugRcaConfig['feishu'] = {
         ...(rawFeishu as unknown as BugRcaConfig['feishu']),
@@ -255,6 +273,7 @@ export function validateBugRcaConfig(
         poller: {
             enabled: pollerEnabled,
             intervalMs: pollerIntervalMs,
+            concurrency: pollerConcurrency,
         },
     };
 }

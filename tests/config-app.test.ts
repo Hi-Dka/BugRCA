@@ -500,3 +500,189 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs poller sync with configured concurrency', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-poller-concurrency-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        await mkdir(repoDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const defaultCfg = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
+                feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees-default'),
+                    workspaceFilePath: path.join(tmpRoot, 'default.code-workspace'),
+                },
+                agent: { provider: 'opencode' },
+            },
+            tmpRoot,
+        );
+        assert.equal(defaultCfg.poller.concurrency, 1);
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
+                        agent: { provider: 'opencode' },
+                        poller: { enabled: true, concurrency: 0 },
+                    },
+                    tmpRoot,
+                ),
+            /poller\.concurrency/,
+        );
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
+                        agent: { provider: 'opencode' },
+                        poller: { enabled: true, concurrency: 1.5 },
+                    },
+                    tmpRoot,
+                ),
+            /poller\.concurrency/,
+        );
+
+        const concurrentCfg = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
+                feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                },
+                agent: { provider: 'opencode' },
+                storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
+                poller: { enabled: true, intervalMs: 60_000, concurrency: 2 },
+            },
+            tmpRoot,
+        );
+        assert.equal(concurrentCfg.poller.concurrency, 2);
+
+        let promptInFlight = 0;
+        let maxPromptInFlight = 0;
+        let seenPrompts = 0;
+        let releaseFirstPair: (() => void) | undefined;
+        let firstPairTimer: ReturnType<typeof setTimeout> | undefined;
+        const firstPairGate = new Promise<void>((resolve) => {
+            releaseFirstPair = () => {
+                if (firstPairTimer !== undefined) {
+                    clearTimeout(firstPairTimer);
+                    firstPairTimer = undefined;
+                }
+                resolve();
+            };
+            firstPairTimer = setTimeout(resolve, 400);
+        });
+        const openedBugIds: number[] = [];
+
+        const app = createBugRcaApp(concurrentCfg, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () => [
+                    { id: toBugId(470001), title: 'Bug 1', status: 'active' },
+                    { id: toBugId(470002), title: 'Bug 2', status: 'active' },
+                    { id: toBugId(470003), title: 'Bug 3', status: 'active' },
+                ],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: `Bug ${bugId}`,
+                        status: 'active',
+                        steps: 'Steps',
+                        assignedTo: 'alice',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => ({
+                onMessage: () => () => undefined,
+                replyCard: async () => ({ messageId: 'reply-1' }),
+                createCard: () => new CardBuilder(),
+                start: async () => undefined,
+                stop: async () => undefined,
+            }),
+            agentClientFactory: (cwd): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: `acp-${path.basename(cwd)}`,
+                    prompt: async () => {
+                        seenPrompts += 1;
+                        const promptNum = seenPrompts;
+                        promptInFlight += 1;
+                        if (promptInFlight > maxPromptInFlight) {
+                            maxPromptInFlight = promptInFlight;
+                        }
+                        if (promptInFlight >= 2) {
+                            releaseFirstPair?.();
+                        }
+                        try {
+                            if (promptNum === 1) {
+                                await firstPairGate;
+                            } else {
+                                await new Promise((resolve) => setTimeout(resolve, 10));
+                            }
+                            openedBugIds.push(Number(path.basename(cwd).replace('bug-', '')));
+                            return {
+                                sessionId: `acp-${path.basename(cwd)}`,
+                                stopReason: 'end_turn',
+                                text: 'Done',
+                                thoughts: '',
+                                updates: [],
+                                response: { stopReason: 'end_turn' },
+                            };
+                        } finally {
+                            promptInFlight -= 1;
+                        }
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => ({
+                        sessionId,
+                        stopReason: 'end_turn',
+                        text: 'ok',
+                        thoughts: '',
+                        updates: [],
+                        response: { stopReason: 'end_turn' },
+                    }),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        const deadline = Date.now() + 2000;
+        while (openedBugIds.length < 3 && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        await app.stop();
+
+        assert.equal(maxPromptInFlight, 2);
+        assert.deepEqual(openedBugIds.sort((a, b) => a - b), [470001, 470002, 470003]);
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

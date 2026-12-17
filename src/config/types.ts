@@ -53,6 +53,8 @@ export interface SessionAppConfig {
 export interface PollerConfig {
     enabled?: boolean | undefined;
     intervalMs?: number | undefined;
+    /** Max concurrent bug analysis/verification runs per poller sync cycle (default: 1). */
+    concurrency?: number | undefined;
 }
 
 /**
@@ -80,5 +82,6 @@ export interface ResolvedBugRcaConfig {
     poller: {
         enabled: boolean;
         intervalMs: number;
+        concurrency: number;
     };
 }
