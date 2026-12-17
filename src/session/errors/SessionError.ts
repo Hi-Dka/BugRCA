@@ -6,6 +6,7 @@ import { ZenTaoError } from '../../zentao';
 export type SessionErrorKind =
     | 'validation'
     | 'state'
+    | 'aborted'
     | 'not_found'
     | 'storage'
     | 'git'
@@ -44,6 +45,10 @@ export class SessionError extends Error {
         return new SessionError(message, { kind: 'state', bugId });
     }
 
+    static aborted(message: string, bugId?: number, rawError?: unknown): SessionError {
+        return new SessionError(message, { kind: 'aborted', bugId, rawError });
+    }
+
     static notFound(message: string, bugId?: number): SessionError {
         return new SessionError(message, { kind: 'not_found', bugId });
     }
@@ -62,7 +67,7 @@ export class SessionError extends Error {
         } else if (err instanceof StorageError) {
             kind = 'storage';
         } else if (err instanceof GitError) {
-            kind = 'git';
+            kind = err.kind === 'aborted' ? 'aborted' : 'git';
         } else if (err instanceof WorkspaceError) {
             kind = 'workspace';
         } else if (err instanceof ZenTaoError) {

@@ -603,3 +603,305 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
         await rm(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('SessionManager handles skipIfZenTaoTerminal pre-check, forceOpenSession overrides, and promptSession on force', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-force-open-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const detailCalls = new Map<number, number>();
+        const zentaoStatuses = new Map<number, 'active' | 'resolved' | 'closed'>([
+            [59001, 'resolved'],
+            [59002, 'closed'],
+            [59003, 'active'],
+        ]);
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => {
+                detailCalls.set(bugId, (detailCalls.get(bugId) ?? 0) + 1);
+                const status = zentaoStatuses.get(bugId) ?? 'closed';
+                return {
+                    bug: {
+                        id: bugId,
+                        title: `Bug ${bugId}`,
+                        status,
+                        steps: 'steps',
+                        assignedTo: 'alice',
+                        files: {},
+                    },
+                    actions: [],
+                };
+            },
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        let promptCount = 0;
+        let releaseAnalyzing: (() => void) | undefined;
+        let startedAnalyzing!: () => void;
+        const analyzingStarted = new Promise<void>((resolve) => {
+            startedAnalyzing = resolve;
+        });
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: `acp-${promptCount + 1}`,
+                    prompt: async (input) => {
+                        promptCount += 1;
+                        const text = typeof input === 'string' ? input : JSON.stringify(input);
+                        if (text.includes('#59004')) {
+                            startedAnalyzing();
+                            await new Promise<void>((resolve) => {
+                                releaseAnalyzing = resolve;
+                            });
+                        }
+                        return makePromptResult(`acp-${promptCount}`, `Result ${promptCount}: ${text.slice(0, 20)}`);
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (input) => {
+                        promptCount += 1;
+                        return makePromptResult(sessionId, `Follow-up: ${String(input)}`);
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        // 1. Terminal ZenTao bugs (resolved/closed) are skipped without DB or worktree creation
+        const skipResolved = await manager.openSession(59001, {
+            source: 'feishu',
+            skipIfZenTaoTerminal: true,
+        });
+        assert.equal(skipResolved.action, 'skipped_terminal');
+        assert.equal(store.getSession(59001), undefined);
+        assert.equal(await resolveRef(repoDir, 'rca/bug-59001'), undefined);
+
+        const skipClosed = await manager.openSession(59002, {
+            source: 'feishu',
+            skipIfZenTaoTerminal: true,
+        });
+        assert.equal(skipClosed.action, 'skipped_terminal');
+        assert.equal(store.getSession(59002), undefined);
+
+        // 2. Active ZenTao bug with skipIfZenTaoTerminal queries getBugDetail only once
+        const openActive = await manager.openSession(59003, {
+            source: 'feishu',
+            skipIfZenTaoTerminal: true,
+        });
+        assert.equal(openActive.action, 'opened');
+        assert.equal(openActive.session.status, 'active');
+        assert.equal(detailCalls.get(59003), 1);
+
+        const promptsBeforePromote = promptCount;
+        // 3. forceOpenSession promotes active -> force in-place without re-running agent
+        const promoted = await manager.forceOpenSession(59003, { source: 'feishu' });
+        assert.equal(promoted.action, 'promoted');
+        assert.equal(promoted.session.status, 'force');
+        assert.equal(promoted.session.worktreePath, openActive.session.worktreePath);
+        assert.equal(promptCount, promptsBeforePromote);
+
+        // Idempotent second force call on already-force session
+        const alreadyForced = await manager.forceOpenSession(59003, { source: 'feishu' });
+        assert.equal(alreadyForced.action, 'reused');
+        assert.equal(alreadyForced.session.status, 'force');
+
+        // 4. promptSession works on force sessions and preserves force status
+        const followUp = await manager.promptSession(59003, 'Investigate deeper');
+        assert.equal(followUp.session.status, 'force');
+        assert.match(followUp.promptResult.text, /Investigate deeper/);
+
+        // 5. forceOpenSession opens cold terminal ZenTao bug (59002 is 'closed') directly into force
+        const forcedCold = await manager.forceOpenSession(59002, { source: 'feishu' });
+        assert.equal(forcedCold.action, 'opened');
+        assert.equal(forcedCold.session.status, 'force');
+        await access(forcedCold.session.worktreePath!);
+
+        // 6. forceOpenSession rejects immediately while another openSession is analyzing
+        zentaoStatuses.set(59004, 'active');
+        const analyzingPromise = manager.openSession(59004, { source: 'feishu' });
+        await analyzingStarted;
+
+        await assert.rejects(
+            () => manager.forceOpenSession(59004, { source: 'feishu' }),
+            (err: unknown) => err instanceof SessionError && err.kind === 'state',
+        );
+
+        releaseAnalyzing?.();
+        await analyzingPromise;
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('SessionManager.forceCloseSession aborts in-flight work and syncWithZenTao exempts force and force_closed', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-force-close-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        const bugStatuses = new Map<number, 'active' | 'resolved' | 'closed'>([
+            [59101, 'active'],
+            [59102, 'active'],
+            [59103, 'active'],
+        ]);
+        let pollerList: ZenTaoBugListItem[] = [];
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => pollerList,
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Bug ${bugId}`,
+                    status: bugStatuses.get(bugId) ?? 'active',
+                    steps: 'steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        let startedPrompt59101!: () => void;
+        const prompt59101Started = new Promise<void>((resolve) => {
+            startedPrompt59101 = resolve;
+        });
+
+        let startedPrompt59102!: () => void;
+        const prompt59102Started = new Promise<void>((resolve) => {
+            startedPrompt59102 = resolve;
+        });
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-new',
+                    prompt: async (input, opts) => {
+                        const text = typeof input === 'string' ? input : JSON.stringify(input);
+                        if (text.includes('#59101')) {
+                            startedPrompt59101();
+                            await new Promise<void>((_resolve, reject) => {
+                                opts?.signal?.addEventListener(
+                                    'abort',
+                                    () => reject(new Error('prompt aborted')),
+                                    { once: true },
+                                );
+                            });
+                        }
+                        return makePromptResult('acp-new', `Done: ${text.slice(0, 20)}`);
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (_input, opts) => {
+                        startedPrompt59102();
+                        await new Promise<void>((_resolve, reject) => {
+                            opts?.signal?.addEventListener(
+                                'abort',
+                                () => reject(new Error('follow-up aborted')),
+                                { once: true },
+                            );
+                        });
+                        return makePromptResult(sessionId, 'unreachable');
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        // 1. Interrupt in-flight initial analyzing via forceCloseSession -> force_closed + clean teardown
+        const open59101 = manager.openSession(59101, { source: 'feishu' });
+        const open59101Rejection = assert.rejects(
+            () => open59101,
+            (err: unknown) => err instanceof SessionError && err.kind === 'aborted',
+        );
+        await prompt59101Started;
+
+        const close59101 = await manager.forceCloseSession(59101);
+        assert.equal(close59101.closed, true);
+        assert.equal(close59101.abortedInFlight, true);
+        assert.equal(close59101.session?.status, 'force_closed');
+        await open59101Rejection;
+        assert.equal(await resolveRef(repoDir, 'rca/bug-59101'), undefined);
+
+        // 2. Interrupt in-flight promptSession via forceCloseSession
+        await manager.openSession(59102, { source: 'poller', trackAssigntome: true });
+        const prompt59102 = manager.promptSession(59102, 'Long turn');
+        const prompt59102Rejection = assert.rejects(
+            () => prompt59102,
+            (err: unknown) => err instanceof SessionError && err.kind === 'aborted',
+        );
+        await prompt59102Started;
+
+        const close59102 = await manager.forceCloseSession(59102);
+        assert.equal(close59102.closed, true);
+        assert.equal(close59102.abortedInFlight, true);
+        assert.equal(close59102.session?.status, 'force_closed');
+        await prompt59102Rejection;
+
+        // 3. Stale analyzing row (no in-memory controller) recovers cleanly via forceCloseSession
+        store.claimForOpen({
+            bugId: 59990,
+            title: 'Stale analyzing bug',
+            triggerSource: 'feishu',
+            trackAssigntome: false,
+            provider: 'opencode',
+            branchName: 'rca/bug-59990',
+            worktreePath: path.join(worktreeRootDir, 'bug-59990'),
+        });
+        const closeStale = await manager.forceCloseSession(59990);
+        assert.equal(closeStale.closed, true);
+        assert.equal(closeStale.session?.status, 'force_closed');
+
+        // 4. Unknown bug returns closed=false without DB write
+        const closeMissing = await manager.forceCloseSession(59999);
+        assert.equal(closeMissing.closed, false);
+        assert.equal(store.getSession(59999), undefined);
+
+        // 5. syncWithZenTao skips force_closed (even in assigntome) and never closes force (even if closed in ZenTao)
+        await manager.forceOpenSession(59103, { source: 'feishu' });
+        bugStatuses.set(59103, 'closed');
+        pollerList = [
+            { id: toBugId(59101), title: 'Bug 59101' },
+            { id: toBugId(59102), title: 'Bug 59102' },
+            { id: toBugId(59103), title: 'Bug 59103' },
+        ];
+
+        const syncRes = await manager.syncWithZenTao();
+        assert.deepEqual(syncRes.opened, []);
+        assert.deepEqual(syncRes.reopened, []);
+        assert.deepEqual(syncRes.closed, []);
+        assert.deepEqual(syncRes.skippedActive, [59103]);
+        assert.equal(store.getSession(59101)?.status, 'force_closed');
+        assert.equal(store.getSession(59102)?.status, 'force_closed');
+        assert.equal(store.getSession(59103)?.status, 'force');
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});

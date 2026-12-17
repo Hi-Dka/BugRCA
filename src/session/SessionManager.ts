@@ -11,11 +11,13 @@ import {
     removeWorktree,
     removeWorkspaceFolder,
 } from '../utils';
-import { type BugId, type ZenTaoBugListItem, toBugId } from '../zentao';
+import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem, toBugId } from '../zentao';
 import { prepareBugLogDirectory } from './bugLog';
 import { SessionError } from './errors/SessionError';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
+    type ActiveOpenSessionResult,
+    type CloseSessionOptions,
     type CloseSessionResult,
     type FallbackPromptContext,
     type InitialPromptContext,
@@ -127,185 +129,295 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
 export class SessionManager {
     private readonly config: ResolvedSessionConfig;
     private readonly bugLocks = new Map<number, Promise<void>>();
+    private readonly inFlightControllers = new Map<number, Set<AbortController>>();
 
     constructor(config: SessionConfig) {
         this.config = resolveSessionConfig(config);
     }
 
     /**
-     * Opens (or reopens when `closed`/`failed`) a single-bug analysis window.
-     * Enforces re-entry protection when the bug is already `analyzing` or `active`,
-     * provisions an isolated branch + worktree + VS Code workspace entry, downloads
-     * `BugLog/<bugId>/<Date-Time>/`, runs the initial agent prompt, transitions the
-     * record to `'active'`, and closes the agent subprocess while leaving the worktree intact.
+     * Opens (or reopens when `closed`/`failed`, or `force_closed` in force mode) a single-bug
+     * analysis window. Enforces re-entry guards, optional ZenTao terminal-status pre-checks,
+     * isolated branch + worktree + VS Code workspace provisioning, `BugLog/<bugId>/<Date-Time>/`,
+     * initial agent prompt execution, and subprocess shutdown while keeping the worktree active.
      */
+    openSession(
+        bugIdInput: BugId | number,
+        options?: Omit<OpenSessionOptions, 'skipIfZenTaoTerminal'> & {
+            skipIfZenTaoTerminal?: false | undefined;
+        },
+    ): Promise<ActiveOpenSessionResult>;
+    openSession(bugIdInput: BugId | number, options: OpenSessionOptions): Promise<OpenSessionResult>;
     async openSession(
         bugIdInput: BugId | number,
         options: OpenSessionOptions = {},
     ): Promise<OpenSessionResult> {
         const bugId = toBugId(bugIdInput, 'bugId');
+        const mode = options.mode ?? 'normal';
+        const isForceMode = mode === 'force';
 
-        return this.withBugLock(bugId, async () => {
-            const source = options.source ?? 'manual';
-            const trackAssigntome = options.trackAssigntome ?? source === 'poller';
-            const branchName = this.config.formatBranchName(bugId);
-            const worktreePath = path.resolve(
-                this.config.worktreeRootDir,
-                this.config.formatWorktreeDirName(bugId),
-            );
-
-            const claim = this.config.store.claimForOpen({
-                bugId,
-                title: `Bug #${bugId}`,
-                triggerSource: source,
-                trackAssigntome,
-                provider: this.config.agent.provider,
-                branchName,
-                worktreePath,
-                now: this.config.now().toISOString(),
-            });
-
-            if (!claim.claimed) {
-                log.debug(
-                    `Re-entry guard reused session for bug ${bugId} (status=${claim.session.status})`,
-                );
-                return { action: 'reused', session: claim.session };
-            }
-
-            let createdWorktreePath: string | undefined;
-            let addedWorkspacePath: string | undefined;
-            let client: SessionAgentClient | undefined;
-
-            try {
-                await mkdir(this.config.worktreeRootDir, { recursive: true });
-                await pruneWorktrees(this.config.repoPath).catch((pruneErr: unknown) => {
-                    log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
-                });
-
-                const startPoint = options.startPoint ?? this.config.startPoint;
-                const wtInfo = await addWorktree(this.config.repoPath, {
-                    path: worktreePath,
-                    branch: branchName,
-                    branchMode: 'reset',
-                    ...(startPoint !== undefined && { startPoint }),
-                    ...(options.signal !== undefined && { signal: options.signal }),
-                });
-                createdWorktreePath = wtInfo.path;
-
-                await addWorkspaceFolder(this.config.workspaceFilePath, {
-                    path: wtInfo.path,
-                    name: `Bug #${bugId}`,
-                });
-                addedWorkspacePath = wtInfo.path;
-
-                const detail = await this.config.zentao.getBugDetail(bugId);
-                const bugLog = await prepareBugLogDirectory({
-                    worktreePath: wtInfo.path,
+        if (isForceMode) {
+            const current = this.config.store.getSession(bugId);
+            if (current?.status === 'analyzing') {
+                throw SessionError.state(
+                    `Bug session ${bugId} is currently analyzing and cannot be force-opened`,
                     bugId,
-                    detail,
-                    zentao: this.config.zentao,
-                    now: this.config.now(),
-                    signal: options.signal,
-                });
+                );
+            }
+        }
 
-                this.config.store.updateProvisionedDetails(bugId, {
-                    title: detail.bug.title,
-                    zentaoStatus: detail.bug.status,
-                    ...(detail.bug.assignedTo !== undefined && {
-                        assignedTo: detail.bug.assignedTo,
-                    }),
-                    bugLogDir: bugLog.bugLogDir,
+        const { signal, unregister } = this.registerAbortController(bugId, options.signal);
+
+        try {
+            return await this.withBugLock(bugId, async () => {
+                this.throwIfAborted(signal, bugId);
+
+                const existing = this.config.store.getSession(bugId);
+                if (isForceMode) {
+                    if (existing?.status === 'analyzing') {
+                        throw SessionError.state(
+                            `Bug session ${bugId} is currently analyzing and cannot be force-opened`,
+                            bugId,
+                        );
+                    }
+                    if (existing?.status === 'active' || existing?.status === 'force') {
+                        const promoted = this.config.store.promoteToForce(
+                            bugId,
+                            this.config.now().toISOString(),
+                        );
+                        return {
+                            action: promoted.promoted ? 'promoted' : 'reused',
+                            session: promoted.session,
+                        };
+                    }
+                } else if (
+                    existing &&
+                    (existing.status === 'analyzing' ||
+                        existing.status === 'active' ||
+                        existing.status === 'force' ||
+                        existing.status === 'force_closed')
+                ) {
+                    log.debug(
+                        `Re-entry guard reused session for bug ${bugId} (status=${existing.status})`,
+                    );
+                    return { action: 'reused', session: existing };
+                }
+
+                let preFetchedDetail: ZenTaoBugDetailData | undefined;
+                if (!isForceMode && options.skipIfZenTaoTerminal) {
+                    preFetchedDetail = await this.config.zentao.getBugDetail(bugId);
+                    this.throwIfAborted(signal, bugId);
+
+                    if (
+                        preFetchedDetail.bug.status === 'closed' ||
+                        preFetchedDetail.bug.status === 'resolved'
+                    ) {
+                        log.debug(
+                            `Skipped terminal ZenTao bug ${bugId} (status=${preFetchedDetail.bug.status})`,
+                        );
+                        return {
+                            action: 'skipped_terminal',
+                            bugId,
+                            zentaoDetail: preFetchedDetail,
+                        };
+                    }
+                }
+
+                const source = options.source ?? 'manual';
+                const trackAssigntome = options.trackAssigntome ?? source === 'poller';
+                const branchName = this.config.formatBranchName(bugId);
+                const worktreePath = path.resolve(
+                    this.config.worktreeRootDir,
+                    this.config.formatWorktreeDirName(bugId),
+                );
+
+                const claim = this.config.store.claimForOpen({
+                    bugId,
+                    title: preFetchedDetail?.bug.title ?? `Bug #${bugId}`,
+                    triggerSource: source,
+                    trackAssigntome,
+                    provider: this.config.agent.provider,
+                    branchName,
+                    worktreePath,
+                    allowForceReopen: isForceMode,
                     now: this.config.now().toISOString(),
                 });
 
-                await addWorkspaceFolder(this.config.workspaceFilePath, {
-                    path: wtInfo.path,
-                    name: `Bug #${bugId}: ${detail.bug.title}`,
-                });
+                if (!claim.claimed) {
+                    log.debug(
+                        `Re-entry guard reused session for bug ${bugId} (status=${claim.session.status})`,
+                    );
+                    return { action: 'reused', session: claim.session };
+                }
 
-                client = this.config.createAgentClient(wtInfo.path);
-                await client.connect();
-                const acpSession = await client.newSession({ cwd: wtInfo.path });
+                let createdWorktreePath: string | undefined;
+                let addedWorkspacePath: string | undefined;
+                let client: SessionAgentClient | undefined;
 
-                const promptText =
-                    options.initialPrompt ??
-                    this.config.buildInitialPrompt({
+                try {
+                    this.throwIfAborted(signal, bugId);
+                    await mkdir(this.config.worktreeRootDir, { recursive: true });
+                    await pruneWorktrees(this.config.repoPath).catch((pruneErr: unknown) => {
+                        log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
+                    });
+
+                    this.throwIfAborted(signal, bugId);
+                    const startPoint = options.startPoint ?? this.config.startPoint;
+                    const wtInfo = await addWorktree(this.config.repoPath, {
+                        path: worktreePath,
+                        branch: branchName,
+                        branchMode: 'reset',
+                        ...(startPoint !== undefined && { startPoint }),
+                        signal,
+                    });
+                    createdWorktreePath = wtInfo.path;
+
+                    this.throwIfAborted(signal, bugId);
+                    await addWorkspaceFolder(this.config.workspaceFilePath, {
+                        path: wtInfo.path,
+                        name: `Bug #${bugId}`,
+                    });
+                    addedWorkspacePath = wtInfo.path;
+
+                    const detail =
+                        preFetchedDetail ?? (await this.config.zentao.getBugDetail(bugId));
+                    this.throwIfAborted(signal, bugId);
+
+                    const bugLog = await prepareBugLogDirectory({
+                        worktreePath: wtInfo.path,
                         bugId,
                         detail,
-                        worktreePath: wtInfo.path,
+                        zentao: this.config.zentao,
+                        now: this.config.now(),
+                        signal,
+                    });
+
+                    this.throwIfAborted(signal, bugId);
+                    this.config.store.updateProvisionedDetails(bugId, {
+                        title: detail.bug.title,
+                        zentaoStatus: detail.bug.status,
+                        ...(detail.bug.assignedTo !== undefined && {
+                            assignedTo: detail.bug.assignedTo,
+                        }),
                         bugLogDir: bugLog.bugLogDir,
-                        downloadedFiles: bugLog.downloadedFiles,
+                        now: this.config.now().toISOString(),
                     });
 
-                const promptResult = await acpSession.prompt(promptText, {
-                    ...(this.config.promptTimeoutMs !== undefined && {
-                        timeoutMs: this.config.promptTimeoutMs,
-                    }),
-                    ...(options.signal !== undefined && { signal: options.signal }),
-                });
-
-                const activeSession = this.config.store.markActive(bugId, {
-                    agentSessionId: acpSession.sessionId,
-                    summary: promptResult.text,
-                    now: this.config.now().toISOString(),
-                });
-
-                return {
-                    action: claim.isReopen ? 'reopened' : 'opened',
-                    session: activeSession,
-                    promptResult,
-                };
-            } catch (err) {
-                if (addedWorkspacePath !== undefined) {
-                    await removeWorkspaceFolder(
-                        this.config.workspaceFilePath,
-                        addedWorkspacePath,
-                    ).catch((wsErr: unknown) => {
-                        log.warn(
-                            `Rollback failed removing workspace entry for bug ${bugId}: ${String(wsErr)}`,
-                        );
+                    await addWorkspaceFolder(this.config.workspaceFilePath, {
+                        path: wtInfo.path,
+                        name: `Bug #${bugId}: ${detail.bug.title}`,
                     });
-                }
 
-                if (createdWorktreePath !== undefined) {
-                    await removeWorktree(this.config.repoPath, createdWorktreePath, {
-                        force: true,
-                    }).catch((wtErr: unknown) => {
-                        if (!(wtErr instanceof GitError && wtErr.kind === 'not_found')) {
+                    this.throwIfAborted(signal, bugId);
+                    client = this.config.createAgentClient(wtInfo.path);
+                    await client.connect();
+                    this.throwIfAborted(signal, bugId);
+                    const acpSession = await client.newSession({ cwd: wtInfo.path });
+
+                    const promptText =
+                        options.initialPrompt ??
+                        this.config.buildInitialPrompt({
+                            bugId,
+                            detail,
+                            worktreePath: wtInfo.path,
+                            bugLogDir: bugLog.bugLogDir,
+                            downloadedFiles: bugLog.downloadedFiles,
+                        });
+
+                    const promptResult = await acpSession.prompt(promptText, {
+                        ...(this.config.promptTimeoutMs !== undefined && {
+                            timeoutMs: this.config.promptTimeoutMs,
+                        }),
+                        signal,
+                    });
+
+                    this.throwIfAborted(signal, bugId);
+                    const activeSession = this.config.store.markActive(bugId, {
+                        agentSessionId: acpSession.sessionId,
+                        status: isForceMode ? 'force' : 'active',
+                        summary: promptResult.text,
+                        now: this.config.now().toISOString(),
+                    });
+
+                    return {
+                        action: claim.isReopen ? 'reopened' : 'opened',
+                        session: activeSession,
+                        promptResult,
+                    };
+                } catch (err) {
+                    if (addedWorkspacePath !== undefined) {
+                        await removeWorkspaceFolder(
+                            this.config.workspaceFilePath,
+                            addedWorkspacePath,
+                        ).catch((wsErr: unknown) => {
                             log.warn(
-                                `Rollback failed removing worktree for bug ${bugId}: ${String(wtErr)}`,
+                                `Rollback failed removing workspace entry for bug ${bugId}: ${String(wsErr)}`,
                             );
-                        }
-                    });
-                    await deleteBranch(this.config.repoPath, branchName, { force: true }).catch(
-                        () => undefined,
+                        });
+                    }
+
+                    if (createdWorktreePath !== undefined) {
+                        await removeWorktree(this.config.repoPath, createdWorktreePath, {
+                            force: true,
+                        }).catch((wtErr: unknown) => {
+                            if (!(wtErr instanceof GitError && wtErr.kind === 'not_found')) {
+                                log.warn(
+                                    `Rollback failed removing worktree for bug ${bugId}: ${String(wtErr)}`,
+                                );
+                            }
+                        });
+                        await deleteBranch(this.config.repoPath, branchName, { force: true }).catch(
+                            () => undefined,
+                        );
+                    }
+
+                    const normalized = this.normalizeRunError(
+                        err,
+                        signal,
+                        bugId,
+                        `Failed to open session for bug ${bugId}`,
                     );
-                }
 
-                const normalized = SessionError.fromError(err, {
-                    bugId,
-                    prefix: `Failed to open session for bug ${bugId}`,
-                });
-
-                this.config.store.markFailed(bugId, {
-                    errorMessage: normalized.message,
-                    clearWorkspacePaths: true,
-                    now: this.config.now().toISOString(),
-                });
-
-                throw normalized;
-            } finally {
-                if (client) {
-                    await client.close().catch((closeErr: unknown) => {
-                        log.warn(`Failed closing AgentClient for bug ${bugId}: ${String(closeErr)}`);
+                    this.config.store.markFailed(bugId, {
+                        errorMessage: normalized.message,
+                        clearWorkspacePaths: true,
+                        now: this.config.now().toISOString(),
                     });
+
+                    throw normalized;
+                } finally {
+                    if (client) {
+                        await client.close().catch((closeErr: unknown) => {
+                            log.warn(
+                                `Failed closing AgentClient for bug ${bugId}: ${String(closeErr)}`,
+                            );
+                        });
+                    }
                 }
-            }
+            });
+        } finally {
+            unregister();
+        }
+    }
+
+    /**
+     * Force-opens or promotes a bug session into `'force'` mode, rejecting `'analyzing'` bugs,
+     * promoting `'active'` in-place, and reopening `'closed' | 'force_closed' | 'failed'` or cold
+     * bugs regardless of ZenTao terminal status.
+     */
+    async forceOpenSession(
+        bugIdInput: BugId | number,
+        options: Omit<OpenSessionOptions, 'mode' | 'skipIfZenTaoTerminal'> = {},
+    ): Promise<ActiveOpenSessionResult> {
+        return this.openSession(bugIdInput, {
+            ...options,
+            mode: 'force',
+            skipIfZenTaoTerminal: false,
         });
     }
 
     /**
-     * Executes a follow-up prompt against an `'active'` bug session, serialized per `bugId`.
+     * Executes a follow-up prompt against an `'active'` or `'force'` bug session, serialized per `bugId`.
      * Spawns a fresh `AgentClient` so updated CLI binaries are picked up automatically,
      * resuming via `loadSession` when advertised or falling back to `newSession` with summary context.
      */
@@ -319,108 +431,136 @@ export class SessionManager {
             throw SessionError.validation('prompt must be a non-empty string', bugId);
         }
 
-        return this.withBugLock(bugId, async () => {
-            const session = this.config.store.getSession(bugId);
-            if (!session) {
-                throw SessionError.notFound(`Bug session ${bugId} does not exist`, bugId);
-            }
-            if (session.status !== 'active') {
-                throw SessionError.state(
-                    `Bug session ${bugId} is '${session.status}', expected 'active'`,
-                    bugId,
-                );
-            }
-            if (!session.worktreePath) {
-                throw SessionError.state(`Bug session ${bugId} has no active worktreePath`, bugId);
-            }
+        const { signal, unregister } = this.registerAbortController(bugId, options.signal);
 
-            const worktreePath = session.worktreePath;
-            const client = this.config.createAgentClient(worktreePath);
+        try {
+            return await this.withBugLock(bugId, async () => {
+                this.throwIfAborted(signal, bugId);
 
-            try {
-                await client.connect();
+                const session = this.config.store.getSession(bugId);
+                if (!session) {
+                    throw SessionError.notFound(`Bug session ${bugId} does not exist`, bugId);
+                }
+                if (session.status !== 'active' && session.status !== 'force') {
+                    throw SessionError.state(
+                        `Bug session ${bugId} is '${session.status}', expected 'active' or 'force'`,
+                        bugId,
+                    );
+                }
+                if (!session.worktreePath) {
+                    throw SessionError.state(
+                        `Bug session ${bugId} has no active worktreePath`,
+                        bugId,
+                    );
+                }
 
-                let acpSession: SessionAgentSession | undefined;
-                let resumedVia: 'loadSession' | 'newSessionFallback' = 'newSessionFallback';
+                const worktreePath = session.worktreePath;
+                const client = this.config.createAgentClient(worktreePath);
 
-                const canLoad =
-                    client.getCapabilities()?.loadSession === true &&
-                    session.agentSessionId !== undefined;
+                try {
+                    await client.connect();
+                    this.throwIfAborted(signal, bugId);
 
-                if (canLoad && session.agentSessionId !== undefined) {
-                    try {
-                        acpSession = await client.loadSession({
-                            sessionId: session.agentSessionId,
-                            cwd: worktreePath,
-                        });
-                        resumedVia = 'loadSession';
-                    } catch (loadErr) {
-                        log.warn(
-                            `loadSession failed for bug ${bugId} (${session.agentSessionId}), falling back to newSession: ${String(loadErr)}`,
-                        );
+                    let acpSession: SessionAgentSession | undefined;
+                    let resumedVia: 'loadSession' | 'newSessionFallback' = 'newSessionFallback';
+
+                    const canLoad =
+                        client.getCapabilities()?.loadSession === true &&
+                        session.agentSessionId !== undefined;
+
+                    if (canLoad && session.agentSessionId !== undefined) {
+                        try {
+                            acpSession = await client.loadSession({
+                                sessionId: session.agentSessionId,
+                                cwd: worktreePath,
+                            });
+                            resumedVia = 'loadSession';
+                        } catch (loadErr) {
+                            log.warn(
+                                `loadSession failed for bug ${bugId} (${session.agentSessionId}), falling back to newSession: ${String(loadErr)}`,
+                            );
+                        }
                     }
+
+                    this.throwIfAborted(signal, bugId);
+                    if (!acpSession) {
+                        acpSession = await client.newSession({ cwd: worktreePath });
+                        resumedVia = 'newSessionFallback';
+                    }
+
+                    const finalPrompt =
+                        resumedVia === 'loadSession'
+                            ? prompt
+                            : this.config.buildFallbackPrompt({ session, userPrompt: prompt });
+
+                    const timeoutMs = options.timeoutMs ?? this.config.promptTimeoutMs;
+                    const promptResult = await acpSession.prompt(finalPrompt, {
+                        ...(timeoutMs !== undefined && { timeoutMs }),
+                        signal,
+                    });
+
+                    this.throwIfAborted(signal, bugId);
+                    const nextSummary =
+                        promptResult.text.trim().length > 0 ? promptResult.text : session.summary;
+                    const updated = this.config.store.updateTurnResult(bugId, {
+                        agentSessionId: acpSession.sessionId,
+                        ...(nextSummary !== undefined && { summary: nextSummary }),
+                        now: this.config.now().toISOString(),
+                    });
+
+                    return {
+                        session: updated,
+                        promptResult,
+                        resumedVia,
+                    };
+                } catch (err) {
+                    throw this.normalizeRunError(
+                        err,
+                        signal,
+                        bugId,
+                        `Failed to prompt session for bug ${bugId}`,
+                    );
+                } finally {
+                    await client.close().catch((closeErr: unknown) => {
+                        log.warn(
+                            `Failed closing AgentClient for bug ${bugId}: ${String(closeErr)}`,
+                        );
+                    });
                 }
-
-                if (!acpSession) {
-                    acpSession = await client.newSession({ cwd: worktreePath });
-                    resumedVia = 'newSessionFallback';
-                }
-
-                const finalPrompt =
-                    resumedVia === 'loadSession'
-                        ? prompt
-                        : this.config.buildFallbackPrompt({ session, userPrompt: prompt });
-
-                const timeoutMs = options.timeoutMs ?? this.config.promptTimeoutMs;
-                const promptResult = await acpSession.prompt(finalPrompt, {
-                    ...(timeoutMs !== undefined && { timeoutMs }),
-                    ...(options.signal !== undefined && { signal: options.signal }),
-                });
-
-                const nextSummary =
-                    promptResult.text.trim().length > 0 ? promptResult.text : session.summary;
-                const updated = this.config.store.updateTurnResult(bugId, {
-                    agentSessionId: acpSession.sessionId,
-                    ...(nextSummary !== undefined && { summary: nextSummary }),
-                    now: this.config.now().toISOString(),
-                });
-
-                return {
-                    session: updated,
-                    promptResult,
-                    resumedVia,
-                };
-            } catch (err) {
-                throw SessionError.fromError(err, {
-                    bugId,
-                    prefix: `Failed to prompt session for bug ${bugId}`,
-                });
-            } finally {
-                await client.close().catch((closeErr: unknown) => {
-                    log.warn(`Failed closing AgentClient for bug ${bugId}: ${String(closeErr)}`);
-                });
-            }
-        });
+            });
+        } finally {
+            unregister();
+        }
     }
 
     /**
      * Tears down the VS Code workspace folder, Git worktree, and analysis branch for `bugId`
-     * and transitions the stored session to `'closed'`. Tolerates externally deleted worktrees
-     * or branches idempotently.
+     * and transitions the stored session to `'closed'` or `'force_closed'`.
+     * When `abortInFlight` is enabled, cancels any active `openSession`/`promptSession` for `bugId`
+     * before acquiring the lock.
      */
     async closeSession(
         bugIdInput: BugId | number,
-        metadata: { zentaoStatus?: string | undefined; assignedTo?: string | undefined } = {},
+        options: CloseSessionOptions = {},
     ): Promise<CloseSessionResult> {
         const bugId = toBugId(bugIdInput, 'bugId');
+        const targetStatus = options.mode ?? 'closed';
+        const abortedCount = options.abortInFlight ? this.abortInFlight(bugId) : 0;
 
         return this.withBugLock(bugId, async () => {
             const session = this.config.store.getSession(bugId);
             if (!session) {
+                if (abortedCount > 0) {
+                    return { closed: true, abortedInFlight: true };
+                }
                 return { closed: false };
             }
-            if (session.status === 'closed') {
-                return { closed: false, session };
+            if (session.status === targetStatus) {
+                return {
+                    closed: false,
+                    ...(abortedCount > 0 && { abortedInFlight: true }),
+                    session,
+                };
             }
 
             if (session.worktreePath !== undefined) {
@@ -456,15 +596,28 @@ export class SessionManager {
             }
 
             const closedSession = this.config.store.markClosed(bugId, {
-                ...(metadata.zentaoStatus !== undefined && { zentaoStatus: metadata.zentaoStatus }),
-                ...(metadata.assignedTo !== undefined && { assignedTo: metadata.assignedTo }),
+                status: targetStatus,
+                ...(options.zentaoStatus !== undefined && { zentaoStatus: options.zentaoStatus }),
+                ...(options.assignedTo !== undefined && { assignedTo: options.assignedTo }),
                 now: this.config.now().toISOString(),
             });
 
             return {
                 closed: true,
+                ...(abortedCount > 0 && { abortedInFlight: true }),
                 session: closedSession,
             };
+        });
+    }
+
+    /**
+     * Immediately interrupts any in-flight run for `bugId`, tears down remaining workspace/Git
+     * resources, and marks the session `'force_closed'` so background ZenTao sync ignores it.
+     */
+    async forceCloseSession(bugIdInput: BugId | number): Promise<CloseSessionResult> {
+        return this.closeSession(bugIdInput, {
+            mode: 'force_closed',
+            abortInFlight: true,
         });
     }
 
@@ -496,6 +649,12 @@ export class SessionManager {
         );
         const activeSessions = this.config.store.listActiveSessions();
         const activeIds = new Set(activeSessions.map((s) => s.bugId));
+        const forceIds = new Set(
+            this.config.store.listSessions({ status: 'force' }).map((s) => s.bugId),
+        );
+        const forceClosedIds = new Set(
+            this.config.store.listSessions({ status: 'force_closed' }).map((s) => s.bugId),
+        );
 
         const result: SyncResult = {
             opened: [],
@@ -511,8 +670,11 @@ export class SessionManager {
                 throw SessionError.state('ZenTao diff-sync aborted');
             }
 
-            if (analyzingIds.has(item.id) || activeIds.has(item.id)) {
+            if (analyzingIds.has(item.id) || activeIds.has(item.id) || forceIds.has(item.id)) {
                 result.skippedActive.push(item.id);
+                continue;
+            }
+            if (forceClosedIds.has(item.id)) {
                 continue;
             }
 
@@ -592,6 +754,75 @@ export class SessionManager {
         }
 
         return result;
+    }
+
+    private registerAbortController(
+        bugId: number,
+        externalSignal?: AbortSignal | undefined,
+    ): { signal: AbortSignal; unregister: () => void } {
+        const controller = new AbortController();
+        let set = this.inFlightControllers.get(bugId);
+        if (!set) {
+            set = new Set<AbortController>();
+            this.inFlightControllers.set(bugId, set);
+        }
+        set.add(controller);
+
+        const signal =
+            externalSignal !== undefined
+                ? AbortSignal.any([controller.signal, externalSignal])
+                : controller.signal;
+
+        return {
+            signal,
+            unregister: () => {
+                const registered = this.inFlightControllers.get(bugId);
+                if (!registered) {
+                    return;
+                }
+                registered.delete(controller);
+                if (registered.size === 0) {
+                    this.inFlightControllers.delete(bugId);
+                }
+            },
+        };
+    }
+
+    private abortInFlight(bugId: number): number {
+        const controllers = this.inFlightControllers.get(bugId);
+        if (!controllers || controllers.size === 0) {
+            return 0;
+        }
+        const snapshot = [...controllers];
+        for (const controller of snapshot) {
+            if (!controller.signal.aborted) {
+                controller.abort(
+                    SessionError.aborted(`Session operation aborted for bug ${bugId}`, bugId),
+                );
+            }
+        }
+        return snapshot.length;
+    }
+
+    private throwIfAborted(signal: AbortSignal, bugId: BugId): void {
+        if (signal.aborted) {
+            throw SessionError.aborted(`Session operation aborted for bug ${bugId}`, bugId);
+        }
+    }
+
+    private normalizeRunError(
+        err: unknown,
+        signal: AbortSignal,
+        bugId: BugId,
+        prefix: string,
+    ): SessionError {
+        if (err instanceof SessionError && err.kind === 'aborted') {
+            return err;
+        }
+        if (signal.aborted) {
+            return SessionError.aborted(`Session operation aborted for bug ${bugId}`, bugId, err);
+        }
+        return SessionError.fromError(err, { bugId, prefix });
     }
 
     private async withBugLock<T>(bugId: number, task: () => Promise<T>): Promise<T> {

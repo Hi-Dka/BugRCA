@@ -16,7 +16,14 @@ import {
     type SessionTriggerSource,
 } from '../types/SessionTypes';
 
-const SESSION_STATUSES = ['analyzing', 'active', 'closed', 'failed'] as const;
+const SESSION_STATUSES = [
+    'analyzing',
+    'active',
+    'force',
+    'closed',
+    'force_closed',
+    'failed',
+] as const;
 const TRIGGER_SOURCES = ['poller', 'feishu', 'manual'] as const;
 const AGENT_PROVIDERS = ['opencode', 'agy'] as const;
 
@@ -26,11 +33,11 @@ const parseTriggerSource = parseEnum(TRIGGER_SOURCES);
 const parseProvider = parseEnum(AGENT_PROVIDERS);
 const parseBugIdColumn = parseId(toBugId);
 
-const SCHEMA_SQL = `
+const BUG_SESSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS bug_sessions (
     bug_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('analyzing', 'active', 'closed', 'failed')),
+    status TEXT NOT NULL CHECK (status IN ('analyzing', 'active', 'force', 'closed', 'force_closed', 'failed')),
     trigger_source TEXT NOT NULL CHECK (trigger_source IN ('poller', 'feishu', 'manual')),
     track_assigntome INTEGER NOT NULL CHECK (track_assigntome IN (0, 1)),
     zentao_status TEXT,
@@ -48,6 +55,10 @@ CREATE TABLE IF NOT EXISTS bug_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bug_sessions_status ON bug_sessions (status);
+`;
+
+const SCHEMA_SQL = `
+${BUG_SESSIONS_TABLE_SQL}
 
 CREATE TABLE IF NOT EXISTS feishu_bindings (
     message_id TEXT PRIMARY KEY,
@@ -63,6 +74,26 @@ CREATE INDEX IF NOT EXISTS idx_feishu_bindings_root_id ON feishu_bindings (root_
 CREATE INDEX IF NOT EXISTS idx_feishu_bindings_thread_id ON feishu_bindings (thread_id);
 CREATE INDEX IF NOT EXISTS idx_feishu_bindings_bug_id ON feishu_bindings (bug_id);
 `;
+
+const BUG_SESSIONS_COLUMNS = [
+    'bug_id',
+    'title',
+    'status',
+    'trigger_source',
+    'track_assigntome',
+    'zentao_status',
+    'assigned_to',
+    'provider',
+    'agent_session_id',
+    'branch_name',
+    'worktree_path',
+    'bug_log_dir',
+    'summary',
+    'error_message',
+    'created_at',
+    'updated_at',
+    'closed_at',
+].join(', ');
 
 function parseBugSessionRow(raw: unknown, rowPath: string): BugSessionRecord {
     const row = asRecord(raw, rowPath);
@@ -146,12 +177,18 @@ export interface ClaimSessionInput {
     provider: AgentProvider;
     branchName: string;
     worktreePath: string;
+    allowForceReopen?: boolean | undefined;
     now?: string | undefined;
 }
 
 export type ClaimSessionResult =
     | { claimed: true; isReopen: boolean; session: BugSessionRecord }
     | { claimed: false; session: BugSessionRecord };
+
+export interface PromoteToForceResult {
+    promoted: boolean;
+    session: BugSessionRecord;
+}
 
 export interface UpdateProvisionedDetailsInput {
     title?: string | undefined;
@@ -163,6 +200,7 @@ export interface UpdateProvisionedDetailsInput {
 
 export interface MarkSessionActiveInput {
     agentSessionId: string;
+    status?: 'active' | 'force' | undefined;
     summary?: string | undefined;
     now?: string | undefined;
 }
@@ -180,6 +218,7 @@ export interface MarkSessionFailedInput {
 }
 
 export interface MarkSessionClosedInput {
+    status?: 'closed' | 'force_closed' | undefined;
     zentaoStatus?: string | undefined;
     assignedTo?: string | undefined;
     now?: string | undefined;
@@ -198,7 +237,53 @@ export interface FindFeishuBindingQuery {
 export class BugSessionStore extends StorageClient {
     constructor(config?: StorageConfig) {
         super(config);
+        this.migrateLegacyBugSessionsTableIfNeeded();
         this.exec(SCHEMA_SQL);
+    }
+
+    private migrateLegacyBugSessionsTableIfNeeded(): void {
+        const row = this.db
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bug_sessions'")
+            .get() as { sql?: unknown } | undefined;
+
+        if (!row || typeof row.sql !== 'string' || row.sql.includes("'force_closed'")) {
+            return;
+        }
+
+        // PRAGMA foreign_keys cannot be toggled inside a transaction; disable around the rebuild
+        // so dropping bug_sessions does not trigger ON DELETE CASCADE on feishu_bindings.
+        // Copying via a staging table avoids ALTER TABLE RENAME rewriting feishu_bindings FKs.
+        if (this.config.foreignKeys) {
+            this.exec('PRAGMA foreign_keys = OFF;');
+        }
+
+        try {
+            this.transaction(() => {
+                this.exec('DROP TABLE IF EXISTS bug_sessions_legacy;');
+                this.exec('CREATE TABLE bug_sessions_legacy AS SELECT * FROM bug_sessions;');
+                this.exec('DROP TABLE bug_sessions;');
+                this.exec(BUG_SESSIONS_TABLE_SQL);
+                this.exec(
+                    `INSERT INTO bug_sessions (${BUG_SESSIONS_COLUMNS})
+                     SELECT ${BUG_SESSIONS_COLUMNS} FROM bug_sessions_legacy;`,
+                );
+                this.exec('DROP TABLE bug_sessions_legacy;');
+            });
+        } finally {
+            if (this.config.foreignKeys) {
+                this.exec('PRAGMA foreign_keys = ON;');
+            }
+        }
+
+        if (this.config.foreignKeys) {
+            const violations = this.db.prepare('PRAGMA foreign_key_check').all();
+            if (violations.length > 0) {
+                throw new SessionError(
+                    `Foreign key check failed after bug_sessions migration: ${JSON.stringify(violations)}`,
+                    { kind: 'storage' },
+                );
+            }
+        }
     }
 
     /**
@@ -227,9 +312,10 @@ export class BugSessionStore extends StorageClient {
     }
 
     /**
-     * Atomically checks re-entry rules for `bugId` and transitions new, `'closed'`, or `'failed'`
-     * rows into `'analyzing'`. Returns `{ claimed: false, session }` when the bug is already
-     * `'analyzing'` or `'active'`.
+     * Atomically checks re-entry rules for `bugId` and transitions new, `'closed'`, `'failed'`,
+     * or (when `allowForceReopen` is `true`) `'force_closed'` rows into `'analyzing'`.
+     * Returns `{ claimed: false, session }` when the bug is already `'analyzing'`, `'active'`,
+     * `'force'`, or `'force_closed'` (unless `allowForceReopen` is enabled).
      */
     claimForOpen(input: ClaimSessionInput): ClaimSessionResult {
         const validBugId = toBugId(input.bugId, 'bugId');
@@ -243,8 +329,17 @@ export class BugSessionStore extends StorageClient {
                 bug_id: validBugId,
             });
 
-            if (existing && (existing.status === 'analyzing' || existing.status === 'active')) {
-                return { claimed: false, session: existing };
+            if (existing) {
+                const blockedByActive =
+                    existing.status === 'analyzing' ||
+                    existing.status === 'active' ||
+                    existing.status === 'force';
+                const blockedByForceClosed =
+                    existing.status === 'force_closed' && input.allowForceReopen !== true;
+
+                if (blockedByActive || blockedByForceClosed) {
+                    return { claimed: false, session: existing };
+                }
             }
 
             if (existing) {
@@ -347,17 +442,18 @@ export class BugSessionStore extends StorageClient {
     }
 
     /**
-     * Transitions a session to `'active'` after initial analysis completes and saves `agentSessionId`.
+     * Transitions a session to `'active'` or `'force'` after initial analysis completes and saves `agentSessionId`.
      */
     markActive(bugId: BugId | number, input: MarkSessionActiveInput): BugSessionRecord {
         const validBugId = toBugId(bugId, 'bugId');
         const agentSessionId = normalizeNonEmptyText(input.agentSessionId, 'agentSessionId');
+        const targetStatus = input.status ?? 'active';
         const now = input.now ?? new Date().toISOString();
 
         const affected = this.update(
             'bug_sessions',
             {
-                status: 'active',
+                status: targetStatus,
                 agent_session_id: agentSessionId,
                 summary: input.summary ?? null,
                 error_message: null,
@@ -369,6 +465,65 @@ export class BugSessionStore extends StorageClient {
             throw SessionError.notFound(`Bug session ${validBugId} not found`, validBugId);
         }
         return this.requireSession(validBugId);
+    }
+
+    /**
+     * Atomically promotes an `'active'` session in-place to `'force'`, preserving worktree and conversation context.
+     * Idempotent when already `'force'`; throws `SessionError.state` when `'analyzing'` or non-active.
+     */
+    promoteToForce(bugId: BugId | number, now?: string): PromoteToForceResult {
+        const validBugId = toBugId(bugId, 'bugId');
+        const timestamp = now ?? new Date().toISOString();
+
+        const outcome = this.transaction(() => {
+            const existing = this.queryOne('bug_sessions', parseBugSessionRow, {
+                bug_id: validBugId,
+            });
+            if (!existing) {
+                return { kind: 'not_found' as const };
+            }
+            if (existing.status === 'force') {
+                return { kind: 'already_forced' as const, session: existing };
+            }
+            if (existing.status !== 'active') {
+                return { kind: 'invalid_state' as const, status: existing.status };
+            }
+
+            this.update(
+                'bug_sessions',
+                {
+                    status: 'force',
+                    updated_at: timestamp,
+                },
+                { bug_id: validBugId },
+            );
+
+            const updated = this.queryOne('bug_sessions', parseBugSessionRow, {
+                bug_id: validBugId,
+            });
+            if (!updated) {
+                return { kind: 'not_found' as const };
+            }
+
+            return {
+                kind: 'promoted' as const,
+                session: updated,
+            };
+        });
+
+        if (outcome.kind === 'not_found') {
+            throw SessionError.notFound(`Bug session ${validBugId} not found`, validBugId);
+        }
+        if (outcome.kind === 'invalid_state') {
+            throw SessionError.state(
+                `Cannot promote bug session ${validBugId} from '${outcome.status}' to 'force'`,
+                validBugId,
+            );
+        }
+        if (outcome.kind === 'already_forced') {
+            return { promoted: false, session: outcome.session };
+        }
+        return { promoted: true, session: outcome.session };
     }
 
     /**
@@ -423,14 +578,15 @@ export class BugSessionStore extends StorageClient {
     }
 
     /**
-     * Marks a session as `'closed'` after teardown and clears active branch/worktree/log paths.
+     * Marks a session as `'closed'` or `'force_closed'` after teardown and clears active branch/worktree/log paths.
      */
     markClosed(bugId: BugId | number, input: MarkSessionClosedInput = {}): BugSessionRecord {
         const validBugId = toBugId(bugId, 'bugId');
+        const targetStatus = input.status ?? 'closed';
         const now = input.now ?? new Date().toISOString();
 
         const updates: Record<string, string | null> = {
-            status: 'closed',
+            status: targetStatus,
             branch_name: null,
             worktree_path: null,
             bug_log_dir: null,

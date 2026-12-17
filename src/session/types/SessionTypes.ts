@@ -20,7 +20,13 @@ import { type BugSessionStore } from '../store/BugSessionStore';
 /**
  * Lifecycle status of a single-bug session stored in `bug_sessions`.
  */
-export type BugSessionStatus = 'analyzing' | 'active' | 'closed' | 'failed';
+export type BugSessionStatus =
+    | 'analyzing'
+    | 'active'
+    | 'force'
+    | 'closed'
+    | 'force_closed'
+    | 'failed';
 
 /**
  * Origin that triggered opening or reopening a bug session.
@@ -164,10 +170,17 @@ export interface SessionConfig {
 }
 
 /**
+ * Execution mode when opening a bug session via `SessionManager.openSession`.
+ */
+export type OpenSessionMode = 'normal' | 'force';
+
+/**
  * Options for opening or ensuring a single-bug session via `SessionManager.openSession`.
  */
 export interface OpenSessionOptions {
     source?: SessionTriggerSource | undefined;
+    mode?: OpenSessionMode | undefined;
+    skipIfZenTaoTerminal?: boolean | undefined;
     trackAssigntome?: boolean | undefined;
     startPoint?: string | undefined;
     initialPrompt?: string | undefined;
@@ -175,13 +188,30 @@ export interface OpenSessionOptions {
 }
 
 /**
+ * Outcome returned by `SessionManager.openSession` when a session record was claimed,
+ * promoted, or reused.
+ */
+export type ActiveOpenSessionResult =
+    | {
+          action: 'opened' | 'reopened' | 'promoted';
+          session: BugSessionRecord;
+          promptResult?: PromptResult;
+      }
+    | {
+          action: 'reused';
+          session: BugSessionRecord;
+      };
+
+/**
  * Outcome returned by `SessionManager.openSession`.
  */
-export interface OpenSessionResult {
-    action: 'opened' | 'reopened' | 'reused';
-    session: BugSessionRecord;
-    promptResult?: PromptResult;
-}
+export type OpenSessionResult =
+    | ActiveOpenSessionResult
+    | {
+          action: 'skipped_terminal';
+          bugId: BugId;
+          zentaoDetail: ZenTaoBugDetailData;
+      };
 
 /**
  * Options for sending a follow-up prompt via `SessionManager.promptSession`.
@@ -201,10 +231,21 @@ export interface PromptSessionResult {
 }
 
 /**
- * Outcome returned by `SessionManager.closeSession`.
+ * Options for closing a bug session via `SessionManager.closeSession`.
+ */
+export interface CloseSessionOptions {
+    mode?: 'closed' | 'force_closed' | undefined;
+    abortInFlight?: boolean | undefined;
+    zentaoStatus?: string | undefined;
+    assignedTo?: string | undefined;
+}
+
+/**
+ * Outcome returned by `SessionManager.closeSession` or `SessionManager.forceCloseSession`.
  */
 export interface CloseSessionResult {
     closed: boolean;
+    abortedInFlight?: boolean;
     session?: BugSessionRecord;
 }
 

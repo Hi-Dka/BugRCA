@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { BugSessionStore, SessionError } from '../src/session';
 
 test('BugSessionStore claims new bugs, guards analyzing/active re-entry, and allows reopening closed/failed bugs', () => {
@@ -184,5 +188,179 @@ test('BugSessionStore persists and queries feishu_bindings by messageId, rootId,
         assert.equal(store.listFeishuBindingsByBugId(45999).length, 2);
     } finally {
         store.close();
+    }
+});
+
+test('BugSessionStore handles force/force_closed transitions and allowForceReopen guards', () => {
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        store.claimForOpen({
+            bugId: 59888,
+            title: 'Force lifecycle bug',
+            triggerSource: 'feishu',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-59888',
+            worktreePath: '/tmp/wt/bug-59888',
+        });
+
+        // Cannot promote while analyzing
+        assert.throws(
+            () => store.promoteToForce(59888),
+            (err: unknown) => err instanceof SessionError && err.kind === 'state',
+        );
+
+        store.markActive(59888, {
+            agentSessionId: 'acp-59888',
+            summary: 'Initial summary',
+            now: '2026-12-17T05:00:00.000Z',
+        });
+
+        // Promote active -> force (idempotent on second call)
+        const promoted = store.promoteToForce(59888, '2026-12-17T05:01:00.000Z');
+        assert.equal(promoted.promoted, true);
+        assert.equal(promoted.session.status, 'force');
+        assert.equal(store.listActiveSessions().length, 0);
+
+        const promotedAgain = store.promoteToForce(59888, '2026-12-17T05:02:00.000Z');
+        assert.equal(promotedAgain.promoted, false);
+        assert.equal(promotedAgain.session.status, 'force');
+
+        // Re-entry guard blocks claiming while status is force
+        const claimWhileForce = store.claimForOpen({
+            bugId: 59888,
+            title: 'Force lifecycle bug',
+            triggerSource: 'poller',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-59888',
+            worktreePath: '/tmp/wt/bug-59888',
+            allowForceReopen: true,
+        });
+        assert.equal(claimWhileForce.claimed, false);
+        assert.equal(claimWhileForce.session.status, 'force');
+
+        // Mark force_closed
+        const forceClosed = store.markClosed(59888, {
+            status: 'force_closed',
+            now: '2026-12-17T05:05:00.000Z',
+        });
+        assert.equal(forceClosed.status, 'force_closed');
+        assert.equal(forceClosed.closedAt, '2026-12-17T05:05:00.000Z');
+
+        // Normal claimForOpen cannot reopen force_closed
+        const normalClaim = store.claimForOpen({
+            bugId: 59888,
+            title: 'Force lifecycle bug',
+            triggerSource: 'poller',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-59888',
+            worktreePath: '/tmp/wt/bug-59888',
+        });
+        assert.equal(normalClaim.claimed, false);
+        assert.equal(normalClaim.session.status, 'force_closed');
+
+        // allowForceReopen claims force_closed and can mark directly as force
+        const forceClaim = store.claimForOpen({
+            bugId: 59888,
+            title: 'Force lifecycle bug (reopened)',
+            triggerSource: 'feishu',
+            trackAssigntome: false,
+            provider: 'opencode',
+            branchName: 'rca/bug-59888',
+            worktreePath: '/tmp/wt/bug-59888',
+            allowForceReopen: true,
+        });
+        assert.equal(forceClaim.claimed, true);
+        if (!forceClaim.claimed) throw new Error('expected force claim');
+        assert.equal(forceClaim.isReopen, true);
+
+        const forced = store.markActive(59888, {
+            agentSessionId: 'acp-59888-v2',
+            status: 'force',
+            summary: 'Forced summary',
+        });
+        assert.equal(forced.status, 'force');
+        assert.equal(forced.agentSessionId, 'acp-59888-v2');
+    } finally {
+        store.close();
+    }
+});
+
+test('BugSessionStore migrates legacy 4-state bug_sessions CHECK constraint without dropping feishu_bindings', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'bugrca-migrate-'));
+    const dbPath = path.join(tmpDir, 'legacy.sqlite');
+    try {
+        const legacyDb = new DatabaseSync(dbPath);
+        legacyDb.exec(`
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE bug_sessions (
+                bug_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('analyzing', 'active', 'closed', 'failed')),
+                trigger_source TEXT NOT NULL CHECK (trigger_source IN ('poller', 'feishu', 'manual')),
+                track_assigntome INTEGER NOT NULL CHECK (track_assigntome IN (0, 1)),
+                zentao_status TEXT,
+                assigned_to TEXT,
+                provider TEXT NOT NULL CHECK (provider IN ('opencode', 'agy')),
+                agent_session_id TEXT,
+                branch_name TEXT,
+                worktree_path TEXT,
+                bug_log_dir TEXT,
+                summary TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                closed_at TEXT
+            );
+            CREATE INDEX idx_bug_sessions_status ON bug_sessions (status);
+            CREATE TABLE feishu_bindings (
+                message_id TEXT PRIMARY KEY,
+                root_id TEXT,
+                thread_id TEXT,
+                chat_id TEXT NOT NULL,
+                chat_type TEXT NOT NULL,
+                bug_id INTEGER NOT NULL REFERENCES bug_sessions(bug_id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO bug_sessions (
+                bug_id, title, status, trigger_source, track_assigntome, provider,
+                agent_session_id, branch_name, worktree_path, created_at, updated_at
+            ) VALUES (
+                50001, 'Legacy bug', 'active', 'feishu', 0, 'opencode',
+                'acp-legacy', 'rca/bug-50001', '/tmp/wt/bug-50001',
+                '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z'
+            );
+            INSERT INTO feishu_bindings (
+                message_id, root_id, thread_id, chat_id, chat_type, bug_id, created_at
+            ) VALUES (
+                'om_legacy_1', 'om_legacy_1', 'omt_legacy_1', 'oc_1', 'p2p', 50001,
+                '2026-12-16T00:01:00.000Z'
+            );
+        `);
+        legacyDb.close();
+
+        const store = new BugSessionStore({ dbPath });
+        try {
+            const migrated = store.getSession(50001);
+            assert.equal(migrated?.title, 'Legacy bug');
+            assert.equal(migrated?.status, 'active');
+
+            // FK-referenced feishu_bindings must remain intact after table rebuild
+            const bindings = store.listFeishuBindingsByBugId(50001);
+            assert.equal(bindings.length, 1);
+            assert.equal(bindings[0]?.messageId, 'om_legacy_1');
+
+            // Migrated table accepts force and force_closed
+            const promoted = store.promoteToForce(50001);
+            assert.equal(promoted.session.status, 'force');
+            const forceClosed = store.markClosed(50001, { status: 'force_closed' });
+            assert.equal(forceClosed.status, 'force_closed');
+        } finally {
+            store.close();
+        }
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true });
     }
 });
