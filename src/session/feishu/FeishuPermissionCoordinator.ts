@@ -15,6 +15,7 @@ import {
 } from '../../notification';
 import { isRecord, logger } from '../../utils';
 import { type BugId } from '../../zentao';
+import { SessionError } from '../errors/SessionError';
 import {
     type BugSessionRecord,
     type CreateFeishuBindingInput,
@@ -25,12 +26,11 @@ import { formatBugCardHeaderTitle } from './cardFormatter';
 
 const log = logger.tag('FeishuPermission');
 
-const DEFAULT_APPROVAL_TIMEOUT_MS = 180_000;
 const MAX_INPUT_PREVIEW_CHARS = 1500;
 const PERMISSION_ACTION_KIND = 'bugrca_permission';
 
 type InteractiveApprovalDecision = 'allow_once' | 'allow_always' | 'reject_once';
-type ResolutionReason = InteractiveApprovalDecision | 'timeout' | 'aborted';
+type ResolutionReason = InteractiveApprovalDecision | 'timeout' | 'turn_timeout' | 'aborted';
 
 export interface FeishuPermissionNotificationAdapter {
     replyCard(
@@ -67,7 +67,7 @@ export interface FeishuPermissionCoordinatorConfig {
     defaultChatId?: string | undefined;
     allowedUserIds?: readonly string[] | undefined;
     allowedOpenIds?: readonly string[] | undefined;
-    approvalTimeoutMs?: number | undefined;
+    approvalTimeoutMs: number;
     fallbackDecision?: PermissionDecision | undefined;
 }
 
@@ -84,7 +84,7 @@ interface PendingApprovalEntry {
     requestId: string;
     snapshot: CardRenderSnapshot;
     sentMessageId: string;
-    terminalPatchReason?: 'timeout' | 'aborted' | undefined;
+    terminalPatchReason?: 'timeout' | 'turn_timeout' | 'aborted' | undefined;
     settle: (decision: PermissionDecision, reason: ResolutionReason) => void;
 }
 
@@ -180,6 +180,10 @@ function formatTimeoutLabel(ms: number): string {
     return `${Math.max(1, Math.ceil(ms / 1000))} 秒`;
 }
 
+function isTurnTimeoutAbortReason(reason: unknown): boolean {
+    return typeof reason === 'object' && reason !== null && (reason as { kind?: unknown }).kind === 'timeout';
+}
+
 function isInteractiveDecision(value: unknown): value is InteractiveApprovalDecision {
     return value === 'allow_once' || value === 'allow_always' || value === 'reject_once';
 }
@@ -229,6 +233,15 @@ function resolutionMeta(reason: ResolutionReason): {
                 toastType: 'info',
                 toastContent: '审批超时已自动拒绝',
             };
+        case 'turn_timeout':
+            return {
+                color: 'grey',
+                tagText: '已超时',
+                tagColor: 'neutral',
+                statusLine: '⏰ **审批结果：本轮分析已超时，审批已自动取消**',
+                toastType: 'info',
+                toastContent: '本轮分析已超时',
+            };
         case 'aborted':
             return {
                 color: 'grey',
@@ -256,9 +269,13 @@ export class FeishuPermissionCoordinator {
     private unsubscribe: (() => void) | undefined;
 
     constructor(private readonly config: FeishuPermissionCoordinatorConfig) {
-        const timeoutMs = config.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
-        this.approvalTimeoutMs =
-            Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS;
+        const timeoutMs = config.approvalTimeoutMs;
+        if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw SessionError.validation(
+                'approvalTimeoutMs must be explicitly configured as a positive finite number',
+            );
+        }
+        this.approvalTimeoutMs = timeoutMs;
         this.fallbackDecision = config.fallbackDecision ?? 'reject_once';
         this.allowedUserIds = new Set(
             (config.allowedUserIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
@@ -335,7 +352,10 @@ export class FeishuPermissionCoordinator {
                 let timer: ReturnType<typeof setTimeout> | undefined;
 
                 const onAbort = (): void => {
-                    entry.settle('cancel', 'aborted');
+                    const reason = isTurnTimeoutAbortReason(turnContext.signal?.reason)
+                        ? 'turn_timeout'
+                        : 'aborted';
+                    entry.settle('cancel', reason);
                 };
 
                 const entry: PendingApprovalEntry = {
@@ -354,7 +374,7 @@ export class FeishuPermissionCoordinator {
                         }
                         turnContext.signal?.removeEventListener('abort', onAbort);
 
-                        if (reason === 'timeout' || reason === 'aborted') {
+                        if (reason === 'timeout' || reason === 'turn_timeout' || reason === 'aborted') {
                             if (entry.sentMessageId.trim().length > 0) {
                                 this.patchTerminalCard(entry.sentMessageId, snapshot, reason);
                             } else {
@@ -533,7 +553,7 @@ export class FeishuPermissionCoordinator {
     private patchTerminalCard(
         messageId: string,
         snapshot: CardRenderSnapshot,
-        reason: 'timeout' | 'aborted',
+        reason: 'timeout' | 'turn_timeout' | 'aborted',
     ): void {
         if (!messageId.trim() || !this.config.notification.patchCard) {
             return;

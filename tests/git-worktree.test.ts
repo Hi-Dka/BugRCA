@@ -15,6 +15,7 @@ import {
     getRepoRoot,
     getStatus,
     isGitRepo,
+    listRemotes,
     listWorktrees,
     pruneWorktrees,
     removeWorktree,
@@ -406,6 +407,38 @@ test('removeWorktree preserves branch, supports force on dirty worktrees, pruneW
 
         await deleteBranch(repoDir, 'rca/bug-dirty');
         assert.equal(await resolveRef(repoDir, 'rca/bug-dirty'), undefined);
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('listRemotes lists configured remote names and targeted branch fetch updates origin/main', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-git-remotes-'));
+    try {
+        const bareOrigin = path.join(tmpRoot, 'origin.git');
+        await mkdir(bareOrigin, { recursive: true });
+        await execGit(['init', '--bare', '-b', 'main'], { cwd: bareOrigin });
+
+        const seeder = await initTempRepo(tmpRoot, 'seeder');
+        assert.deepEqual(await listRemotes(seeder), []);
+
+        await execGit(['remote', 'add', 'origin', bareOrigin], { cwd: seeder });
+        await execGit(['push', '-u', 'origin', 'main'], { cwd: seeder });
+        assert.deepEqual(await listRemotes(seeder), ['origin']);
+
+        const foreground = path.join(tmpRoot, 'foreground');
+        await execGit(['clone', bareOrigin, foreground], { cwd: tmpRoot });
+        assert.deepEqual(await listRemotes(foreground), ['origin']);
+
+        await writeFile(path.join(seeder, 'latest.txt'), 'upstream-v2\n', 'utf8');
+        await execGit(['add', 'latest.txt'], { cwd: seeder });
+        await execGit(['commit', '-m', 'upstream v2'], { cwd: seeder });
+        await execGit(['push', 'origin', 'main'], { cwd: seeder });
+        const v2Sha = await getHeadCommit(seeder);
+
+        assert.notEqual(await resolveRef(foreground, 'origin/main'), v2Sha);
+        await fetch(foreground, { remote: 'origin', refspecs: ['main'] });
+        assert.equal(await resolveRef(foreground, 'origin/main'), v2Sha);
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

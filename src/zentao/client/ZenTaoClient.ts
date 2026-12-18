@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
-import { logger } from '../../utils/logger';
+import { isRecord, logger, ParseError } from '../../utils';
 import { ZenTaoError } from '../errors/ZenTaoError';
 import { HttpClient } from './HttpClient';
 import { AuthApi } from '../modules/AuthApi';
@@ -217,6 +217,91 @@ function validatePositiveInt(value: number, fieldName: string): number {
     return value;
 }
 
+const AUTH_EXPIRED_MESSAGE_REGEX =
+    /unauthoriz|not logged in|login required|session expired|token.*(?:invalid|expired)|please login|请.*登录|未登录|登录.*过期|登录.*失效|会话.*过期|授权.*失败/i;
+
+const HTML_OR_LOGIN_REDIRECT_REGEX =
+    /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<form\b|<script\b|<!--)/i;
+
+const LOGIN_MARKER_REGEX =
+    /(?:\/user[-_/]login\b|\/users\/login\b|m=user&f=login|name=["']account["']|zentaosid)/i;
+
+function looksLikeLoginOrHtmlPayload(text: string): boolean {
+    const sample = text.slice(0, MaxErrorDiagnosticBytes);
+    return HTML_OR_LOGIN_REDIRECT_REGEX.test(sample) || LOGIN_MARKER_REGEX.test(sample);
+}
+
+function isAuthExpiredError(error: unknown): boolean {
+    if (error instanceof ParseError) {
+        return (
+            error.path === 'response' &&
+            typeof error.received === 'string' &&
+            looksLikeLoginOrHtmlPayload(error.received)
+        );
+    }
+
+    if (!(error instanceof ZenTaoError)) {
+        return false;
+    }
+
+    if (error.code === 401 || error.code === 403) {
+        return true;
+    }
+
+    if (typeof error.response === 'string') {
+        return (
+            error.message.includes('text/html') ||
+            error.message.includes('application/xhtml+xml') ||
+            looksLikeLoginOrHtmlPayload(error.response)
+        );
+    }
+
+    if (isRecord(error.response)) {
+        const respCode = error.response['code'] ?? error.response['status'];
+        if (respCode === 401 || respCode === 403) {
+            return true;
+        }
+        const candidates = [
+            error.response['message'],
+            error.response['error'],
+            error.response['reason'],
+            error.message,
+        ];
+        for (const candidate of candidates) {
+            if (typeof candidate === 'string' && AUTH_EXPIRED_MESSAGE_REGEX.test(candidate)) {
+                return true;
+            }
+        }
+    }
+
+    return AUTH_EXPIRED_MESSAGE_REGEX.test(error.message);
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+        return promise;
+    }
+    if (signal.aborted) {
+        throw new ZenTaoError('Request aborted');
+    }
+    return await new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+            reject(new ZenTaoError('Request aborted'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            (val) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+            },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
 function isRetryableZenTaoError(error: unknown, signal?: AbortSignal): boolean {
     if (signal?.aborted) {
         return false;
@@ -225,6 +310,9 @@ function isRetryableZenTaoError(error: unknown, signal?: AbortSignal): boolean {
         return false;
     }
     if (error.message === 'Request aborted') {
+        return false;
+    }
+    if (isAuthExpiredError(error)) {
         return false;
     }
     if (error.code === undefined) {
@@ -314,6 +402,9 @@ async function mapWithConcurrency<T, R>(
 
 export class ZenTaoClient {
     private token: string | undefined = undefined;
+    private tokenVersion = 0;
+    private credentials: { account: string; password: string } | undefined = undefined;
+    private reloginPromise: Promise<void> | undefined = undefined;
 
     private readonly siteBaseUrl: URL;
     private readonly productConcurrency: number;
@@ -344,19 +435,24 @@ export class ZenTaoClient {
     }
 
     async login(account: string, password: string): Promise<void> {
+        this.credentials = { account, password };
         const response = await this.authApi.login(account, password);
         this.token = response;
+        this.tokenVersion += 1;
     }
 
     async getProducts(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoProduct[]> {
-        return this.productApi.getProducts(options);
+        return this.runWithAuthRetry(() => this.productApi.getProducts(options), options?.signal);
     }
 
     async getBugsByProductId(
         productId: ProductId,
         options?: { signal?: AbortSignal | undefined },
     ): Promise<ZenTaoBugListItem[]> {
-        return this.bugApi.getBugsByProductId(productId, options);
+        return this.runWithAuthRetry(
+            () => this.bugApi.getBugsByProductId(productId, options),
+            options?.signal,
+        );
     }
 
     async getAllBugs(options?: GetAllBugsOptions): Promise<ZenTaoBugListItem[]> {
@@ -389,7 +485,7 @@ export class ZenTaoClient {
             (product) =>
                 runWithTransientRetry(
                     () =>
-                        this.bugApi.getBugsByProductId(
+                        this.getBugsByProductId(
                             product.id,
                             signal !== undefined ? { signal } : undefined,
                         ),
@@ -402,11 +498,28 @@ export class ZenTaoClient {
         return bugLists.flat();
     }
 
-    async getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData> {
-        return this.bugApi.getBugDetail(bugId);
+    async getBugDetail(
+        bugId: BugId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugDetailData> {
+        return this.runWithAuthRetry(
+            () => this.bugApi.getBugDetail(bugId, options),
+            options?.signal,
+        );
     }
 
     async downloadFile(
+        url: string,
+        destPath: string,
+        options?: DownloadFileOptions,
+    ): Promise<DownloadFileResult> {
+        return this.runWithAuthRetry(
+            () => this.downloadFileOnce(url, destPath, options),
+            options?.signal,
+        );
+    }
+
+    private async downloadFileOnce(
         url: string,
         destPath: string,
         options?: DownloadFileOptions,
@@ -467,6 +580,54 @@ export class ZenTaoClient {
             throw mapError(error);
         } finally {
             release();
+        }
+    }
+
+    private async ensureFreshSession(
+        staleTokenVersion: number,
+        signal?: AbortSignal,
+    ): Promise<boolean> {
+        if (!this.credentials) {
+            return false;
+        }
+        if (this.tokenVersion !== staleTokenVersion) {
+            return true;
+        }
+        if (!this.reloginPromise) {
+            const { account, password } = this.credentials;
+            const relogin = (async () => {
+                try {
+                    const nextToken = await this.authApi.login(account, password);
+                    this.token = nextToken;
+                    this.tokenVersion += 1;
+                    log.info('ZenTao session expired; auto-relogin succeeded');
+                } finally {
+                    this.reloginPromise = undefined;
+                }
+            })();
+            relogin.catch(() => undefined);
+            this.reloginPromise = relogin;
+        }
+        await raceWithAbort(this.reloginPromise, signal);
+        return true;
+    }
+
+    private async runWithAuthRetry<T>(
+        operation: () => Promise<T>,
+        signal?: AbortSignal,
+    ): Promise<T> {
+        const tokenVersionBeforeCall = this.tokenVersion;
+        try {
+            return await operation();
+        } catch (error) {
+            if (signal?.aborted || !this.credentials || !isAuthExpiredError(error)) {
+                throw error;
+            }
+            const refreshed = await this.ensureFreshSession(tokenVersionBeforeCall, signal);
+            if (!refreshed) {
+                throw error;
+            }
+            return await operation();
         }
     }
 }

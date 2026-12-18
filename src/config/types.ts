@@ -19,7 +19,7 @@ export interface ZenTaoAppConfig {
 export interface FeishuPermissionApprovalConfig {
     /** Whether non-whitelisted tool permission requests ask the user via Feishu cards (default: true). */
     enabled?: boolean | undefined;
-    /** Timeout in milliseconds before an unanswered approval card fails closed (default: 180000). */
+    /** Explicit timeout in milliseconds before an unanswered approval card fails closed (required unless `enabled` is `false`). */
     timeoutMs?: number | undefined;
 }
 
@@ -43,7 +43,7 @@ export interface SessionAppConfig {
     worktreeRootDir: string;
     workspaceFilePath: string;
     startPoint?: string | undefined;
-    promptTimeoutMs?: number | undefined;
+    promptTimeoutMs: number;
     formatBranchName?: SessionConfig['formatBranchName'];
     formatWorktreeDirName?: SessionConfig['formatWorktreeDirName'];
     buildInitialPrompt?: SessionConfig['buildInitialPrompt'];

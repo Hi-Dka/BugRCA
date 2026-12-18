@@ -560,7 +560,8 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -858,7 +859,8 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -890,17 +892,20 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             }),
         });
 
-        let failCompletionCardFor59102 = true;
+        let remaining59102CardFailures = 2;
         const backgroundErrors: unknown[] = [];
         const notification = new FakeNotificationAdapter();
         const origReplyCard = notification.replyCard.bind(notification);
         notification.replyCard = async (messageId, card) => {
-            if (messageId === 'm_59102_ana' && failCompletionCardFor59102) {
+            if (
+                (messageId === 'm_59102_ana' || messageId === 'chat_id:oc_p2p_1') &&
+                remaining59102CardFailures > 0
+            ) {
                 const serialized = JSON.stringify(
                     card instanceof CardBuilder ? card.build() : card,
                 );
                 if (!serialized.includes('已收到分析指令')) {
-                    failCompletionCardFor59102 = false;
+                    remaining59102CardFailures -= 1;
                     throw new Error('socket hang up');
                 }
             }
@@ -943,7 +948,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             assert.equal(chat59101[0]?.payload.header?.template, 'orange');
             assert.equal(chat59101[0]?.payload.header?.text_tag_list?.[0]?.text.content, '已中断');
             assert.match(cardText(chat59101[0]!.payload), /输出正文前被中断/);
-            assert.match(cardText(chat59101[0]!.payload), /继续分析/);
+            assert.match(cardText(chat59101[0]!.payload), /继续回答/);
             assert.doesNotMatch(cardText(chat59101[0]!.payload), /stopReason=cancelled/);
 
             // 2. Reply failure after openSession succeeds does NOT trigger a bogus red "分析失败" card
@@ -1034,7 +1039,8 @@ test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -1291,7 +1297,8 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -1573,7 +1580,8 @@ test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs br
                 }),
                 downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
             },
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             agentClientFactory: (): SessionAgentClient => ({
                 connect: async () => makeFakeInitializeResponse({ loadSession: true }),
                 getCapabilities: () => ({ loadSession: true }),
@@ -1881,7 +1889,8 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -2065,7 +2074,8 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -2172,4 +2182,462 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });
     }
+});
+
+test('FeishuRouter in-flight progress card supports quote-reply /close and terminal skip cleans memory without DB residue', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-inflight-close-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        let releaseGetBugDetail!: () => void;
+        let detailAborted = false;
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId, opts) => {
+                if (Number(bugId) === 64002) {
+                    return {
+                        bug: {
+                            id: bugId,
+                            title: 'Terminal closed bug',
+                            status: 'closed',
+                            steps: 'repro',
+                            files: {},
+                        },
+                        actions: [],
+                    };
+                }
+                return await new Promise((resolve, reject) => {
+                    const onAbort = () => {
+                        detailAborted = true;
+                        reject(new Error('zentao detail aborted'));
+                    };
+                    if (opts?.signal?.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+                    releaseGetBugDetail = () => {
+                        resolve({
+                            bug: {
+                                id: bugId,
+                                title: 'Delayed bug',
+                                status: 'active',
+                                steps: 'repro',
+                                files: {},
+                            },
+                            actions: [],
+                        });
+                    };
+                });
+            },
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            agentClientFactory: () => {
+                throw new Error('should not start agent');
+            },
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentao,
+        });
+        router.start();
+
+        // 1. Trigger analysis (stalls in getBugDetail before claimForOpen) -> immediately quote progress card with /close
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_inflight_ana', text: '/64001 analysis' }),
+        );
+        const progressReply = notification.repliesFor('m_inflight_ana')[0];
+        assert.ok(progressReply);
+
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_quote_close',
+                parentId: progressReply.assignedMessageId,
+                rootId: 'm_inflight_ana',
+                text: '/close',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(detailAborted, true);
+        const closeReply = notification.repliesFor('m_quote_close')[0];
+        assert.ok(closeReply);
+        assert.doesNotMatch(cardText(closeReply.payload), /缺少 Bug 编号/);
+        assert.match(cardText(closeReply.payload), /中止|打断|关闭|64001/);
+        void releaseGetBugDetail;
+
+        // 2. Terminal skip leaves zero DB bindings and cleans pending in-memory map
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_term_ana', text: '/64002 analysis' }),
+        );
+        await router.waitForIdle();
+        const termProgress = notification.repliesFor('m_term_ana')[0];
+        assert.ok(termProgress);
+        assert.equal(store.getSession(64002), undefined);
+        assert.deepEqual(store.listFeishuBindingsByBugId(64002), []);
+
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_quote_after_term',
+                parentId: termProgress.assignedMessageId,
+                rootId: 'm_term_ana',
+                text: '/close',
+            }),
+        );
+        await router.waitForIdle();
+        const afterTermReply = notification.repliesFor('m_quote_after_term')[0];
+        assert.ok(afterTermReply);
+        assert.equal(afterTermReply.payload.header?.title.content, 'BugRCA 指令说明');
+        assert.match(cardText(afterTermReply.payload), /全局查询与帮助/);
+        assert.doesNotMatch(cardText(afterTermReply.payload), /64002/);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('FeishuRouter separates interrupted follow-up Q&A resume from initial RCA report resume', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-followup-resume-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const seenPrompts: string[] = [];
+        let turnCount = 0;
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: 'Follow-up interruption bug',
+                    status: 'active',
+                    steps: 'repro',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-fup-1',
+                    prompt: async (input) => {
+                        turnCount += 1;
+                        seenPrompts.push(String(input));
+                        return {
+                            sessionId: 'acp-fup-1',
+                            stopReason: 'end_turn',
+                            text: '## 结论摘要\n初始根因结论已确定。\n\n## 触发链路与代码位置\n- `foo.ts:10`',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (input) => {
+                        turnCount += 1;
+                        seenPrompts.push(String(input));
+                        if (turnCount === 2) {
+                            return {
+                                sessionId,
+                                stopReason: 'max_tokens',
+                                text: '锁是在 `releaseLock()` 中触发条件分支之前被提前释放的',
+                                thoughts: '',
+                                updates: [],
+                                response: { stopReason: 'max_tokens' },
+                            };
+                        }
+                        return {
+                            sessionId,
+                            stopReason: 'end_turn',
+                            text: '补充完成：只有在超时分支返回前才会跳过清理逻辑。',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+        });
+        router.start();
+
+        await notification.emit(makeMessageEvent({ messageId: 'm_fup_open', text: '/64101 analysis' }));
+        await router.waitForIdle();
+        const openedSession = store.getSession(64101);
+        assert.ok(openedSession?.bugLogDir);
+        const reportPath = path.join(openedSession.bugLogDir, 'report.md');
+        const originalReport = await readFile(reportPath, 'utf8');
+        const originalSummary = openedSession.summary;
+
+        // Interrupt a follow-up question
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_fup_ask', text: '/64101 为什么锁没有正确释放？' }),
+        );
+        await router.waitForIdle();
+        const fupReply = notification.repliesFor('m_fup_ask')[0]?.payload;
+        assert.ok(fupReply);
+        const buttons = extractCardButtons(fupReply);
+        assert.equal(buttons.length, 1);
+        assert.equal(buttons[0]?.text, '继续回答');
+        assert.equal(buttons[0]?.value?.['mode'], 'resume_followup');
+        assert.doesNotMatch(cardText(fupReply), /继续分析/);
+
+        // Click "继续回答"
+        const contActionResp = await notification.emitCardAction({
+            messageId: 'om_fup_card_1',
+            chatId: 'oc_p2p_1',
+            actionTag: 'button',
+            actionValue: buttons[0]!.value,
+            raw: {},
+        });
+        assert.match(JSON.stringify(contActionResp?.['card']), /正在后台继续回答/);
+        await router.waitForIdle();
+
+        assert.doesNotMatch(seenPrompts[2] ?? '', /输出完整根因结论/);
+        assert.match(seenPrompts[2] ?? '', /继续回答上一个追问问题/);
+        assert.equal(await readFile(reportPath, 'utf8'), originalReport);
+        assert.equal(store.getSession(64101)?.summary, originalSummary);
+        assert.match(
+            cardText(notification.repliesFor('om_fup_card_1')[0]!.payload),
+            /跳过清理逻辑/,
+        );
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('FeishuRouter falls back via sendCard on replyCard failure and sends error cards on list/status/close failures', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-fallback-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: 'Fallback delivery bug',
+                    status: 'active',
+                    steps: 'repro',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-fb-1',
+                    prompt: async () => makePromptResult('acp-fb-1', '## 结论摘要\n完成。'),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, '直接回答结果。'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const origReplyCard = notification.replyCard.bind(notification);
+        notification.replyCard = async (messageId, card) => {
+            if (messageId === 'm_fb_prompt') {
+                throw new Error('replyCard transient failure');
+            }
+            return origReplyCard(messageId, card);
+        };
+
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: {
+                openSession: manager.openSession.bind(manager),
+                forceOpenSession: manager.forceOpenSession.bind(manager),
+                promptSession: manager.promptSession.bind(manager),
+                forceCloseSession: async () => {
+                    throw new Error('close boom');
+                },
+            },
+            store: {
+                getSession: store.getSession.bind(store),
+                listSessions: () => {
+                    throw new Error('list boom');
+                },
+                bindFeishuMessage: store.bindFeishuMessage.bind(store),
+                findFeishuBinding: store.findFeishuBinding.bind(store),
+                listFeishuBindingsByBugId: store.listFeishuBindingsByBugId.bind(store),
+                saveDefaultFeishuTarget: store.saveDefaultFeishuTarget.bind(store),
+                getDefaultFeishuTarget: store.getDefaultFeishuTarget.bind(store),
+            },
+        });
+        router.start();
+
+        await manager.openSession(64201);
+        // 1. handlePromptCommand falls back to sendCard when replyCard fails
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_fb_prompt', text: '/64201 请说明详情' }),
+        );
+        await router.waitForIdle();
+        const fallbackSent = notification.repliesFor('chat_id:oc_p2p_1');
+        assert.equal(fallbackSent.length, 1);
+        assert.match(cardText(fallbackSent[0]!.payload), /直接回答结果/);
+
+        // 2. handleListCommand catches store error and replies with error card
+        await notification.emit(makeMessageEvent({ messageId: 'm_fb_list', text: '/list' }));
+        await router.waitForIdle();
+        const listErrCard = notification.repliesFor('m_fb_list')[0]?.payload;
+        assert.ok(listErrCard);
+        assert.equal(listErrCard.header?.template, 'red');
+        assert.match(cardText(listErrCard), /list boom/);
+
+        // 3. handleCloseCommand catches forceCloseSession error and replies with error card
+        await notification.emit(makeMessageEvent({ messageId: 'm_fb_close', text: '/64201 close' }));
+        await router.waitForIdle();
+        const closeErrCard = notification.repliesFor('m_fb_close')[0]?.payload;
+        assert.ok(closeErrCard);
+        assert.equal(closeErrCard.header?.template, 'red');
+        assert.match(cardText(closeErrCard), /close boom/);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('extractFinalResponseFromPromptResult preserves structured reports and substantial answers when trailing tool updates occur', () => {
+    // 1. Full structured report followed by late tool_call_update and brief closing remark
+    const fullReportBody = [
+        '## 结论摘要',
+        'RadioHal 初始化阶段因 CTS 响应超时提前关闭了 SPI 描述符，后续 ioctl 未判空持续触发 EBADF。',
+        '',
+        '## 触发链路与代码位置',
+        '- `digital_module.cpp:169`：首次等待 CTS 超时后关闭句柄。',
+        '- `digital_module.cpp:204`：后续循环未校验 `mFd >= 0`。',
+    ].join('\n');
+
+    const extractedReport = extractFinalResponseFromPromptResult({
+        stopReason: 'end_turn',
+        text: `让我先分析一下日志。\n${fullReportBody}\n以上为完整分析结论，如需进一步排查请告知。`,
+        updates: [
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '让我先分析一下日志。' },
+            },
+            {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-r-1',
+                title: 'Read bug log',
+                kind: 'read',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: fullReportBody },
+            },
+            {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-r-1',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: {
+                    type: 'text',
+                    text: '以上为完整分析结论，如需进一步排查请告知。',
+                },
+            },
+        ],
+    });
+    assert.ok(extractedReport.startsWith('## 结论摘要'));
+    assert.match(extractedReport, /digital_module\.cpp:169/);
+    assert.doesNotMatch(extractedReport, /让我先分析一下日志/);
+    assert.doesNotMatch(extractedReport, /如需进一步排查请告知/);
+
+    // 2. Unstructured long follow-up answer followed by tool_call_update + short verification sentence
+    const longFollowUpAnswer =
+        '在 `SessionManager.ts` 中，每个 Bug 会话通过 `withBugLock` 进行互斥排队。' +
+        '当飞书追问到达时，`promptSession` 会先检查工作区和 `agentSessionId`，' +
+        '优先通过 `loadSession` 恢复既有上下文；只有连接不支持或加载失败时才会回退创建新会话并注入前情摘要。';
+    const extractedFollowUp = extractFinalResponseFromPromptResult({
+        stopReason: 'end_turn',
+        text: `我先查一下代码。\n${longFollowUpAnswer}\n已核对完毕。`,
+        updates: [
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '我先查一下代码。' },
+            },
+            {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-f-1',
+                title: 'Inspect SessionManager',
+                kind: 'read',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: longFollowUpAnswer },
+            },
+            {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-f-1',
+                status: 'completed',
+            },
+            {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '已核对完毕。' },
+            },
+        ],
+    });
+    assert.equal(extractedFollowUp, longFollowUpAnswer);
 });

@@ -3,7 +3,7 @@ import {
     isDefaultReadOnlyExecuteHandler,
 } from './agent';
 import { type ResolvedBugRcaConfig } from './config';
-import { NotificationClient } from './notification';
+import { NotificationClient, resolveDefaultReceiverTarget } from './notification';
 import {
     BugSessionStore,
     FeishuPermissionCoordinator,
@@ -69,8 +69,10 @@ export function createBugRcaApp(
         : new NotificationClient(config.feishu);
 
     const approvalEnabled = config.feishu.permissionApproval?.enabled !== false;
+    const approvalTimeoutMs = config.feishu.permissionApproval?.timeoutMs;
     const canPromptFeishu =
         approvalEnabled &&
+        approvalTimeoutMs !== undefined &&
         typeof notification.onCardAction === 'function' &&
         typeof notification.sendCard === 'function';
     const shouldAttachFeishuApproval =
@@ -106,9 +108,7 @@ export function createBugRcaApp(
               ...(config.feishu.allowedOpenIds !== undefined && {
                   allowedOpenIds: config.feishu.allowedOpenIds,
               }),
-              ...(config.feishu.permissionApproval?.timeoutMs !== undefined && {
-                  approvalTimeoutMs: config.feishu.permissionApproval.timeoutMs,
-              }),
+              approvalTimeoutMs,
           })
         : undefined;
 
@@ -117,9 +117,7 @@ export function createBugRcaApp(
         worktreeRootDir: config.session.worktreeRootDir,
         workspaceFilePath: config.session.workspaceFilePath,
         ...(config.session.startPoint !== undefined && { startPoint: config.session.startPoint }),
-        ...(config.session.promptTimeoutMs !== undefined && {
-            promptTimeoutMs: config.session.promptTimeoutMs,
-        }),
+        promptTimeoutMs: config.session.promptTimeoutMs,
         ...(config.session.formatBranchName !== undefined && {
             formatBranchName: config.session.formatBranchName,
         }),
@@ -173,6 +171,28 @@ export function createBugRcaApp(
         ...(config.feishu.maxCardMarkdownLength !== undefined && {
             maxCardMarkdownLength: config.feishu.maxCardMarkdownLength,
         }),
+        onBackgroundError: async (error, event) => {
+            const msg = error instanceof Error ? error.message : String(error);
+            log.error(
+                `Feishu background task failed (messageId=${event.messageId}, chatId=${event.chatId}): ${msg}`,
+            );
+            const target = event.chatId
+                ? ({ type: 'chat_id', id: event.chatId } as const)
+                : resolveDefaultReceiverTarget(config.feishu);
+            const errCard = notification
+                .createCard()
+                .setTitle('后台处理异常', 'red')
+                .addMarkdown(`处理飞书消息时发生后台错误：${msg}`);
+            try {
+                if (target && typeof notification.sendCard === 'function') {
+                    await notification.sendCard(target, errCard);
+                } else if (event.messageId) {
+                    await notification.replyCard(event.messageId, errCard);
+                }
+            } catch (notifyErr) {
+                log.warn(`Failed sending onBackgroundError notice card: ${String(notifyErr)}`);
+            }
+        },
     });
 
     let started = false;
@@ -246,6 +266,13 @@ export function createBugRcaApp(
             stopping = false;
             log.info(`Logging into ZenTao at ${config.zentao.baseUrl}`);
             await zentao.login(config.zentao.account, config.zentao.password);
+
+            const recovered = await sessionManager.recoverInterruptedSessions();
+            if (recovered.length > 0) {
+                log.warn(
+                    `Recovered ${recovered.length} interrupted analyzing session(s) on startup: ${recovered.map((s) => s.bugId).join(', ')}`,
+                );
+            }
 
             permissionCoordinator?.start();
             router.start();

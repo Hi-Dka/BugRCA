@@ -21,7 +21,7 @@ export interface AgentConfig {
     args?: readonly string[] | undefined;
     env?: Readonly<Record<string, string | undefined>> | undefined;
     clientInfo?: AgentClientInfo | undefined;
-    timeoutMs?: number | undefined;
+    timeoutMs: number;
     enforcePermissions?: boolean | undefined;
     opencodePermissions?: OpenCodePermissionConfig | undefined;
     permissionPolicy?: PermissionPolicyConfig | undefined;

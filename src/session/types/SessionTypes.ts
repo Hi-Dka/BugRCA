@@ -90,7 +90,10 @@ export interface CreateFeishuBindingInput {
  */
 export interface SessionZenTaoClient {
     getAllBugs(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoBugListItem[]>;
-    getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData>;
+    getBugDetail(
+        bugId: BugId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugDetailData>;
     downloadFile(
         url: string,
         destPath: string,
@@ -192,8 +195,8 @@ export interface SessionConfig {
     formatWorktreeDirName?: ((bugId: BugId) => string) | undefined;
     /** Optional clock provider (mainly for deterministic testing). */
     now?: (() => Date) | undefined;
-    /** Optional prompt turn timeout override in milliseconds. */
-    promptTimeoutMs?: number | undefined;
+    /** Explicit prompt turn timeout in milliseconds. */
+    promptTimeoutMs: number;
     /** Optional ACP MCP servers forwarded to `newSession` and `loadSession`. */
     mcpServers?: readonly McpServer[] | undefined;
 }
@@ -214,6 +217,7 @@ export interface OpenSessionOptions {
     startPoint?: string | undefined;
     initialPrompt?: string | undefined;
     replyTarget?: FeishuReplyTarget | undefined;
+    onClaimed?: ((session: BugSessionRecord) => void) | undefined;
     signal?: AbortSignal | undefined;
 }
 
@@ -252,7 +256,7 @@ export interface PollerOpenNotificationOutcome {
     promptResult?: PromptResult | undefined;
 }
 
-export type PromptSessionMode = 'follow_up' | 'resume_analysis';
+export type PromptSessionMode = 'follow_up' | 'resume_analysis' | 'resume_followup';
 
 /**
  * Options for sending a follow-up prompt via `SessionManager.promptSession`.
@@ -271,6 +275,7 @@ export interface PromptSessionResult {
     session: BugSessionRecord;
     promptResult: PromptResult;
     resumedVia: 'loadSession' | 'newSessionFallback';
+    mode: PromptSessionMode;
 }
 
 /**

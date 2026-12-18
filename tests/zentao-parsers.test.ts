@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { ParseError } from '../src/utils';
 import {
     toBugActionHistoryId,
@@ -439,5 +442,191 @@ test('ZenTaoClient.getAllBugs defaults to concurrency 2, retries transient failu
         );
     } finally {
         globalThis.fetch = originalFetch;
+    }
+});
+
+test('BugApi.getBugDetail and ZenTaoClient.getBugDetail forward AbortSignal cleanly', async () => {
+    const client = new HttpClient({ baseUrl: 'https://zentao.example.com' });
+    let seenSignal: AbortSignal | undefined;
+    client.get = async (_path, options) => {
+        seenSignal = options?.signal;
+        if (options?.signal?.aborted) {
+            throw new ZenTaoError('Request aborted');
+        }
+        return {
+            status: 'success',
+            bug: {
+                id: 202,
+                title: 'Signal test',
+                status: 'active',
+                steps: 'repro',
+                files: [],
+            },
+            actions: [],
+        };
+    };
+
+    const bugApi = new BugApi(client);
+    const activeController = new AbortController();
+    const detail = await bugApi.getBugDetail(toBugId(202), { signal: activeController.signal });
+    assert.equal(detail.bug.id, 202);
+    assert.equal(seenSignal, activeController.signal);
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    await assert.rejects(
+        () => bugApi.getBugDetail(toBugId(202), { signal: abortedController.signal }),
+        (err: unknown) => err instanceof ZenTaoError && /aborted/i.test(err.message),
+    );
+});
+
+test('ZenTaoClient auto-relogins single-flight on expired session and replays across API and downloadFile calls', async () => {
+    const originalFetch = globalThis.fetch;
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-zt-relogin-'));
+    try {
+        let loginCount = 0;
+        let bugDetailMode: '401' | 'html' | 'json-fail' = '401';
+        let activeToken = '';
+        let expiredNext = false;
+
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const headers = new Headers(init?.headers);
+            const sentToken = headers.get('Token');
+
+            if (url.endsWith('/users/login')) {
+                loginCount += 1;
+                activeToken = `tok_${loginCount}`;
+                expiredNext = false;
+                return new Response(
+                    JSON.stringify({ status: 'success', token: activeToken }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+
+            if (url.includes('/bugs/')) {
+                if (expiredNext || sentToken !== activeToken) {
+                    if (bugDetailMode === '401') {
+                        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+                            status: 401,
+                            headers: { 'Content-Type': 'application/json' },
+                        });
+                    }
+                    if (bugDetailMode === 'html') {
+                        return new Response('<html><form action="/user-login"></form></html>', {
+                            status: 200,
+                            headers: { 'Content-Type': 'text/html' },
+                        });
+                    }
+                    return new Response(
+                        JSON.stringify({ status: 'fail', message: 'Not logged in' }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } },
+                    );
+                }
+                const match = /\/bugs\/(\d+)/.exec(url);
+                const bugId = Number(match?.[1] ?? 1);
+                return new Response(
+                    JSON.stringify({
+                        status: 'success',
+                        bug: {
+                            id: bugId,
+                            title: `Bug ${bugId}`,
+                            status: 'active',
+                            steps: 'repro',
+                            files: [],
+                        },
+                        actions: [],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+
+            if (url.includes('/file-read-10.png')) {
+                if (expiredNext || sentToken !== activeToken) {
+                    return new Response('<!DOCTYPE html><html>Login</html>', {
+                        status: 200,
+                        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+                    });
+                }
+                return new Response(Buffer.from('PNG_DATA'), {
+                    status: 200,
+                    headers: { 'Content-Type': 'image/png' },
+                });
+            }
+
+            throw new Error(`Unexpected URL in test: ${url}`);
+        }) as typeof fetch;
+
+        const client = new ZenTaoClient({ baseUrl: 'https://zentao.example.com' });
+
+        // Without credentials (login never called), 401 is not retried
+        await assert.rejects(
+            () => client.getBugDetail(toBugId(501)),
+            (err: unknown) => err instanceof ZenTaoError && err.code === 401,
+        );
+        assert.equal(loginCount, 0);
+
+        await client.login('alice', 'secret');
+        assert.equal(loginCount, 1);
+
+        // Concurrent expired requests share one single-flight relogin
+        expiredNext = true;
+        bugDetailMode = '401';
+        const [d1, d2, d3] = await Promise.all([
+            client.getBugDetail(toBugId(601)),
+            client.getBugDetail(toBugId(602)),
+            client.getBugDetail(toBugId(603)),
+        ]);
+        assert.equal(loginCount, 2);
+        assert.equal(d1.bug.id, 601);
+        assert.equal(d2.bug.id, 602);
+        assert.equal(d3.bug.id, 603);
+
+        // HTML login response on API triggers relogin & replay
+        expiredNext = true;
+        bugDetailMode = 'html';
+        const htmlRecovered = await client.getBugDetail(toBugId(604));
+        assert.equal(loginCount, 3);
+        assert.equal(htmlRecovered.bug.id, 604);
+
+        // JSON status:fail auth message on API triggers relogin & replay
+        expiredNext = true;
+        bugDetailMode = 'json-fail';
+        const jsonFailRecovered = await client.getBugDetail(toBugId(605));
+        assert.equal(loginCount, 4);
+        assert.equal(jsonFailRecovered.bug.id, 605);
+
+        // downloadFile HTML login redirect triggers relogin & writes actual binary file
+        expiredNext = true;
+        const destFile = path.join(tmpRoot, 'image.png');
+        const downloaded = await client.downloadFile('/file-read-10.png', destFile);
+        assert.equal(loginCount, 5);
+        assert.equal(downloaded.bytesWritten, 8);
+        assert.equal(await readFile(destFile, 'utf8'), 'PNG_DATA');
+
+        // users/login failure does not loop recursively and replay is capped at 1 try
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.endsWith('/users/login')) {
+                loginCount += 1;
+                return new Response(JSON.stringify({ status: 'fail', message: 'Unauthorized' }), {
+                    status: 401,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+                status: 401,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }) as typeof fetch;
+
+        await assert.rejects(
+            () => client.getBugDetail(toBugId(606)),
+            (err: unknown) => err instanceof ZenTaoError && err.code === 401,
+        );
+        assert.equal(loginCount, 6);
+    } finally {
+        globalThis.fetch = originalFetch;
+        await rm(tmpRoot, { recursive: true, force: true });
     }
 });

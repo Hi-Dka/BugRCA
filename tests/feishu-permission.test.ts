@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { type PermissionRequestContext } from '../src/agent';
+import { AgentError, type PermissionRequestContext } from '../src/agent';
 import {
     CardBuilder,
     type CardActionEvent,
@@ -9,6 +9,7 @@ import {
     type FeishuCardV2Payload,
     type ReceiverTarget,
 } from '../src/notification';
+import { SessionError } from '../src/session';
 import { FeishuPermissionCoordinator, type FeishuPermissionNotificationAdapter } from '../src/session/feishu';
 import { toBugId } from '../src/zentao';
 
@@ -403,6 +404,49 @@ test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and mis
     );
     assert.equal(storeDecision, 'reject_once');
     assert.equal(storeFallbackNotification.sentCards[0]?.target, 'user_id:u_remembered');
+
+    // 6. Missing or invalid approvalTimeoutMs throws SessionError.validation (no silent default)
+    assert.throws(
+        () =>
+            new FeishuPermissionCoordinator({
+                notification: storeFallbackNotification,
+                approvalTimeoutMs: undefined as unknown as number,
+            }),
+        (err: unknown) => err instanceof SessionError && err.kind === 'validation',
+    );
+    assert.throws(
+        () =>
+            new FeishuPermissionCoordinator({
+                notification: storeFallbackNotification,
+                approvalTimeoutMs: 0,
+            }),
+        (err: unknown) => err instanceof SessionError && err.kind === 'validation',
+    );
+
+    // 7. Turn timeout abort reason patches pending card with turn-timeout wording
+    const turnToNotification = new FakePermissionNotification();
+    const turnToCoordinator = new FeishuPermissionCoordinator({
+        notification: turnToNotification,
+        approvalTimeoutMs: 5000,
+    });
+    turnToCoordinator.start();
+    try {
+        const turnController = new AbortController();
+        const turnHandler = turnToCoordinator.createHandler({
+            bugId: toBugId(463902),
+            replyTarget: { messageId: 'om_turn_to', chatId: 'oc_turn_to' },
+            signal: turnController.signal,
+        });
+        const pendingTurnDecision = turnHandler(makePermissionContext({ toolCallId: 'tc-turn-to' }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        turnController.abort(AgentError.timeout('session/prompt', 60_000));
+        assert.equal(await pendingTurnDecision, 'cancel');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(turnToNotification.patchedCards.length, 1);
+        assert.match(JSON.stringify(turnToNotification.patchedCards[0]?.payload), /本轮分析已超时/);
+    } finally {
+        turnToCoordinator.stop();
+    }
 });
 
 test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards after timeout, and enforces operator allowlist', async () => {

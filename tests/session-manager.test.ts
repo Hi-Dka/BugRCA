@@ -14,8 +14,11 @@ import {
     type PromptResult,
 } from '../src/agent';
 import {
+    addWorkspaceFolder,
+    addWorktree,
     execGit,
     getCurrentBranch,
+    getHeadCommit,
     getStatus,
     listWorktrees,
     resolveRef,
@@ -442,7 +445,8 @@ test('SessionManager.openSession and promptSession manage workspace, BugLog, re-
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             now: () => new Date(Date.UTC(2026, 11, 17, 13, 50, tick++)),
@@ -584,7 +588,8 @@ test('SessionManager.openSession rolls back partial workspace and worktree on in
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
         });
@@ -605,6 +610,20 @@ test('SessionManager.openSession rolls back partial workspace and worktree on in
             folders: unknown[];
         };
         assert.deepEqual(wsDoc.folders, []);
+
+        assert.throws(
+            () =>
+                new SessionManager({
+                    repoPath: repoDir,
+                    worktreeRootDir,
+                    workspaceFilePath,
+                    promptTimeoutMs: 0,
+                    agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    zentao,
+                    store,
+                }),
+            (err: unknown) => err instanceof SessionError && err.kind === 'validation',
+        );
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });
@@ -661,7 +680,8 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             now: () => new Date(Date.UTC(2026, 11, 17, 14, 0, tick++ * 5)),
@@ -720,9 +740,16 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
         assert.deepEqual(sync2.keptManual, [45988]);
         assert.deepEqual(sync2.errors, []);
 
-        // 45999 & 46000 worktrees, branches, and workspace folders are gone; BugLog in main repo and 45988 remain!
+        // 45999 & 46000 worktrees, branches, and workspace folders are gone; 45999 BugLog is archived and 45988 remains active!
         await assert.rejects(() => access(bug45999FirstWt));
-        await access(path.join(bug45999FirstLog, 'bug.md'));
+        const archived45999Log = path.join(
+            repoDir,
+            'BugLog',
+            'archive',
+            '45999',
+            path.basename(bug45999FirstLog),
+        );
+        await access(path.join(archived45999Log, 'bug.md'));
         assert.equal(await resolveRef(repoDir, 'rca/bug-45999'), undefined);
         assert.equal(store.getSession(45999)?.status, 'closed');
         assert.equal(store.getSession(46000)?.status, 'closed');
@@ -736,7 +763,7 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
             [manualRes.session.worktreePath],
         );
 
-        // 45999 is reactivated/reassigned back to 'alice' -> sync3 reopens with fresh <Date-Time> BugLog
+        // 45999 is reactivated/reassigned back to 'alice' -> sync3 restores archived BugLog and creates a new <Date-Time> subdir
         setBugDetail(45999, 'active', 'alice', 'Poller bug A reopened');
         pollerList = [{ id: toBugId(45999), title: 'Poller bug A reopened' }];
 
@@ -748,6 +775,8 @@ test('SessionManager.syncWithZenTao and closeSession manage diff-sync, manual bu
         assert.equal(reopened45999.status, 'active');
         assert.notEqual(reopened45999.bugLogDir, bug45999FirstLog);
         await access(reopened45999.bugLogDir!);
+        await access(path.join(bug45999FirstLog, 'bug.md'));
+        await assert.rejects(() => access(archived45999Log));
 
         // Manual bug 45988 is closed once ZenTao reports resolved/closed
         setBugDetail(45988, 'resolved', 'tester', 'Manual bug');
@@ -817,7 +846,8 @@ test('SessionManager handles skipIfZenTaoTerminal pre-check, forceOpenSession ov
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -960,7 +990,8 @@ test('SessionManager.forceCloseSession aborts in-flight work and syncWithZenTao 
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -1127,7 +1158,8 @@ test('SessionManager.openSession surfaces consolidated logcat/tmp directories in
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -1256,7 +1288,8 @@ test('SessionManager forwards configured mcpServers to newSession, loadSession, 
             worktreeRootDir,
             workspaceFilePath,
             mcpServers,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (): SessionAgentClient => ({
@@ -1358,7 +1391,8 @@ test('SessionManager.syncWithZenTao runs concurrent bug analysis up to configure
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: (cwd): SessionAgentClient => ({
@@ -1456,7 +1490,8 @@ test('report.md and summary record initial/cold-force/interrupted-resume analyse
             repoPath: repoDir,
             worktreeRootDir,
             workspaceFilePath,
-            agent: { provider: 'opencode' },
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
             zentao,
             store,
             agentClientFactory: () => ({
@@ -1672,4 +1707,341 @@ test('prompt templates, bug-rca-instructions.md, and SKILL.md stay aligned with 
 
     // Ensure SKILL.md does not regress into banning inline code in follow-up Q&A turns
     assert.doesNotMatch(skillMd, /short plain-text sentences/i);
+});
+
+test('SessionManager targeted git fetch respects cooldown and degrades gracefully with warn on fetch failure', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-sess-fetch-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const bareOrigin = path.join(tmpRoot, 'origin.git');
+        await mkdir(bareOrigin, { recursive: true });
+        await execGit(['init', '--bare', '-b', 'main'], { cwd: bareOrigin });
+
+        const seeder = await initTempRepo(tmpRoot);
+        await execGit(['remote', 'add', 'origin', bareOrigin], { cwd: seeder });
+        await execGit(['push', '-u', 'origin', 'main'], { cwd: seeder });
+
+        const repoDir = path.join(tmpRoot, 'foreground');
+        await execGit(['clone', bareOrigin, repoDir], { cwd: tmpRoot });
+
+        // Push new commit upstream without manually fetching foreground
+        await writeFile(path.join(seeder, 'upstream.txt'), 'remote-update-2\n', 'utf8');
+        await execGit(['add', 'upstream.txt'], { cwd: seeder });
+        await execGit(['commit', '-m', 'upstream v2'], { cwd: seeder });
+        await execGit(['push', 'origin', 'main'], { cwd: seeder });
+        const v2Sha = await getHeadCommit(seeder);
+
+        let nowMs = 1_000_000;
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Remote fetch bug ${bugId}`,
+                    status: 'active',
+                    steps: 'repro',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            startPoint: 'origin/main',
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            now: () => new Date(nowMs),
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-fetch-1',
+                    prompt: async () => makePromptResult('acp-fetch-1', '## 结论摘要\n完成。'),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        // 1. First openSession fetches upstream v2Sha before branching
+        const res1 = await manager.openSession(71001);
+        assert.equal(await getHeadCommit(res1.session.worktreePath!), v2Sha);
+
+        // 2. Upstream moves to v3 within 30s cooldown -> second openSession skips fetch (uses v2Sha)
+        await writeFile(path.join(seeder, 'upstream.txt'), 'remote-update-3\n', 'utf8');
+        await execGit(['add', 'upstream.txt'], { cwd: seeder });
+        await execGit(['commit', '-m', 'upstream v3'], { cwd: seeder });
+        await execGit(['push', 'origin', 'main'], { cwd: seeder });
+        const v3Sha = await getHeadCommit(seeder);
+
+        nowMs += 5_000;
+        const res2 = await manager.openSession(71002);
+        assert.equal(await getHeadCommit(res2.session.worktreePath!), v2Sha);
+
+        // 3. Past 30s cooldown -> fetches v3Sha
+        nowMs += 35_000;
+        const res3 = await manager.openSession(71003);
+        assert.equal(await getHeadCommit(res3.session.worktreePath!), v3Sha);
+
+        // 4. Remote deleted (fetch fails) -> warns and proceeds cleanly with local origin/main
+        await rm(bareOrigin, { recursive: true, force: true });
+        nowMs += 35_000;
+        const res4 = await manager.openSession(71004);
+        assert.equal(await getHeadCommit(res4.session.worktreePath!), v3Sha);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('SessionManager BugLog Scheme A archives on close, restores on reopen, redownloads attachments concurrently, and injects prior report summary + delta actions', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-buglog-scheme-a-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        let tick = 0;
+        let round = 1;
+        let inFlightDownloads = 0;
+        let maxConcurrentDownloads = 0;
+        let downloadCount = 0;
+        const seenPrompts: string[] = [];
+
+        const makeFileEntry = (id: number, name: string) => ({
+            id: toBugFileId(id),
+            title: name,
+            extension: 'log',
+            size: 16,
+            url: `/file-read-${id}.log`,
+            name,
+        });
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: round === 1 ? 'Scheme A Bug' : 'Scheme A Bug Reopened',
+                    status: 'active',
+                    steps: '<p>Step</p>',
+                    assignedTo: 'alice',
+                    files: {
+                        f1: makeFileEntry(1, 'app1.log'),
+                        f2: makeFileEntry(2, 'app2.log'),
+                        f3: makeFileEntry(3, 'app3.log'),
+                        f4: makeFileEntry(4, 'app4.log'),
+                    },
+                },
+                actions:
+                    round === 1
+                        ? [
+                              {
+                                  id: toBugActionId(101),
+                                  date: '2026-12-17 10:00:00',
+                                  actor: 'tester',
+                                  action: 'opened',
+                                  comment: '<p>Initial failure</p>',
+                                  history: [],
+                                  files: {},
+                              },
+                          ]
+                        : [
+                              {
+                                  id: toBugActionId(101),
+                                  date: '2026-12-17 10:00:00',
+                                  actor: 'tester',
+                                  action: 'opened',
+                                  comment: '<p>Initial failure</p>',
+                                  history: [],
+                                  files: {},
+                              },
+                              {
+                                  id: toBugActionId(205),
+                                  date: '2026-12-18 09:30:00',
+                                  actor: 'qa',
+                                  action: 'activated',
+                                  comment: '<p>Issue reproduced after reboot</p>',
+                                  history: [],
+                                  files: {},
+                              },
+                          ],
+            }),
+            downloadFile: async (url, destPath) => {
+                inFlightDownloads += 1;
+                downloadCount += 1;
+                if (inFlightDownloads > maxConcurrentDownloads) {
+                    maxConcurrentDownloads = inFlightDownloads;
+                }
+                try {
+                    await new Promise((resolve) => setTimeout(resolve, 15));
+                    await mkdir(path.dirname(destPath), { recursive: true });
+                    await writeFile(destPath, `round=${round} url=${url}\n`, 'utf8');
+                    return { path: destPath, bytesWritten: 20 };
+                } finally {
+                    inFlightDownloads -= 1;
+                }
+            },
+        };
+
+        let acpSeq = 0;
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            now: () => new Date(Date.UTC(2026, 11, 18, 10, 0, tick++ * 10)),
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => {
+                    const sid = `acp-sa-${++acpSeq}`;
+                    return {
+                        sessionId: sid,
+                        prompt: async (input) => {
+                            seenPrompts.push(String(input));
+                            return makePromptResult(
+                                sid,
+                                round === 1
+                                    ? '## 结论摘要\n首轮原因：SPI 初始化超时。\n\n## 关键证据\n- 首轮日志记录'
+                                    : '## 结论摘要\n二轮复现原因：重启恢复状态机遗漏复位。',
+                            );
+                        },
+                    };
+                },
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        // 1. Round 1 open -> bounded concurrency downloads (2..3) & report.md created
+        const open1 = await manager.openSession(72001);
+        const dir1 = open1.session.bugLogDir!;
+        const dir1Name = path.basename(dir1);
+        assert.equal(downloadCount, 4);
+        assert.ok(maxConcurrentDownloads >= 2 && maxConcurrentDownloads <= 3);
+        await access(path.join(dir1, 'report.md'));
+
+        // 2. Close moves BugLog/72001 -> BugLog/archive/72001
+        await manager.closeSession(72001, { zentaoStatus: 'closed' });
+        await assert.rejects(() => access(path.join(repoDir, 'BugLog', '72001')));
+        await access(path.join(repoDir, 'BugLog', 'archive', '72001', dir1Name, 'report.md'));
+
+        // 3. Round 2 reopen restores archive/72001, preserves dir1, creates dir2, re-downloads all 4 files,
+        // and injects prior report summary + ONLY new action #205 into bug.md & defaultInitialPrompt
+        round = 2;
+        downloadCount = 0;
+        const open2 = await manager.openSession(72001);
+        const dir2 = open2.session.bugLogDir!;
+        const dir2Name = path.basename(dir2);
+        assert.notEqual(dir2Name, dir1Name);
+        assert.equal(downloadCount, 4);
+        await assert.rejects(() => access(path.join(repoDir, 'BugLog', 'archive', '72001')));
+        await access(path.join(repoDir, 'BugLog', '72001', dir1Name, 'report.md'));
+        await access(path.join(repoDir, 'BugLog', '72001', dir2Name, 'log', '1-app1.log'));
+
+        const round2BugMd = await readFile(path.join(dir2, 'bug.md'), 'utf8');
+        assert.match(round2BugMd, /## Prior Session History/);
+        assert.match(round2BugMd, /首轮原因：SPI 初始化超时。/);
+        assert.match(round2BugMd, /### New Actions \(Since Action #101\)/);
+        const newActionsSlice = round2BugMd.split('### New Actions (Since Action #101)')[1]!.split('## Steps')[0]!;
+        assert.match(newActionsSlice, /#205[\s\S]*Issue reproduced after reboot/);
+        assert.doesNotMatch(newActionsSlice, /#101/);
+
+        assert.match(seenPrompts[1] ?? '', /Prior analysis context/);
+        assert.match(seenPrompts[1] ?? '', /首轮原因：SPI 初始化超时。/);
+        assert.match(seenPrompts[1] ?? '', /New actions since prior analysis \(action\.id > 101\):/);
+        assert.match(seenPrompts[1] ?? '', /#205 .*Issue reproduced after reboot/);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('SessionManager.recoverInterruptedSessions cleans dangling analyzing worktrees/branches and transitions to failed', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-recover-analyzing-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugs.code-workspace');
+        const orphanWtPath = path.join(worktreeRootDir, 'bug-73001');
+        const orphanBranch = 'rca/bug-73001';
+
+        await mkdir(worktreeRootDir, { recursive: true });
+        await addWorktree(repoDir, { path: orphanWtPath, branch: orphanBranch, branchMode: 'reset' });
+        await addWorkspaceFolder(workspaceFilePath, { path: orphanWtPath, name: 'Bug#73001' });
+
+        store.claimForOpen({
+            bugId: 73001,
+            title: 'Crashed mid-analysis bug',
+            triggerSource: 'feishu',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: orphanBranch,
+            worktreePath: orphanWtPath,
+        });
+        assert.equal(store.getSession(73001)?.status, 'analyzing');
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao: {
+                getAllBugs: async () => [],
+                getBugDetail: async (bugId) => ({
+                    bug: { id: bugId, title: 'Crashed mid-analysis bug', status: 'active', steps: 'repro', files: {} },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            },
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-rec-1',
+                    prompt: async () => makePromptResult('acp-rec-1', '## 结论摘要\n重启恢复完成。'),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const recovered = await manager.recoverInterruptedSessions();
+        assert.equal(recovered.length, 1);
+        assert.equal(recovered[0]?.bugId, 73001);
+        assert.equal(recovered[0]?.status, 'failed');
+        await assert.rejects(() => access(orphanWtPath));
+        assert.equal(await resolveRef(repoDir, orphanBranch), undefined);
+
+        const wsDoc = JSON.parse(await readFile(workspaceFilePath, 'utf8')) as { folders: unknown[] };
+        assert.deepEqual(wsDoc.folders, []);
+
+        // Recovered bug can now be re-opened cleanly
+        const reopened = await manager.openSession(73001);
+        assert.equal(reopened.action, 'reopened');
+        assert.equal(reopened.session.status, 'active');
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
 });

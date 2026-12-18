@@ -69,7 +69,10 @@ export interface FeishuSessionStore {
  */
 export interface FeishuZenTaoReader {
     getAllBugs(options?: { signal?: AbortSignal | undefined }): Promise<ZenTaoBugListItem[]>;
-    getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData>;
+    getBugDetail(
+        bugId: BugId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugDetailData>;
 }
 
 /**
@@ -169,5 +172,5 @@ export interface FeishuRouterConfig {
     allowedOpenIds?: readonly string[] | undefined;
     formatBugUrl?: ((bugId: BugId | number) => string) | undefined;
     maxCardMarkdownLength?: number | undefined;
-    onBackgroundError?: ((error: unknown, event: MessageEvent) => void) | undefined;
+    onBackgroundError?: ((error: unknown, event: MessageEvent) => void | Promise<void>) | undefined;
 }

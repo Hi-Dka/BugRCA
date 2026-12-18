@@ -55,6 +55,7 @@ export class FeishuBugCardBuilder {
         const bugId = turn.session.bugId;
         const stopReason = turn.promptResult.stopReason;
         const isInterrupted = stopReason !== 'end_turn';
+        const isResumeAnalysis = turn.mode === 'resume_analysis';
         const rawText = turn.promptResult.text.trim();
         const normalizedText =
             rawText.length > 0 ? extractFinalResponseFromPromptResult(turn.promptResult) : '';
@@ -62,7 +63,9 @@ export class FeishuBugCardBuilder {
             normalizedText.length > 0
                 ? normalizedText
                 : isInterrupted
-                  ? '本轮分析在输出正文前被中断。'
+                  ? isResumeAnalysis
+                      ? '本轮分析在输出正文前被中断。'
+                      : '本轮回答在输出正文前被中断。'
                   : 'Agent 本轮未返回文本内容。';
 
         const presentation = buildCardReportPresentation(fullMarkdown);
@@ -73,14 +76,17 @@ export class FeishuBugCardBuilder {
             headerTags.push({ text: '已锁定', color: 'orange' });
         }
 
+        const continueMode = isResumeAnalysis ? 'resume_analysis' : 'resume_followup';
+        const continueLabel = isResumeAnalysis ? '继续分析' : '继续回答';
         const buttons: BugCardButton[] = isInterrupted
             ? [
                   {
-                      text: '继续分析',
+                      text: continueLabel,
                       type: 'primary',
                       value: {
                           kind: CONTINUE_ANALYSIS_ACTION_KIND,
                           bugId,
+                          mode: continueMode,
                       },
                   },
               ]
@@ -103,7 +109,9 @@ export class FeishuBugCardBuilder {
                 }),
             ...(buttons.length > 0 && { buttons }),
             ...(isInterrupted && {
-                footerNote: `分析未完成，上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`,
+                footerNote: isResumeAnalysis
+                    ? `分析未完成，上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
+                    : '回答未完成，上下文已保留，可点击「继续回答」或继续发送追问',
             }),
         });
     }
@@ -163,6 +171,7 @@ export class FeishuBugCardBuilder {
                       value: {
                           kind: CONTINUE_ANALYSIS_ACTION_KIND,
                           bugId,
+                          mode: 'resume_analysis',
                       },
                   },
               ]

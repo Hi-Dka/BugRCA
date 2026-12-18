@@ -24,8 +24,13 @@ export class BugApi {
         return bugs;
     }
 
-    async getBugDetail(bugId: BugId): Promise<ZenTaoBugDetailData> {
-        const raw = await this.httpClient.get(`/bugs/${bugId}`);
+    async getBugDetail(
+        bugId: BugId,
+        options?: { signal?: AbortSignal | undefined },
+    ): Promise<ZenTaoBugDetailData> {
+        const raw = await this.httpClient.get(`/bugs/${bugId}`, {
+            ...(options?.signal !== undefined && { signal: options.signal }),
+        });
         const detail = parseBugDetailData(parseEnvelope(raw));
         log.info(`Fetched bug detail for bug with ID ${bugId}`);
         return detail;

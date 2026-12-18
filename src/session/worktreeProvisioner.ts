@@ -5,7 +5,9 @@ import {
     addWorktree,
     addWorkspaceFolder,
     deleteBranch,
+    fetch,
     getCommonDir,
+    listRemotes,
     logger,
     pruneWorktrees,
     removeWorktree,
@@ -16,6 +18,8 @@ import { linkBugLogToWorktree } from './bugLog';
 import { SessionError } from './errors/SessionError';
 
 const log = logger.tag('worktreeProvisioner');
+
+export const DEFAULT_FETCH_COOLDOWN_MS = 30_000;
 
 export type RepoLockRunner = <T>(task: () => Promise<T>) => Promise<T>;
 
@@ -34,6 +38,9 @@ export interface ProvisionBugWorktreeOptions {
     startPoint?: string | undefined;
     signal: AbortSignal;
     withRepoLock: RepoLockRunner;
+    fetchCooldownMs?: number | undefined;
+    lastFetchAtByRef?: Map<string, number> | undefined;
+    now?: (() => Date) | undefined;
 }
 
 export interface TeardownBugWorktreeOptions {
@@ -97,6 +104,105 @@ export function formatWorkspaceFolderName(bugId: BugId, detail?: ZenTaoBugDetail
     return `Bug#${bugId}: ${detail.bug.title}`;
 }
 
+function parseRemoteBranchStartPoint(
+    startPoint: string | undefined,
+    remotes: readonly string[],
+): { remote: string; branch: string; refKey: string } | undefined {
+    const trimmed = startPoint?.trim();
+    if (!trimmed || remotes.length === 0) {
+        return undefined;
+    }
+    const normalized = trimmed.startsWith('refs/remotes/')
+        ? trimmed.slice('refs/remotes/'.length)
+        : trimmed;
+
+    let matchedRemote: string | undefined;
+    for (const remote of remotes) {
+        if (
+            normalized.startsWith(`${remote}/`) &&
+            (!matchedRemote || remote.length > matchedRemote.length)
+        ) {
+            matchedRemote = remote;
+        }
+    }
+    if (!matchedRemote) {
+        return undefined;
+    }
+    const branch = normalized.slice(matchedRemote.length + 1);
+    if (!branch) {
+        return undefined;
+    }
+    return {
+        remote: matchedRemote,
+        branch,
+        refKey: `${matchedRemote}/${branch}`,
+    };
+}
+
+async function syncRemoteStartPointBeforeWorktree(
+    options: ProvisionBugWorktreeOptions,
+): Promise<void> {
+    if (!options.startPoint) {
+        return;
+    }
+
+    let remotes: string[];
+    try {
+        remotes = await listRemotes(options.repoPath, { signal: options.signal });
+    } catch (err) {
+        if (options.signal.aborted || (err instanceof GitError && err.kind === 'aborted')) {
+            throw SessionError.aborted(
+                `Session operation aborted for bug ${options.bugId}`,
+                options.bugId,
+            );
+        }
+        log.warn(
+            `git remote inspection failed in ${options.repoPath}; skipping fetch for startPoint '${options.startPoint}': ${String(err)}`,
+        );
+        return;
+    }
+
+    const target = parseRemoteBranchStartPoint(options.startPoint, remotes);
+    if (!target) {
+        return;
+    }
+
+    const cooldownMs = options.fetchCooldownMs ?? DEFAULT_FETCH_COOLDOWN_MS;
+    const nowMs = (options.now?.() ?? new Date()).getTime();
+    const cacheKey = `${options.repoPath}\0${target.refKey}`;
+    const lastFetched = options.lastFetchAtByRef?.get(cacheKey);
+    if (
+        cooldownMs > 0 &&
+        lastFetched !== undefined &&
+        nowMs - lastFetched < cooldownMs
+    ) {
+        log.debug(
+            `Skipping git fetch for ${target.refKey} within cooldown (${nowMs - lastFetched}ms < ${cooldownMs}ms)`,
+        );
+        return;
+    }
+
+    try {
+        await fetch(options.repoPath, {
+            remote: target.remote,
+            refspecs: [target.branch],
+            signal: options.signal,
+        });
+        options.lastFetchAtByRef?.set(cacheKey, nowMs);
+        log.info(`Fetched remote branch ${target.refKey} prior to provisioning bug ${options.bugId}`);
+    } catch (err) {
+        if (options.signal.aborted || (err instanceof GitError && err.kind === 'aborted')) {
+            throw SessionError.aborted(
+                `Session operation aborted for bug ${options.bugId}`,
+                options.bugId,
+            );
+        }
+        log.warn(
+            `git fetch failed for startPoint '${options.startPoint}' (bug ${options.bugId}); continuing with local ref: ${String(err)}`,
+        );
+    }
+}
+
 /**
  * Creates the bug's Git worktree, links `/BugLog`, and registers the initial VS Code workspace folder.
  * Records created resources on `state` immediately so partial failures can roll back cleanly.
@@ -111,6 +217,8 @@ export async function provisionBugWorktree(
         await pruneWorktrees(options.repoPath).catch((pruneErr: unknown) => {
             log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
         });
+
+        await syncRemoteStartPointBeforeWorktree(options);
 
         throwIfAborted(options.signal, options.bugId);
         const info = await addWorktree(options.repoPath, {

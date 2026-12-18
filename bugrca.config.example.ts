@@ -20,19 +20,19 @@ export default defineConfig({
         // allowedUserIds: ['your_feishu_user_id'],
         // allowedOpenIds: ['ou_optional_open_id'],
         // maxCardMarkdownLength: 4000,
-        // permissionApproval: { enabled: true, timeoutMs: 180_000 },
+        permissionApproval: { enabled: true, timeoutMs: 180_000 },
     },
     session: {
         repoPath: '/path/to/your/main-git-repo',
         worktreeRootDir: '/path/to/your/worktrees',
         workspaceFilePath: '/path/to/your/bugs.code-workspace',
         // startPoint: 'origin/main',
-        // promptTimeoutMs: 600_000,
+        promptTimeoutMs: 600_000,
         // mcpServers: [],
     },
     agent: {
         provider: 'opencode',
-        // timeoutMs: 300_000,
+        timeoutMs: 300_000,
         env: {
             OPENCODE_CONFIG_CONTENT: JSON.stringify({
                 model: 'bicv_api/deepseek-flash',

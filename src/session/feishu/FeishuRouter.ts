@@ -50,6 +50,7 @@ export class FeishuRouter {
     private readonly backgroundTasks = new Set<Promise<void>>();
     private readonly pendingOpenBugs = new Set<number>();
     private readonly pendingContinueBugs = new Set<number>();
+    private readonly pendingMessageBugIds = new Map<string, BugId>();
 
     constructor(private readonly config: FeishuRouterConfig) {
         this.maxCardMarkdownLength =
@@ -255,18 +256,27 @@ export class FeishuRouter {
         if (
             initial.kind === 'invalid' &&
             initial.reason === 'missing_bug_id' &&
-            this.config.store.findFeishuBinding &&
             (event.parentId !== undefined ||
                 event.rootId !== undefined ||
                 event.threadId !== undefined)
         ) {
-            const binding = this.config.store.findFeishuBinding({
-                ...(event.parentId !== undefined && { parentId: event.parentId }),
-                ...(event.rootId !== undefined && { rootId: event.rootId }),
-                ...(event.threadId !== undefined && { threadId: event.threadId }),
-            });
-            if (binding) {
-                return parseFeishuCommand(event, { boundBugId: binding.bugId });
+            for (const candidateId of [event.parentId, event.rootId]) {
+                if (candidateId !== undefined) {
+                    const pendingBugId = this.pendingMessageBugIds.get(candidateId);
+                    if (pendingBugId !== undefined) {
+                        return parseFeishuCommand(event, { boundBugId: pendingBugId });
+                    }
+                }
+            }
+            if (this.config.store.findFeishuBinding) {
+                const binding = this.config.store.findFeishuBinding({
+                    ...(event.parentId !== undefined && { parentId: event.parentId }),
+                    ...(event.rootId !== undefined && { rootId: event.rootId }),
+                    ...(event.threadId !== undefined && { threadId: event.threadId }),
+                });
+                if (binding) {
+                    return parseFeishuCommand(event, { boundBugId: binding.bugId });
+                }
             }
         }
         return initial;
@@ -274,18 +284,33 @@ export class FeishuRouter {
 
     private handleListCommand(event: MessageEvent, filter?: FeishuBugListFilter): void {
         this.enqueueBackground(event, async () => {
-            const card = await this.statusService.buildListStatusCard(filter);
-            await this.config.notification.replyCard(event.messageId, card);
+            try {
+                const card = await this.statusService.buildListStatusCard(filter);
+                await this.sendCardWithFallback(event.messageId, event.chatId, undefined, card);
+            } catch (err) {
+                await this.replyCommandErrorCard(event, '查询任务列表失败', err);
+            }
         });
     }
 
     private handleBugStatusCommand(event: MessageEvent, bugId: BugId): void {
         this.enqueueBackground(event, async () => {
-            const { card, hasSession } = await this.statusService.buildSingleBugStatusCard(bugId);
-            const sent = await this.config.notification.replyCard(event.messageId, card);
-            if (hasSession) {
-                this.recordFeishuBinding(event, bugId);
-                this.recordOutboundBinding(bugId, sent, this.outboundBindingContext(event));
+            try {
+                const { card, hasSession } =
+                    await this.statusService.buildSingleBugStatusCard(bugId);
+                const outboundCtx = this.outboundBindingContext(event);
+                const sent = await this.sendCardWithFallback(
+                    event.messageId,
+                    event.chatId,
+                    hasSession ? bugId : undefined,
+                    card,
+                    hasSession ? outboundCtx : undefined,
+                );
+                if (hasSession && sent) {
+                    this.recordFeishuBinding(event, bugId);
+                }
+            } catch (err) {
+                await this.replyCommandErrorCard(event, '查询 Bug 状态失败', err, bugId);
             }
         });
     }
@@ -332,6 +357,7 @@ export class FeishuRouter {
         }
 
         this.pendingOpenBugs.add(bugId);
+        this.pendingMessageBugIds.set(event.messageId, bugId);
         let progressSent: SendMessageResult;
         try {
             progressSent = await this.replyWithBugCard(event.messageId, {
@@ -342,7 +368,11 @@ export class FeishuRouter {
             });
         } catch (err) {
             this.pendingOpenBugs.delete(bugId);
+            this.pendingMessageBugIds.delete(event.messageId);
             throw err;
+        }
+        if (progressSent.messageId) {
+            this.pendingMessageBugIds.set(progressSent.messageId, bugId);
         }
 
         this.enqueueBackground(event, async () => {
@@ -355,6 +385,10 @@ export class FeishuRouter {
                     mode: 'normal',
                     skipIfZenTaoTerminal: true,
                     replyTarget,
+                    onClaimed: () => {
+                        this.recordFeishuBinding(event, bugId);
+                        this.recordOutboundBinding(bugId, progressSent, outboundCtx);
+                    },
                 });
             } catch (err) {
                 if (this.isAbortedError(err)) {
@@ -396,6 +430,10 @@ export class FeishuRouter {
                 return;
             } finally {
                 this.pendingOpenBugs.delete(bugId);
+                this.pendingMessageBugIds.delete(event.messageId);
+                if (progressSent.messageId) {
+                    this.pendingMessageBugIds.delete(progressSent.messageId);
+                }
             }
 
             if (outcome.action === 'skipped_terminal') {
@@ -544,6 +582,7 @@ export class FeishuRouter {
         }
 
         this.pendingOpenBugs.add(bugId);
+        this.pendingMessageBugIds.set(event.messageId, bugId);
         let progressSent: SendMessageResult;
         try {
             progressSent = await this.replyWithBugCard(event.messageId, {
@@ -554,7 +593,11 @@ export class FeishuRouter {
             });
         } catch (err) {
             this.pendingOpenBugs.delete(bugId);
+            this.pendingMessageBugIds.delete(event.messageId);
             throw err;
+        }
+        if (progressSent.messageId) {
+            this.pendingMessageBugIds.set(progressSent.messageId, bugId);
         }
 
         this.enqueueBackground(event, async () => {
@@ -565,6 +608,10 @@ export class FeishuRouter {
                 outcome = await this.config.sessionManager.forceOpenSession(bugId, {
                     source: 'feishu',
                     replyTarget,
+                    onClaimed: () => {
+                        this.recordFeishuBinding(event, bugId);
+                        this.recordOutboundBinding(bugId, progressSent, outboundCtx);
+                    },
                 });
             } catch (err) {
                 if (this.isAbortedError(err)) {
@@ -605,6 +652,10 @@ export class FeishuRouter {
                 return;
             } finally {
                 this.pendingOpenBugs.delete(bugId);
+                this.pendingMessageBugIds.delete(event.messageId);
+                if (progressSent.messageId) {
+                    this.pendingMessageBugIds.delete(progressSent.messageId);
+                }
             }
 
             if (outcome.action === 'promoted') {
@@ -668,49 +719,53 @@ export class FeishuRouter {
 
     private handleCloseCommand(event: MessageEvent, bugId: BugId): void {
         this.enqueueBackground(event, async () => {
-            const result = await this.config.sessionManager.forceCloseSession(bugId);
+            try {
+                const result = await this.config.sessionManager.forceCloseSession(bugId);
 
-            if (!result.closed) {
-                if (result.session?.status === 'force_closed') {
-                    this.recordFeishuBinding(event, bugId);
-                    await this.replyWithBugCard(
-                        event.messageId,
-                        this.bugCardBuilder.buildClosedCardOptions(
-                            result.session,
-                            `Bug #${bugId} 已处于 force_closed 状态，后台 Poller 不会自动拉起。如需重开请发送 /${bugId} force。`,
-                        ),
-                        this.outboundBindingContext(event),
-                    );
+                if (!result.closed) {
+                    if (result.session?.status === 'force_closed') {
+                        this.recordFeishuBinding(event, bugId);
+                        await this.replyWithBugCard(
+                            event.messageId,
+                            this.bugCardBuilder.buildClosedCardOptions(
+                                result.session,
+                                `Bug #${bugId} 已处于 force_closed 状态，后台 Poller 不会自动拉起。如需重开请发送 /${bugId} force。`,
+                            ),
+                            this.outboundBindingContext(event),
+                        );
+                        return;
+                    }
+
+                    await this.replyWithBugCard(event.messageId, {
+                        bugId,
+                        color: 'grey',
+                        markdown: `Bug #${bugId} 当前没有活跃会话记录，无需关闭。`,
+                    });
                     return;
                 }
 
-                await this.replyWithBugCard(event.messageId, {
-                    bugId,
-                    color: 'grey',
-                    markdown: `Bug #${bugId} 当前没有活跃会话记录，无需关闭。`,
-                });
-                return;
+                if (!result.session) {
+                    await this.replyWithBugCard(event.messageId, {
+                        bugId,
+                        color: 'grey',
+                        markdown: `已强行打断并终止 Bug #${bugId} 的分析启动流程。`,
+                    });
+                    return;
+                }
+
+                const note = result.abortedInFlight
+                    ? `已强行打断运行中的任务并强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`
+                    : `已强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`;
+
+                this.recordFeishuBinding(event, bugId);
+                await this.replyWithBugCard(
+                    event.messageId,
+                    this.bugCardBuilder.buildClosedCardOptions(result.session, note),
+                    this.outboundBindingContext(event),
+                );
+            } catch (err) {
+                await this.replyCommandErrorCard(event, '关闭会话失败', err, bugId);
             }
-
-            if (!result.session) {
-                await this.replyWithBugCard(event.messageId, {
-                    bugId,
-                    color: 'grey',
-                    markdown: `已强行打断并终止 Bug #${bugId} 的分析启动流程。`,
-                });
-                return;
-            }
-
-            const note = result.abortedInFlight
-                ? `已强行打断运行中的任务并强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`
-                : `已强制关闭 Bug #${bugId} 会话（状态已置为 force_closed），关联工作区与分支已清理，后台 Poller 将不再自动拉起。`;
-
-            this.recordFeishuBinding(event, bugId);
-            await this.replyWithBugCard(
-                event.messageId,
-                this.bugCardBuilder.buildClosedCardOptions(result.session, note),
-                this.outboundBindingContext(event),
-            );
         });
     }
 
@@ -806,8 +861,13 @@ export class FeishuRouter {
             }
 
             const card = this.bugCardBuilder.buildPromptCard(turn);
-            const sent = await this.config.notification.replyCard(event.messageId, card);
-            this.recordOutboundBinding(turn.session.bugId, sent, outboundCtx);
+            await this.sendCardWithFallback(
+                event.messageId,
+                event.chatId,
+                turn.session.bugId,
+                card,
+                outboundCtx,
+            );
         });
     }
 
@@ -836,11 +896,27 @@ export class FeishuRouter {
             };
         }
 
+        const rawMode = value['mode'];
+        const continueMode: 'resume_analysis' | 'resume_followup' =
+            rawMode === 'resume_followup'
+                ? 'resume_followup'
+                : rawMode === 'resume_analysis'
+                  ? 'resume_analysis'
+                  : session.initialStopReason !== undefined &&
+                      session.initialStopReason !== 'end_turn'
+                    ? 'resume_analysis'
+                    : 'resume_followup';
+        const isFollowupResume = continueMode === 'resume_followup';
+        const actionLabel = isFollowupResume ? '继续回答' : '继续分析';
+        const resumePrompt = isFollowupResume
+            ? '请接着刚才中断的地方继续回答上一个追问问题，仅输出该问题的结果，无需重新输出完整根因分析报告。'
+            : '请接着刚才中断的地方继续完成分析，并直接输出完整根因结论。';
+
         if (this.pendingOpenBugs.has(bugId) || this.pendingContinueBugs.has(bugId)) {
             return {
                 toast: {
                     type: 'info',
-                    content: '正在继续分析中，请稍候...',
+                    content: `正在${actionLabel}中，请稍候...`,
                 },
             };
         }
@@ -850,9 +926,9 @@ export class FeishuRouter {
             bugId,
             color: 'blue',
             bugTitle: session.title,
-            headerTags: [{ text: '分析中', color: 'blue' }],
+            headerTags: [{ text: isFollowupResume ? '回答中' : '分析中', color: 'blue' }],
             bugLogDir: session.bugLogDir,
-            markdown: '正在后台继续分析，请稍候...',
+            markdown: `正在后台${actionLabel}，请稍候...`,
         });
 
         const syntheticEvent: MessageEvent = {
@@ -870,11 +946,10 @@ export class FeishuRouter {
                     ...(event.messageId !== undefined && { messageId: event.messageId }),
                     ...(syntheticEvent.chatId.length > 0 && { chatId: syntheticEvent.chatId }),
                 };
-                const turn = await this.config.sessionManager.promptSession(
-                    bugId,
-                    '请接着刚才中断的地方继续完成分析，并直接输出完整根因结论。',
-                    { mode: 'resume_analysis', replyTarget },
-                );
+                const turn = await this.config.sessionManager.promptSession(bugId, resumePrompt, {
+                    mode: continueMode,
+                    replyTarget,
+                });
                 await this.sendCardWithFallback(
                     event.messageId,
                     syntheticEvent.chatId,
@@ -883,7 +958,7 @@ export class FeishuRouter {
                 );
             } catch (err) {
                 if (this.isAbortedError(err)) {
-                    log.info(`Continue analysis aborted for bug ${bugId}`);
+                    log.info(`Continue (${continueMode}) aborted for bug ${bugId}`);
                     return;
                 }
                 const message = err instanceof Error ? err.message : String(err);
@@ -896,7 +971,7 @@ export class FeishuRouter {
                         color: 'red',
                         bugTitle: session.title,
                         headerTags: [{ text: '失败', color: 'red' }],
-                        markdown: `继续分析失败：${message}`,
+                        markdown: `${actionLabel}失败：${message}`,
                     }),
                 );
             } finally {
@@ -907,7 +982,7 @@ export class FeishuRouter {
         return {
             toast: {
                 type: 'info',
-                content: '已开始继续分析...',
+                content: `已开始${actionLabel}...`,
             },
             card: {
                 type: 'raw',
@@ -925,13 +1000,11 @@ export class FeishuRouter {
         mode: 'normal' | 'force',
         sourceEvent?: MessageEvent,
     ): Promise<void> {
-        const sent = await this.config.notification.replyCard(
+        await this.sendCardWithFallback(
             messageId,
-            this.bugCardBuilder.buildOpenCompletionCard(outcome, mode),
-        );
-        this.recordOutboundBinding(
+            sourceEvent?.chatId ?? '',
             outcome.session.bugId,
-            sent,
+            this.bugCardBuilder.buildOpenCompletionCard(outcome, mode),
             sourceEvent ? this.outboundBindingContext(sourceEvent) : undefined,
         );
     }
@@ -939,27 +1012,48 @@ export class FeishuRouter {
     private async sendCardWithFallback(
         messageId: string | undefined,
         chatId: string,
-        bugId: BugId,
+        bugId: BugId | undefined,
         card: CardBuilder,
-    ): Promise<void> {
+        outboundContext?: {
+            chatId?: string | undefined;
+            rootId?: string | undefined;
+            threadId?: string | undefined;
+        },
+    ): Promise<SendMessageResult | undefined> {
         if (messageId) {
             try {
                 const sent = await this.config.notification.replyCard(messageId, card);
-                this.recordOutboundBinding(bugId, sent, {
-                    ...(chatId.length > 0 && { chatId }),
-                    rootId: messageId,
-                });
-                return;
+                if (bugId !== undefined) {
+                    this.recordOutboundBinding(
+                        bugId,
+                        sent,
+                        outboundContext ?? {
+                            ...(chatId.length > 0 && { chatId }),
+                            rootId: messageId,
+                        },
+                    );
+                }
+                return sent;
             } catch (err) {
                 if (!chatId || !this.config.notification.sendCard) {
                     throw err;
                 }
+                log.warn(
+                    `replyCard failed for message ${messageId}; falling back to direct sendCard: ${String(err)}`,
+                );
             }
         }
         if (chatId && this.config.notification.sendCard) {
             const sent = await this.config.notification.sendCard({ type: 'chat_id', id: chatId }, card);
-            this.recordOutboundBinding(bugId, sent, { chatId });
+            if (bugId !== undefined) {
+                this.recordOutboundBinding(bugId, sent, {
+                    ...(outboundContext ?? {}),
+                    chatId,
+                });
+            }
+            return sent;
         }
+        return undefined;
     }
 
     private async replyWithBugCard(
@@ -1148,6 +1242,35 @@ export class FeishuRouter {
         return err instanceof SessionError && err.kind === 'aborted';
     }
 
+    private async replyCommandErrorCard(
+        event: MessageEvent,
+        title: string,
+        err: unknown,
+        bugId?: BugId,
+    ): Promise<void> {
+        const message = err instanceof Error ? err.message : String(err);
+        if (bugId !== undefined) {
+            await this.sendCardWithFallback(
+                event.messageId,
+                event.chatId,
+                undefined,
+                this.bugCardBuilder.createBugCard({
+                    bugId,
+                    color: 'red',
+                    headerTags: [{ text: '失败', color: 'red' }],
+                    markdown: `${title}：${message}`,
+                }),
+            );
+            return;
+        }
+
+        const errCard = this.config.notification
+            .createCard()
+            .setTitle(title, 'red')
+            .addMarkdown(`处理命令时发生错误：${message}`);
+        await this.sendCardWithFallback(event.messageId, event.chatId, undefined, errCard);
+    }
+
     private enqueueBackground(event: MessageEvent, work: () => Promise<void>): void {
         const task = (async () => {
             try {
@@ -1156,7 +1279,13 @@ export class FeishuRouter {
                 log.error(
                     `Unhandled FeishuRouter background error for message ${event.messageId}: ${String(err)}`,
                 );
-                this.config.onBackgroundError?.(err, event);
+                try {
+                    await this.config.onBackgroundError?.(err, event);
+                } catch (hookErr) {
+                    log.warn(
+                        `FeishuRouter onBackgroundError handler failed for message ${event.messageId}: ${String(hookErr)}`,
+                    );
+                }
             }
         })();
 

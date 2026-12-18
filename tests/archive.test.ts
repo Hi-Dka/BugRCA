@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -309,6 +309,71 @@ test('extractArchive and consolidateLogcatDirectories abort cleanly when AbortSi
             () => consolidateLogcatDirectories(tmpRoot, { signal: controller.signal }),
             (err: unknown) => err instanceof ArchiveError && err.kind === 'aborted',
         );
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('extractArchive streams archive listings >20MB via spawn without maxBuffer overflow and stops early on traversal entry', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-archive-stream-'));
+    try {
+        const archivePath = path.join(tmpRoot, 'huge.tar');
+        await writeFile(archivePath, 'placeholder\n', 'utf8');
+
+        // 1. Custom tar wrapper emitting >22MB listing stdout without hitting 20MB maxBuffer
+        const streamTarScript = path.join(tmpRoot, 'fake-tar-huge.sh');
+        await writeFile(
+            streamTarScript,
+            [
+                '#!/usr/bin/env bash',
+                'if [ "$1" = "-tf" ]; then',
+                '  awk \'BEGIN { for (i = 0; i < 400000; i++) printf "logs/subdir/entry_%06d_with_long_name_for_buffer_test.log\\n", i }\'',
+                '  exit 0',
+                'fi',
+                'if [ "$1" = "-xf" ]; then',
+                '  mkdir -p "$4/logs"',
+                '  printf "ok\\n" > "$4/logs/sample.log"',
+                '  exit 0',
+                'fi',
+                'exit 1',
+            ].join('\n'),
+            'utf8',
+        );
+        await chmod(streamTarScript, 0o755);
+
+        const destDir = path.join(tmpRoot, 'out-huge');
+        const extracted = await extractArchive(archivePath, destDir, {
+            commands: { tar: streamTarScript },
+        });
+        assert.equal(extracted.extractedFileCount, 1);
+        assert.equal(await readFile(path.join(destDir, 'logs', 'sample.log'), 'utf8'), 'ok\n');
+
+        // 2. Traversal path emitted mid-stream aborts listing cleanly before extract starts
+        const evilTarScript = path.join(tmpRoot, 'fake-tar-evil.sh');
+        await writeFile(
+            evilTarScript,
+            [
+                '#!/usr/bin/env bash',
+                'if [ "$1" = "-tf" ]; then',
+                '  printf "logs/good.log\\n"',
+                '  printf "../../etc/passwd\\n"',
+                '  exit 0',
+                'fi',
+                'touch "' + path.join(tmpRoot, 'should_not_extract') + '"',
+                'exit 1',
+            ].join('\n'),
+            'utf8',
+        );
+        await chmod(evilTarScript, 0o755);
+
+        await assert.rejects(
+            () =>
+                extractArchive(archivePath, path.join(tmpRoot, 'out-evil'), {
+                    commands: { tar: evilTarScript },
+                }),
+            (err: unknown) => err instanceof ArchiveError && err.kind === 'unsafe_path',
+        );
+        assert.equal(await exists(path.join(tmpRoot, 'should_not_extract')), false);
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

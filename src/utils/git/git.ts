@@ -408,6 +408,20 @@ export async function getStatus(
 }
 
 /**
+ * Lists configured Git remote names in `cwd`.
+ */
+export async function listRemotes(
+    cwd: string,
+    options?: GitCommandOptions,
+): Promise<string[]> {
+    const res = await execGit(['remote'], buildExecOptions(cwd, options));
+    return res.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+}
+
+/**
  * Fetches remote references without modifying the foreground working tree, index, or `HEAD`.
  *
  * @param cwd - Absolute path inside a Git repository.

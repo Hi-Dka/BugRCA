@@ -79,6 +79,20 @@ function assertOptionalPositiveNumber(
     return value;
 }
 
+function assertRequiredPositiveNumber(
+    value: unknown,
+    fieldPath: string,
+    configPath?: string,
+): number {
+    if (value === undefined) {
+        throw new ConfigError(`${fieldPath} must be explicitly configured`, configPath);
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        throw new ConfigError(`${fieldPath} must be a positive finite number`, configPath);
+    }
+    return value;
+}
+
 function assertOptionalPositiveInteger(
     value: unknown,
     fieldPath: string,
@@ -192,11 +206,27 @@ export function validateBugRcaConfig(
     ) {
         throw new ConfigError('feishu.permissionApproval.enabled must be a boolean', configPath);
     }
-    const permissionApprovalTimeoutMs = assertOptionalPositiveNumber(
-        rawPermissionApproval?.['timeoutMs'],
-        'feishu.permissionApproval.timeoutMs',
-        configPath,
-    );
+    const isApprovalActive = permissionApprovalEnabled !== false;
+    let permissionApprovalTimeoutMs: number | undefined;
+    if (isApprovalActive) {
+        if (rawPermissionApproval === undefined) {
+            throw new ConfigError(
+                'feishu.permissionApproval.timeoutMs must be explicitly configured unless feishu.permissionApproval.enabled is false',
+                configPath,
+            );
+        }
+        permissionApprovalTimeoutMs = assertRequiredPositiveNumber(
+            rawPermissionApproval['timeoutMs'],
+            'feishu.permissionApproval.timeoutMs',
+            configPath,
+        );
+    } else {
+        permissionApprovalTimeoutMs = assertOptionalPositiveNumber(
+            rawPermissionApproval?.['timeoutMs'],
+            'feishu.permissionApproval.timeoutMs',
+            configPath,
+        );
+    }
 
     const rawSession = raw['session'];
     if (!isRecord(rawSession)) {
@@ -218,11 +248,21 @@ export function validateBugRcaConfig(
         ),
         configDir,
     );
-    const promptTimeoutMs = assertOptionalPositiveNumber(
+    const promptTimeoutMs = assertRequiredPositiveNumber(
         rawSession['promptTimeoutMs'],
         'session.promptTimeoutMs',
         configPath,
     );
+    if (
+        isApprovalActive &&
+        permissionApprovalTimeoutMs !== undefined &&
+        permissionApprovalTimeoutMs >= promptTimeoutMs
+    ) {
+        throw new ConfigError(
+            `feishu.permissionApproval.timeoutMs (${permissionApprovalTimeoutMs}) must be strictly less than session.promptTimeoutMs (${promptTimeoutMs})`,
+            configPath,
+        );
+    }
     const rawMcpServers = rawSession['mcpServers'];
     if (rawMcpServers !== undefined) {
         if (!Array.isArray(rawMcpServers)) {
@@ -247,6 +287,11 @@ export function validateBugRcaConfig(
     if (provider !== 'opencode' && provider !== 'agy') {
         throw new ConfigError("agent.provider must be 'opencode' or 'agy'", configPath);
     }
+    const agentTimeoutMs = assertRequiredPositiveNumber(
+        rawAgent['timeoutMs'],
+        'agent.timeoutMs',
+        configPath,
+    );
 
     const rawStorage = raw['storage'];
     if (rawStorage !== undefined && !isRecord(rawStorage)) {
@@ -307,7 +352,7 @@ export function validateBugRcaConfig(
         repoPath,
         worktreeRootDir,
         workspaceFilePath,
-        ...(promptTimeoutMs !== undefined && { promptTimeoutMs }),
+        promptTimeoutMs,
     };
 
     const storageConfig: ResolvedBugRcaConfig['storage'] = {
@@ -327,7 +372,10 @@ export function validateBugRcaConfig(
         },
         feishu: feishuConfig,
         session: sessionConfig,
-        agent: rawAgent as unknown as BugRcaConfig['agent'],
+        agent: {
+            ...(rawAgent as unknown as BugRcaConfig['agent']),
+            timeoutMs: agentTimeoutMs,
+        },
         storage: storageConfig,
         poller: {
             enabled: pollerEnabled,

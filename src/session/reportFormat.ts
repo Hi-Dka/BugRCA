@@ -197,6 +197,26 @@ export function stripReportFileHeader(markdown: string): string {
 }
 
 /**
+ * Extracts a concise plain-Markdown digest from a prior session's `report.md` for inclusion
+ * in reopened `bug.md` and initial analysis prompts.
+ */
+export function extractPriorReportSummary(reportMarkdown: string, maxChars = 600): string {
+    const body = stripReportFileHeader(reportMarkdown);
+    if (body.length === 0) {
+        return '';
+    }
+    const parsed = splitStructuredReportSections(body);
+    const summarySection = parsed.sections.find((sec) => SUMMARY_HEADING_REGEX.test(sec.heading));
+    const source = summarySection
+        ? summarySection.body.trim() || summarySection.rawBlock.trim()
+        : body.trim();
+    if (source.length <= maxChars) {
+        return source;
+    }
+    return `${sliceSafely(source, maxChars - 3).trimEnd()}...`;
+}
+
+/**
  * Splits a normalized Markdown report into an optional preamble and top-level heading sections.
  * Subheadings (such as `### 日志证据` under `## 关键证据`) stay inside their parent section
  * whenever level-1/level-2 headings are present.
@@ -343,10 +363,66 @@ function truncateLineBudget(
     return { text: result, wasTrimmed };
 }
 
+const PRE_TOOL_CHINESE_NARRATION_REGEX =
+    /^(?:好的|明白|收到|嗯)?[，,。！!]?\s*(?:我(?:先|来|再)|先|让我(?:先|再)?|接下来(?:我|先|再)?|下面(?:我|先|再)?|正在|现在(?:开始|去|来)?)(?:查(?:一?下|看|找)?|检查|看(?:一?下)?|找一?下|排查|检索|搜索|分析|定位|确认|读取|核对|核实|追踪|翻看|比对)/;
+
+const PRE_TOOL_ENGLISH_NARRATION_REGEX =
+    /(?:^|[.!?]\s+)(?:i(?:'ll|'m going to| will)\s+(?:start|check|look|inspect|read|search|trace|dig|examine|verify)|let me\s+(?:check|look|inspect|read|search|trace|dig|examine|verify)|now let me|first,?\s+let me|looking at|checking|searching|reading|found the smoking gun)/i;
+
+const CLOSING_REMARK_REGEX =
+    /^(?:以上.*?(?:核实完毕|核对完毕|检查完毕|确认完毕|已(?:核实|核对|确认|检查|完成)|如需进一步(?:排查|分析|了解|协助)|请随时(?:告知|联系)|请告知)|已(?:确认|核对|检查|验证|核实)(?:完毕|完成|无误)[。！!]?$|如需进一步(?:排查|分析|了解).*?(?:请告知|请联系|请补充|随时))/;
+
+function hasMarkdownStructure(text: string): boolean {
+    return (
+        FENCE_LINE_REGEX.test(text) ||
+        /^#{1,4}[ \t]+/m.test(text) ||
+        /^\s*(?:[-*+]|\d+[.)])\s+/m.test(text)
+    );
+}
+
+function isToolNarrationSegment(rawSegment: string): boolean {
+    const trimmed = rawSegment.trim();
+    if (trimmed.length === 0 || trimmed.length > 320 || hasMarkdownStructure(trimmed)) {
+        return false;
+    }
+    if (PRE_TOOL_CHINESE_NARRATION_REGEX.test(trimmed)) {
+        return true;
+    }
+    if (!/[\u4e00-\u9fff]/.test(trimmed) && PRE_TOOL_ENGLISH_NARRATION_REGEX.test(trimmed)) {
+        return true;
+    }
+    return false;
+}
+
+function containsStructuredReportStart(segment: string): number {
+    const lines = separateGluedHeadings(segment.replace(/\r\n/g, '\n')).split('\n');
+    let inFence = false;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        if (FENCE_LINE_REGEX.test(line)) {
+            inFence = !inFence;
+            continue;
+        }
+        if (!inFence && RCA_PREAMBLE_TARGET_HEADING_REGEX.test(line.trim())) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function isTrailingClosingRemark(segment: string): boolean {
+    const trimmed = segment.trim();
+    if (trimmed.length === 0 || trimmed.length > 100 || hasMarkdownStructure(trimmed)) {
+        return false;
+    }
+    return CLOSING_REMARK_REGEX.test(trimmed);
+}
+
 /**
- * Extracts the final post-tool-call agent answer when `updates` contain tool calls and a
- * completed final answer follows the last tool execution, stripping pre-tool narration even
- * on unstructured follow-up Q&A replies.
+ * Extracts the final agent answer when `updates` contain tool calls. Anchors on structured
+ * RCA report headings first so trailing `tool_call_update` closing remarks never wipe out an
+ * already emitted report, and strips pre-tool narration on free-form follow-up replies while
+ * protecting substantial answers from short verification tails.
  */
 export function extractFinalResponseFromPromptResult(promptResult: {
     text: string;
@@ -358,8 +434,9 @@ export function extractFinalResponseFromPromptResult(promptResult: {
     const isCompleted = !promptResult.stopReason || promptResult.stopReason === 'end_turn';
 
     if (isCompleted && updates && updates.length > 0) {
+        const segments: string[] = [];
+        let current = '';
         let sawTool = false;
-        let postToolText = '';
 
         for (const update of updates) {
             if (
@@ -367,24 +444,80 @@ export function extractFinalResponseFromPromptResult(promptResult: {
                 update.sessionUpdate === 'tool_call_update'
             ) {
                 sawTool = true;
-                postToolText = '';
+                if (current.trim().length > 0) {
+                    segments.push(current);
+                }
+                current = '';
             } else if (
                 update.sessionUpdate === 'agent_message_chunk' &&
                 update.content.type === 'text'
             ) {
-                postToolText += update.content.text;
+                current += update.content.text;
             }
         }
+        if (current.trim().length > 0) {
+            segments.push(current);
+        }
 
-        const trimmedPost = postToolText.trim();
-        if (
-            sawTool &&
-            trimmedPost.length > 0 &&
-            (trimmedPost.length >= 20 ||
-                /^#{1,3}[ \t]+/.test(trimmedPost) ||
-                /[\u4e00-\u9fff]/.test(trimmedPost))
-        ) {
-            return normalizeRcaReportMarkdown(trimmedPost) || trimmedPost;
+        if (sawTool && segments.length > 0) {
+            let reportSegmentIdx = -1;
+            let reportStartLine = -1;
+            for (let i = 0; i < segments.length; i += 1) {
+                const startLine = containsStructuredReportStart(segments[i]!);
+                if (startLine >= 0) {
+                    reportSegmentIdx = i;
+                    reportStartLine = startLine;
+                    break;
+                }
+            }
+
+            if (reportSegmentIdx >= 0) {
+                const firstLines = separateGluedHeadings(
+                    segments[reportSegmentIdx]!.replace(/\r\n/g, '\n'),
+                )
+                    .split('\n')
+                    .slice(reportStartLine)
+                    .join('\n')
+                    .trim();
+                const tailSegments = segments
+                    .slice(reportSegmentIdx + 1)
+                    .map((seg) => seg.trim())
+                    .filter((seg) => seg.length > 0 && !isToolNarrationSegment(seg));
+                while (
+                    tailSegments.length > 0 &&
+                    isTrailingClosingRemark(tailSegments[tailSegments.length - 1]!)
+                ) {
+                    tailSegments.pop();
+                }
+                const combinedReport = [firstLines, ...tailSegments].filter(Boolean).join('\n\n');
+                if (combinedReport.trim().length > 0) {
+                    return normalizeRcaReportMarkdown(combinedReport) || combinedReport.trim();
+                }
+            }
+
+            const meaningful = segments
+                .map((seg) => seg.trim())
+                .filter((seg) => seg.length > 0 && !isToolNarrationSegment(seg));
+
+            if (meaningful.length === 1) {
+                const only = meaningful[0]!;
+                return normalizeRcaReportMarkdown(only) || only;
+            }
+
+            if (meaningful.length >= 2) {
+                const prior = meaningful.slice(0, -1).join('\n\n').trim();
+                const last = meaningful[meaningful.length - 1]!.trim();
+                const priorHasSubstance = hasMarkdownStructure(prior) || prior.length >= 80;
+                const lastIsShortTail =
+                    !hasMarkdownStructure(last) &&
+                    (isTrailingClosingRemark(last) ||
+                        (last.length < 60 && prior.length >= last.length * 2));
+
+                if (priorHasSubstance && lastIsShortTail) {
+                    return normalizeRcaReportMarkdown(prior) || prior;
+                }
+                return normalizeRcaReportMarkdown(last) || last;
+            }
         }
     }
 

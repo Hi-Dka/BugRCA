@@ -227,7 +227,10 @@ export async function syncZenTaoSessions(
         async (session) => {
             let detail;
             try {
-                detail = await deps.zentao.getBugDetail(session.bugId);
+                detail = await deps.zentao.getBugDetail(
+                    session.bugId,
+                    options.signal !== undefined ? { signal: options.signal } : undefined,
+                );
             } catch (err) {
                 if (options.signal?.aborted) {
                     throw SessionError.state('ZenTao diff-sync aborted');

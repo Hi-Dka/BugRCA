@@ -82,6 +82,39 @@ export function defaultInitialPrompt(ctx: InitialPromptContext): string {
         sections.push('Consolidated logcat tmp directories:', ...logcatLines);
     }
 
+    if (ctx.bugLog?.priorContext) {
+        const prior = ctx.bugLog.priorContext;
+        sections.push('', 'Prior analysis context (reopened / reassigned bug):');
+        sections.push(`- Previous BugLog directory: ${prior.previousDir}`);
+        if (prior.priorReportPath) {
+            sections.push(`- Previous report file: ${prior.priorReportPath}`);
+        }
+        if (prior.priorReportSummary) {
+            const compactSummary = prior.priorReportSummary.replace(/\s+/g, ' ').trim();
+            sections.push(`- Previous report summary: ${compactSummary}`);
+        }
+        const deltaHeader =
+            prior.priorMaxActionId !== undefined
+                ? `New actions since prior analysis (action.id > ${prior.priorMaxActionId}):`
+                : 'New actions since prior analysis:';
+        sections.push(deltaHeader);
+        if (prior.newActions.length === 0) {
+            sections.push('- (none)');
+        } else {
+            for (const action of prior.newActions) {
+                const extraSuffix = action.extra?.trim() ? ` (${action.extra.trim()})` : '';
+                const commentPreview = action.comment
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 160);
+                sections.push(
+                    `- #${action.id} [${action.date}] ${action.actor} - ${action.action}${extraSuffix}${commentPreview ? `: ${commentPreview}` : ''}`,
+                );
+            }
+        }
+    }
+
     sections.push(
         '',
         'Instructions:',

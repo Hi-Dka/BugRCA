@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     CardBuilder,
+    EventReceiver,
     MessageApi,
     NotificationError,
     resolveDefaultReceiverTarget,
@@ -382,4 +383,91 @@ test('parseMessageEvent and MessageApi propagate reply/thread context fields (ro
     assert.equal(sent.messageId, 'om_send_card_1');
     assert.equal(sent.threadId, 'omt_new_1');
     assert.equal('rootId' in sent, false);
+});
+
+test('EventReceiver deduplicates redelivered im.message.receive_v1 events with bounded TTL while allowing repeated card actions', async () => {
+    let nowMs = 1_000_000;
+    let capturedDispatcher:
+        | { handles: Map<string, (data: unknown) => Promise<unknown>> }
+        | undefined;
+
+    const fakeManager = {
+        getWSClient: () => ({
+            start: async ({ eventDispatcher }: { eventDispatcher: typeof capturedDispatcher }) => {
+                capturedDispatcher = eventDispatcher;
+            },
+        }),
+        closeWSClient: async () => undefined,
+        getConnectionStatus: () => 'connected',
+    } as unknown as LarkManager;
+
+    const receiver = new EventReceiver(fakeManager, {
+        dedupTtlMs: 5_000,
+        dedupMaxEntries: 2,
+        now: () => nowMs,
+    });
+
+    const receivedMessages: string[] = [];
+    const receivedCardActions: string[] = [];
+    receiver.onMessage(async (event) => {
+        receivedMessages.push(`${event.messageId}:${event.text}`);
+    });
+    receiver.onCardAction(async (event) => {
+        receivedCardActions.push(JSON.stringify(event.actionValue));
+        return { toast: { type: 'info', content: 'ok' } };
+    });
+
+    await receiver.start();
+    assert.ok(capturedDispatcher);
+    const onMessageHandle = capturedDispatcher.handles.get('im.message.receive_v1');
+    const onCardActionHandle = capturedDispatcher.handles.get('card.action.trigger');
+    assert.ok(onMessageHandle);
+    assert.ok(onCardActionHandle);
+
+    const makeMsgEvent = (messageId: string, text: string) => ({
+        message: {
+            message_id: messageId,
+            chat_id: 'oc_1',
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: JSON.stringify({ text }),
+        },
+        sender: { sender_id: { open_id: 'ou_1' } },
+    });
+
+    // First delivery dispatches; duplicate within TTL is dropped
+    await onMessageHandle(makeMsgEvent('om_1', 'first'));
+    await onMessageHandle(makeMsgEvent('om_1', 'duplicate'));
+    assert.deepEqual(receivedMessages, ['om_1:first']);
+
+    // Bounded capacity (maxEntries=2) evicts oldest once m2 and m3 fill capacity
+    nowMs += 100;
+    await onMessageHandle(makeMsgEvent('om_2', 'second'));
+    nowMs += 100;
+    await onMessageHandle(makeMsgEvent('om_3', 'third'));
+    // om_1 was evicted when om_3 was recorded, so re-receiving om_1 is treated as fresh
+    await onMessageHandle(makeMsgEvent('om_1', 'after-evict'));
+    assert.deepEqual(receivedMessages, ['om_1:first', 'om_2:second', 'om_3:third', 'om_1:after-evict']);
+
+    // Advancing beyond TTL also expires entries
+    nowMs += 6_000;
+    await onMessageHandle(makeMsgEvent('om_3', 'after-ttl'));
+    assert.deepEqual(receivedMessages, [
+        'om_1:first',
+        'om_2:second',
+        'om_3:third',
+        'om_1:after-evict',
+        'om_3:after-ttl',
+    ]);
+
+    // card.action.trigger is never deduplicated
+    const cardEvent = {
+        open_message_id: 'om_card_1',
+        action: { tag: 'button', value: { kind: 'bugrca_continue', bugId: 100 } },
+    };
+    await onCardActionHandle(cardEvent);
+    await onCardActionHandle(cardEvent);
+    assert.equal(receivedCardActions.length, 2);
+
+    await receiver.stop();
 });

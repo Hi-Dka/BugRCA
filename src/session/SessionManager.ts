@@ -1,15 +1,21 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { AgentClient } from '../agent';
+import { AgentClient, AgentError } from '../agent';
 import { logger } from '../utils';
 import { type BugId, type ZenTaoBugDetailData, toBugId } from '../zentao';
-import { prepareBugLogDirectory, writeBugReportMarkdown } from './bugLog';
+import {
+    archiveBugLogDirectory,
+    prepareBugLogDirectory,
+    restoreArchivedBugLogDirectory,
+    writeBugReportMarkdown,
+} from './bugLog';
 import { extractFinalResponseFromPromptResult } from './reportFormat';
 import { SessionError } from './errors/SessionError';
 import { defaultFallbackPrompt, defaultInitialPrompt } from './prompts';
 import { type BugSessionStore } from './store/BugSessionStore';
 import {
     type ActiveOpenSessionResult,
+    type BugSessionRecord,
     type CloseSessionOptions,
     type CloseSessionResult,
     type FallbackPromptContext,
@@ -17,6 +23,7 @@ import {
     type OpenSessionOptions,
     type OpenSessionResult,
     type PermissionApprovalContext,
+    type PromptSessionMode,
     type PromptSessionOptions,
     type PromptSessionResult,
     type SessionAgentClient,
@@ -59,14 +66,24 @@ interface ResolvedSessionConfig {
     formatBranchName: (bugId: BugId) => string;
     formatWorktreeDirName: (bugId: BugId) => string;
     now: () => Date;
-    promptTimeoutMs: number | undefined;
+    promptTimeoutMs: number;
     mcpServers: SessionConfig['mcpServers'];
+}
+
+function validatePositiveFiniteMs(value: unknown, fieldName: string): number {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        throw SessionError.validation(
+            `${fieldName} must be explicitly configured as a positive finite number`,
+        );
+    }
+    return value;
 }
 
 function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
     const repoPath = validateAbsolutePath(config.repoPath, 'repoPath');
     const worktreeRootDir = validateAbsolutePath(config.worktreeRootDir, 'worktreeRootDir');
     const workspaceFilePath = validateAbsolutePath(config.workspaceFilePath, 'workspaceFilePath');
+    const promptTimeoutMs = validatePositiveFiniteMs(config.promptTimeoutMs, 'promptTimeoutMs');
 
     return {
         repoPath,
@@ -96,7 +113,7 @@ function resolveSessionConfig(config: SessionConfig): ResolvedSessionConfig {
         formatBranchName: config.formatBranchName ?? ((bugId) => `rca/bug-${bugId}`),
         formatWorktreeDirName: config.formatWorktreeDirName ?? ((bugId) => `bug-${bugId}`),
         now: config.now ?? (() => new Date()),
-        promptTimeoutMs: config.promptTimeoutMs,
+        promptTimeoutMs,
         mcpServers: config.mcpServers,
     };
 }
@@ -110,6 +127,7 @@ export class SessionManager {
     private readonly config: ResolvedSessionConfig;
     private readonly locks = new Map<string, Promise<void>>();
     private readonly inFlightControllers = new Map<number, Set<AbortController>>();
+    private readonly lastFetchAtByRef = new Map<string, number>();
 
     constructor(config: SessionConfig) {
         this.config = resolveSessionConfig(config);
@@ -185,7 +203,7 @@ export class SessionManager {
 
                 let preFetchedDetail: ZenTaoBugDetailData | undefined;
                 if (!isForceMode && options.skipIfZenTaoTerminal) {
-                    preFetchedDetail = await this.config.zentao.getBugDetail(bugId);
+                    preFetchedDetail = await this.config.zentao.getBugDetail(bugId, { signal });
                     this.throwIfAborted(signal, bugId);
 
                     if (
@@ -230,10 +248,19 @@ export class SessionManager {
                     return { action: 'reused', session: claim.session };
                 }
 
+                try {
+                    options.onClaimed?.(claim.session);
+                } catch (hookErr) {
+                    log.warn(`onClaimed callback failed for bug ${bugId}: ${String(hookErr)}`);
+                }
+
                 const provisionState: WorkspaceProvisionState = {};
                 let client: SessionAgentClient | undefined;
+                const turnController = new AbortController();
+                const turnSignal = AbortSignal.any([signal, turnController.signal]);
 
                 try {
+                    await restoreArchivedBugLogDirectory(this.config.repoPath, bugId);
                     const startPoint = options.startPoint ?? this.config.startPoint;
                     const provisionedWorktreePath = await provisionBugWorktree(
                         {
@@ -246,12 +273,15 @@ export class SessionManager {
                             startPoint,
                             signal,
                             withRepoLock: (task) => this.withRepoLock(task),
+                            lastFetchAtByRef: this.lastFetchAtByRef,
+                            now: this.config.now,
                         },
                         provisionState,
                     );
 
                     const detail =
-                        preFetchedDetail ?? (await this.config.zentao.getBugDetail(bugId));
+                        preFetchedDetail ??
+                        (await this.config.zentao.getBugDetail(bugId, { signal }));
                     this.throwIfAborted(signal, bugId);
 
                     await updateWorkspaceFolderTitle(
@@ -290,7 +320,7 @@ export class SessionManager {
                         bugId,
                         bugTitle: detail.bug.title,
                         ...(options.replyTarget !== undefined && { replyTarget: options.replyTarget }),
-                        signal,
+                        signal: turnSignal,
                     });
                     await client.connect();
                     this.throwIfAborted(signal, bugId);
@@ -313,10 +343,8 @@ export class SessionManager {
                         });
 
                     const promptResult = await acpSession.prompt(promptText, {
-                        ...(this.config.promptTimeoutMs !== undefined && {
-                            timeoutMs: this.config.promptTimeoutMs,
-                        }),
-                        signal,
+                        timeoutMs: this.config.promptTimeoutMs,
+                        signal: turnSignal,
                     });
                     if (promptResult.stopReason !== 'end_turn') {
                         log.warn(
@@ -361,6 +389,13 @@ export class SessionManager {
                         promptResult,
                     };
                 } catch (err) {
+                    if (
+                        err instanceof AgentError &&
+                        err.kind === 'timeout' &&
+                        !turnController.signal.aborted
+                    ) {
+                        turnController.abort(err);
+                    }
                     await rollbackBugWorktree(
                         {
                             repoPath: this.config.repoPath,
@@ -387,6 +422,9 @@ export class SessionManager {
 
                     throw normalized;
                 } finally {
+                    if (!turnController.signal.aborted) {
+                        turnController.abort();
+                    }
                     if (client) {
                         await client.close().catch((closeErr: unknown) => {
                             log.warn(
@@ -455,12 +493,23 @@ export class SessionManager {
                     );
                 }
 
+                const mode: PromptSessionMode = options.mode ?? 'follow_up';
+                const timeoutMs = options.timeoutMs ?? this.config.promptTimeoutMs;
+                if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+                    throw SessionError.validation(
+                        'timeoutMs must be a positive finite number',
+                        bugId,
+                    );
+                }
+
                 const worktreePath = session.worktreePath;
+                const turnController = new AbortController();
+                const turnSignal = AbortSignal.any([signal, turnController.signal]);
                 const client = this.config.createAgentClient(worktreePath, {
                     bugId,
                     bugTitle: session.title,
                     ...(options.replyTarget !== undefined && { replyTarget: options.replyTarget }),
-                    signal,
+                    signal: turnSignal,
                 });
 
                 try {
@@ -507,10 +556,9 @@ export class SessionManager {
                             ? prompt
                             : this.config.buildFallbackPrompt({ session, userPrompt: prompt });
 
-                    const timeoutMs = options.timeoutMs ?? this.config.promptTimeoutMs;
                     const promptResult = await acpSession.prompt(finalPrompt, {
-                        ...(timeoutMs !== undefined && { timeoutMs }),
-                        signal,
+                        timeoutMs,
+                        signal: turnSignal,
                     });
                     if (promptResult.stopReason !== 'end_turn') {
                         log.warn(
@@ -527,7 +575,7 @@ export class SessionManager {
                         extractFinalResponseFromPromptResult(promptResult) ||
                         promptResult.text.trim();
                     const isResumingInterruptedReport =
-                        options.mode === 'resume_analysis' &&
+                        mode === 'resume_analysis' &&
                         session.initialStopReason !== undefined &&
                         session.initialStopReason !== 'end_turn';
 
@@ -565,8 +613,16 @@ export class SessionManager {
                         session: updated,
                         promptResult,
                         resumedVia,
+                        mode,
                     };
                 } catch (err) {
+                    if (
+                        err instanceof AgentError &&
+                        err.kind === 'timeout' &&
+                        !turnController.signal.aborted
+                    ) {
+                        turnController.abort(err);
+                    }
                     throw this.normalizeRunError(
                         err,
                         signal,
@@ -574,6 +630,9 @@ export class SessionManager {
                         `Failed to prompt session for bug ${bugId}`,
                     );
                 } finally {
+                    if (!turnController.signal.aborted) {
+                        turnController.abort();
+                    }
                     await client.close().catch((closeErr: unknown) => {
                         log.warn(
                             `Failed closing AgentClient for bug ${bugId}: ${String(closeErr)}`,
@@ -632,12 +691,60 @@ export class SessionManager {
                 now: this.config.now().toISOString(),
             });
 
+            await archiveBugLogDirectory(this.config.repoPath, bugId).catch((archErr: unknown) => {
+                log.warn(`Failed archiving BugLog for bug ${bugId}: ${String(archErr)}`);
+            });
+
             return {
                 closed: true,
                 ...(abortedCount > 0 && { abortedInFlight: true }),
                 session: closedSession,
             };
         });
+    }
+
+    /**
+     * Scans SQLite on startup for orphaned `'analyzing'` sessions left by a previous unclean
+     * shutdown, cleans up leftover worktrees/branches/workspace entries, and marks them `'failed'`.
+     */
+    async recoverInterruptedSessions(): Promise<BugSessionRecord[]> {
+        const staleAnalyzing = this.config.store.listSessions({ status: 'analyzing' });
+        const recovered: BugSessionRecord[] = [];
+
+        for (const stale of staleAnalyzing) {
+            const updated = await this.withBugLock(stale.bugId, async () => {
+                const latest = this.config.store.getSession(stale.bugId);
+                if (!latest || latest.status !== 'analyzing') {
+                    return undefined;
+                }
+                try {
+                    await teardownBugWorktree({
+                        repoPath: this.config.repoPath,
+                        workspaceFilePath: this.config.workspaceFilePath,
+                        bugId: latest.bugId,
+                        worktreePath: latest.worktreePath,
+                        branchName: latest.branchName,
+                        withRepoLock: (task) => this.withRepoLock(task),
+                    });
+                } catch (teardownErr) {
+                    log.warn(
+                        `Worktree teardown warning during startup recovery for bug ${latest.bugId}: ${String(teardownErr)}`,
+                    );
+                }
+
+                return this.config.store.markFailed(latest.bugId, {
+                    errorMessage:
+                        'Session interrupted while analyzing before previous shutdown; recovered to failed on startup',
+                    clearWorkspacePaths: true,
+                    now: this.config.now().toISOString(),
+                });
+            });
+            if (updated) {
+                recovered.push(updated);
+            }
+        }
+
+        return recovered;
     }
 
     /**

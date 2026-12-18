@@ -1,4 +1,4 @@
-import { type ExecFileException, execFile } from 'node:child_process';
+import { type ExecFileException, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readlink, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import { type ArchiveFormat, type ExtractArchiveOptions, type ExtractArchiveResu
 
 const DEFAULT_ARCHIVE_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_BUFFER_BYTES = 20 * 1024 * 1024;
+const MAX_LISTING_STDERR_BYTES = 64 * 1024;
 
 const ARCHIVE_EXTENSION_PATTERNS: ReadonlyArray<{ suffix: string; format: ArchiveFormat }> = [
     { suffix: '.tar.zst', format: 'tar.zst' },
@@ -120,6 +121,159 @@ interface ExecResult {
     stdout: string;
     stderr: string;
     exitCode: number;
+}
+
+interface StreamListingOptions {
+    cwd: string;
+    timeoutMs: number;
+    signal?: AbortSignal | undefined;
+    allowExitCodeOne?: boolean | undefined;
+}
+
+interface StreamListingResult {
+    exitCode: number;
+    stderr: string;
+    hasNonEmptyEntry: boolean;
+}
+
+function appendBoundedStderr(current: string, chunk: string): string {
+    if (current.length >= MAX_LISTING_STDERR_BYTES) {
+        return current;
+    }
+    return current + chunk.slice(0, MAX_LISTING_STDERR_BYTES - current.length);
+}
+
+function streamArchiveListingLines(
+    command: string,
+    args: readonly string[],
+    options: StreamListingOptions,
+    onLine: (line: string) => void,
+): Promise<StreamListingResult> {
+    throwIfAborted(options.signal);
+
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, [...args], {
+            cwd: options.cwd,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+                ...process.env,
+                LC_ALL: 'C',
+            },
+        });
+
+        let timedOut = false;
+        let aborted = false;
+        let spawnErr: Error | undefined;
+        let lineError: unknown;
+        let hasLineError = false;
+        let hasNonEmptyEntry = false;
+        let remainder = '';
+        let stderr = '';
+        let settled = false;
+
+        const finish = (cb: () => void): void => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            options.signal?.removeEventListener('abort', onAbort);
+            cb();
+        };
+
+        const terminateChild = (): void => {
+            if (!child.killed) {
+                child.kill('SIGTERM');
+            }
+        };
+
+        const timer = setTimeout(() => {
+            timedOut = true;
+            terminateChild();
+        }, options.timeoutMs);
+
+        const onAbort = (): void => {
+            aborted = true;
+            terminateChild();
+        };
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+
+        const handleLine = (rawLine: string): void => {
+            const cleaned = rawLine.replace(/\r$/, '');
+            if (cleaned.trim().length > 0) {
+                hasNonEmptyEntry = true;
+            }
+            onLine(cleaned);
+        };
+
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+            if (hasLineError) {
+                return;
+            }
+            const combined = remainder + chunk;
+            const lines = combined.split('\n');
+            remainder = lines.pop() ?? '';
+            for (const line of lines) {
+                try {
+                    handleLine(line);
+                } catch (err) {
+                    lineError = err;
+                    hasLineError = true;
+                    terminateChild();
+                    child.stdout.destroy();
+                    child.stderr.destroy();
+                    return;
+                }
+            }
+        });
+
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => {
+            stderr = appendBoundedStderr(stderr, chunk);
+        });
+
+        child.on('error', (err) => {
+            spawnErr = err;
+            finish(() => reject(ArchiveError.spawn(command, args, err)));
+        });
+
+        child.on('close', (code) => {
+            if (!hasLineError && remainder.length > 0) {
+                try {
+                    handleLine(remainder);
+                } catch (err) {
+                    lineError = err;
+                    hasLineError = true;
+                }
+            }
+
+            finish(() => {
+                if (hasLineError) {
+                    reject(lineError);
+                    return;
+                }
+                if (aborted || options.signal?.aborted) {
+                    reject(ArchiveError.aborted());
+                    return;
+                }
+                if (timedOut) {
+                    reject(ArchiveError.timeout(command, args, options.timeoutMs, stderr));
+                    return;
+                }
+                if (spawnErr) {
+                    reject(ArchiveError.spawn(command, args, spawnErr));
+                    return;
+                }
+                const exitCode = code ?? 1;
+                if (exitCode === 0 || (options.allowExitCodeOne && exitCode === 1)) {
+                    resolve({ exitCode, stderr, hasNonEmptyEntry });
+                    return;
+                }
+                reject(ArchiveError.commandFailed(command, args, exitCode, stderr));
+            });
+        });
+    });
 }
 
 function runArchiveCommand(
@@ -287,26 +441,20 @@ export async function extractArchive(
                 signal: options.signal,
             });
         } else if (format === 'zip') {
-            const listing = await runArchiveCommand(unzipCmd, ['-Z1', archivePath], {
-                cwd: stagingDir,
-                timeoutMs,
-                signal: options.signal,
-            }).catch((err: unknown) => {
-                // Info-ZIP exits with 1 on empty zip archives; let extract stage verify or handle empty.
-                if (
-                    err instanceof ArchiveError &&
-                    err.kind === 'command_failed' &&
-                    err.exitCode === 1
-                ) {
-                    return { stdout: '', stderr: err.stderr ?? '', exitCode: 1 };
-                }
-                throw err;
-            });
+            // Info-ZIP exits with 1 on empty zip archives; stream entry lines incrementally without maxBuffer limits.
+            const listing = await streamArchiveListingLines(
+                unzipCmd,
+                ['-Z1', archivePath],
+                {
+                    cwd: stagingDir,
+                    timeoutMs,
+                    signal: options.signal,
+                    allowExitCodeOne: true,
+                },
+                (entry) => validateArchiveEntryPaths([entry], archivePath),
+            );
 
-            const entryLines = listing.stdout.split('\n');
-            validateArchiveEntryPaths(entryLines, archivePath);
-
-            if (entryLines.some((line) => line.trim().length > 0)) {
+            if (listing.hasNonEmptyEntry) {
                 await runArchiveCommand(unzipCmd, ['-q', '-o', archivePath, '-d', stagingDir], {
                     cwd: stagingDir,
                     timeoutMs,
@@ -315,12 +463,16 @@ export async function extractArchive(
             }
         } else {
             const listArgs = buildTarArgs(format, 'list', archivePath);
-            const listing = await runArchiveCommand(tarCmd, listArgs, {
-                cwd: stagingDir,
-                timeoutMs,
-                signal: options.signal,
-            });
-            validateArchiveEntryPaths(listing.stdout.split('\n'), archivePath);
+            await streamArchiveListingLines(
+                tarCmd,
+                listArgs,
+                {
+                    cwd: stagingDir,
+                    timeoutMs,
+                    signal: options.signal,
+                },
+                (entry) => validateArchiveEntryPaths([entry], archivePath),
+            );
 
             const extractArgs = buildTarArgs(format, 'extract', archivePath, stagingDir);
             await runArchiveCommand(tarCmd, extractArgs, {

@@ -4,7 +4,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
-import { createReadOnlyExecutePermissionHandler } from '../src/agent';
+import { AgentError, createReadOnlyExecutePermissionHandler } from '../src/agent';
 import { createBugRcaApp, type BugRcaAppNotification, type BugRcaAppZenTao } from '../src/app';
 import { ConfigError, loadBugRcaConfig, resolveConfigPath, validateBugRcaConfig } from '../src/config';
 import {
@@ -13,8 +13,8 @@ import {
     type MessageEvent,
     type MessageHandler,
 } from '../src/notification';
-import { type SessionAgentClient } from '../src/session';
-import { execGit } from '../src/utils';
+import { BugSessionStore, type SessionAgentClient } from '../src/session';
+import { addWorkspaceFolder, addWorktree, execGit, resolveRef } from '../src/utils';
 import { toBugId } from '../src/zentao';
 
 test('resolveConfigPath and loadBugRcaConfig load .ts config files, resolve relative paths, and validate inputs', async () => {
@@ -45,11 +45,13 @@ export default defineConfig({
         appId: 'cli_123',
         appSecret: 'sec_456',
         maxCardMarkdownLength: 3500,
+        permissionApproval: { enabled: true, timeoutMs: 60000 },
     },
     session: {
         repoPath: './repo',
         worktreeRootDir: './worktrees',
         workspaceFilePath: './bugs.code-workspace',
+        promptTimeoutMs: 120000,
     },
     agent: {
         provider: 'opencode',
@@ -106,14 +108,19 @@ export default defineConfig({
                 validateBugRcaConfig(
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
-                        feishu: { appId: 'id', appSecret: 'sec' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            permissionApproval: { enabled: false },
+                        },
                         session: {
                             repoPath: '/r',
                             worktreeRootDir: '/w',
                             workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
                             mcpServers: [{ url: 'http://127.0.0.1:9090/mcp' }],
                         },
-                        agent: { provider: 'opencode' },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
                     },
                     tmpRoot,
                 ),
@@ -123,11 +130,16 @@ export default defineConfig({
         const withMcp = validateBugRcaConfig(
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
-                feishu: { appId: 'id', appSecret: 'sec' },
+                feishu: {
+                    appId: 'id',
+                    appSecret: 'sec',
+                    permissionApproval: { enabled: false },
+                },
                 session: {
                     repoPath: '/r',
                     worktreeRootDir: '/w',
                     workspaceFilePath: '/f',
+                    promptTimeoutMs: 60_000,
                     mcpServers: [
                         {
                             type: 'http',
@@ -137,11 +149,12 @@ export default defineConfig({
                         },
                     ],
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
             },
             tmpRoot,
         );
         assert.equal(withMcp.session.mcpServers?.[0]?.name, 'zentao');
+        assert.equal(withMcp.feishu.permissionApproval?.enabled, false);
 
         const withAllowlist = validateBugRcaConfig(
             {
@@ -149,11 +162,17 @@ export default defineConfig({
                 feishu: {
                     appId: 'id',
                     appSecret: 'sec',
+                    permissionApproval: { enabled: true, timeoutMs: 30_000 },
                     allowedUserIds: [' emp_1 ', 'emp_2'],
                     allowedOpenIds: [' ou_1 '],
                 },
-                session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
-                agent: { provider: 'opencode' },
+                session: {
+                    repoPath: '/r',
+                    worktreeRootDir: '/w',
+                    workspaceFilePath: '/f',
+                    promptTimeoutMs: 60_000,
+                },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
             },
             tmpRoot,
         );
@@ -168,10 +187,16 @@ export default defineConfig({
                         feishu: {
                             appId: 'id',
                             appSecret: 'sec',
+                            permissionApproval: { enabled: false },
                             allowedUserIds: 'emp_1',
                         },
-                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
-                        agent: { provider: 'opencode' },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
                     },
                     tmpRoot,
                 ),
@@ -186,14 +211,110 @@ export default defineConfig({
                         feishu: {
                             appId: 'id',
                             appSecret: 'sec',
+                            permissionApproval: { enabled: false },
                             allowedOpenIds: ['ou_1', '   '],
                         },
-                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
-                        agent: { provider: 'opencode' },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
                     },
                     tmpRoot,
                 ),
             /allowedOpenIds\[1\]/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode' },
+                    },
+                    tmpRoot,
+                ),
+            /agent\.timeoutMs/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /session\.promptTimeoutMs/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /feishu\.permissionApproval\.timeoutMs/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            permissionApproval: { enabled: true, timeoutMs: 60_000 },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /feishu\.permissionApproval\.timeoutMs.*session\.promptTimeoutMs/,
         );
     } finally {
         if (prevEnv === undefined) {
@@ -227,13 +348,15 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
                 feishu: {
                     appId: 'cli_123',
                     appSecret: 'sec_456',
+                    permissionApproval: { enabled: true, timeoutMs: 30_000 },
                 },
                 session: {
                     repoPath: repoDir,
                     worktreeRootDir: path.join(tmpRoot, 'worktrees'),
                     workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
                 storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
                 poller: { enabled: true, intervalMs: 60_000 },
             },
@@ -425,9 +548,11 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
                     repoPath: repoDir,
                     worktreeRootDir: path.join(tmpRoot, 'worktrees'),
                     workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
                 agent: {
                     provider: 'opencode',
+                    timeoutMs: 30_000,
                     onPermissionRequest: createReadOnlyExecutePermissionHandler(),
                 },
                 storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
@@ -592,13 +717,18 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
         const defaultCfg = validateBugRcaConfig(
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
-                feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                feishu: {
+                    appId: 'cli_1',
+                    appSecret: 'sec_1',
+                    permissionApproval: { enabled: false },
+                },
                 session: {
                     repoPath: repoDir,
                     worktreeRootDir: path.join(tmpRoot, 'worktrees-default'),
                     workspaceFilePath: path.join(tmpRoot, 'default.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
             },
             tmpRoot,
         );
@@ -609,9 +739,18 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
                 validateBugRcaConfig(
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
-                        feishu: { appId: 'cli_1', appSecret: 'sec_1' },
-                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
-                        agent: { provider: 'opencode' },
+                        feishu: {
+                            appId: 'cli_1',
+                            appSecret: 'sec_1',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
                         poller: { enabled: true, concurrency: 0 },
                     },
                     tmpRoot,
@@ -623,9 +762,18 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
                 validateBugRcaConfig(
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
-                        feishu: { appId: 'cli_1', appSecret: 'sec_1' },
-                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
-                        agent: { provider: 'opencode' },
+                        feishu: {
+                            appId: 'cli_1',
+                            appSecret: 'sec_1',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
                         poller: { enabled: true, concurrency: 1.5 },
                     },
                     tmpRoot,
@@ -636,13 +784,18 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
         const concurrentCfg = validateBugRcaConfig(
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
-                feishu: { appId: 'cli_1', appSecret: 'sec_1' },
+                feishu: {
+                    appId: 'cli_1',
+                    appSecret: 'sec_1',
+                    permissionApproval: { enabled: false },
+                },
                 session: {
                     repoPath: repoDir,
                     worktreeRootDir: path.join(tmpRoot, 'worktrees'),
                     workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
                 storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
                 poller: { enabled: true, intervalMs: 60_000, concurrency: 2 },
             },
@@ -793,8 +946,9 @@ test('createBugRcaApp delivers background poller permission requests and report 
                     repoPath: repoDir,
                     worktreeRootDir: path.join(tmpRoot, 'worktrees'),
                     workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
                 storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
                 poller: { enabled: true, intervalMs: 60_000, concurrency: 1 },
             },
@@ -946,6 +1100,7 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
                 feishu: {
                     appId: 'cli_123',
                     appSecret: 'sec_456',
+                    permissionApproval: { enabled: false },
                     allowedUserIds: ['u_allowed'],
                     allowedOpenIds: ['ou_allowed'],
                 },
@@ -953,8 +1108,9 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
                     repoPath: path.join(tmpRoot, 'repo'),
                     worktreeRootDir: path.join(tmpRoot, 'wt'),
                     workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
                 },
-                agent: { provider: 'opencode' },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
                 storage: { dbPath: ':memory:' },
             },
             tmpRoot,
@@ -1012,6 +1168,415 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
         });
         assert.deepEqual(replies, ['m_ok']);
         await app.stop();
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp settles and patches pending Feishu permission approval card when ACP turn times out', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-turn-timeout-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        await mkdir(repoDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const config = validateBugRcaConfig(
+            {
+                zentao: {
+                    baseUrl: 'https://zd.example.com',
+                    account: 'alice',
+                    password: 'secret',
+                },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    permissionApproval: {
+                        enabled: true,
+                        timeoutMs: 30_000,
+                    },
+                },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
+                },
+                agent: {
+                    provider: 'opencode',
+                    timeoutMs: 30_000,
+                    onPermissionRequest: createReadOnlyExecutePermissionHandler(),
+                },
+                storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
+                poller: { enabled: false },
+            },
+            tmpRoot,
+        );
+
+        let messageHandler: MessageHandler | undefined;
+        const patchedCards: Array<{ messageId: string; serialized: string }> = [];
+        const sentPermMessageIds: string[] = [];
+
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () => [],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'Turn timeout permission bug',
+                        status: 'active',
+                        steps: 'Reproduce',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => ({
+                onMessage: (h) => {
+                    messageHandler = h;
+                    return () => undefined;
+                },
+                onCardAction: () => () => undefined,
+                replyCard: async (_messageId, card) => {
+                    const payload = card instanceof CardBuilder ? card.build() : card;
+                    const msgId = `reply-${Date.now()}-${Math.random()}`;
+                    if (JSON.stringify(payload).includes('权限审批')) {
+                        sentPermMessageIds.push(msgId);
+                    }
+                    return { messageId: msgId };
+                },
+                sendCard: async () => ({ messageId: 'send-1' }),
+                patchCard: async (messageId, card) => {
+                    const payload = card instanceof CardBuilder ? card.build() : card;
+                    patchedCards.push({ messageId, serialized: JSON.stringify(payload) });
+                },
+                createCard: () => new CardBuilder(),
+                start: async () => undefined,
+                stop: async () => undefined,
+            }),
+            agentClientFactory: (_cwd, agentCfg): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-timeout-1',
+                    prompt: async () => {
+                        const handler = agentCfg.onPermissionRequest;
+                        assert.ok(handler);
+                        const pendingApproval = handler({
+                            sessionId: 'acp-timeout-1',
+                            toolCallId: 'tc-timeout',
+                            kind: 'execute',
+                            title: 'Run heavy script',
+                            rawInput: { command: 'sleep 999' },
+                            options: [
+                                { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+                                { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+                            ],
+                            rawRequest: {
+                                sessionId: 'acp-timeout-1',
+                                toolCall: { toolCallId: 'tc-timeout' },
+                                options: [],
+                            },
+                        });
+                        // Simulate ACP turn timing out before user clicks approval card
+                        await new Promise((resolve) => setTimeout(resolve, 20));
+                        void Promise.resolve(pendingApproval).catch(() => undefined);
+                        throw AgentError.timeout('session/prompt', 30_000);
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => {
+                        throw new Error('unused');
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        await messageHandler!({
+            messageId: 'om_trigger_timeout_perm',
+            chatId: 'oc_trigger',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/463846 analysis',
+            content: '{"text":"/463846 analysis"}',
+            raw: {},
+        });
+        await app.router.waitForIdle();
+
+        assert.equal(sentPermMessageIds.length, 1);
+        const permPatch = patchedCards.find((p) => p.messageId === sentPermMessageIds[0]);
+        assert.ok(permPatch, 'expected pending permission card to be patched');
+        assert.match(permPatch.serialized, /超时/);
+        assert.doesNotMatch(permPatch.serialized, /bugrca_permission/);
+        assert.equal(app.store.getSession(toBugId(463846))?.status, 'failed');
+        await app.stop();
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp wires onBackgroundError to emit fallback notice card when router background task throws', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-bg-error-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        await mkdir(repoDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const config = validateBugRcaConfig(
+            {
+                zentao: {
+                    baseUrl: 'https://zd.example.com',
+                    account: 'alice',
+                    password: 'secret',
+                },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    permissionApproval: { enabled: false },
+                },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
+                },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
+                storage: { dbPath: path.join(tmpRoot, 'data', 'app.sqlite') },
+                poller: { enabled: false },
+            },
+            tmpRoot,
+        );
+
+        let messageHandler: MessageHandler | undefined;
+        let sendCalls = 0;
+        const sentFallbackCards: string[] = [];
+
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () => [],
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'BG error test',
+                        status: 'active',
+                        steps: 'repro',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => ({
+                onMessage: (h) => {
+                    messageHandler = h;
+                    return () => undefined;
+                },
+                replyCard: async () => {
+                    throw new Error('reply network down');
+                },
+                sendCard: async (_target, card) => {
+                    sendCalls += 1;
+                    const payload = card instanceof CardBuilder ? card.build() : card;
+                    if (sendCalls <= 2) {
+                        throw new Error('primary sendCard down');
+                    }
+                    sentFallbackCards.push(JSON.stringify(payload));
+                    return { messageId: `bg-notice-${sendCalls}` };
+                },
+                createCard: () => new CardBuilder(),
+                start: async () => undefined,
+                stop: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        await messageHandler!({
+            messageId: 'm_bg_err_list',
+            chatId: 'oc_bg_chat',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/list',
+            content: '{"text":"/list"}',
+            raw: {},
+        });
+        await app.router.waitForIdle();
+
+        assert.equal(sentFallbackCards.length, 1);
+        assert.match(sentFallbackCards[0]!, /后台处理异常/);
+        assert.match(sentFallbackCards[0]!, /primary sendCard down/);
+        await app.stop();
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp recovers orphaned analyzing sessions on start before poller and Feishu traffic run', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-startup-recover-'));
+    try {
+        const repoDir = path.join(tmpRoot, 'repo');
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugs.code-workspace');
+        const dbPath = path.join(tmpRoot, 'data', 'app.sqlite');
+        await mkdir(repoDir, { recursive: true });
+        await mkdir(worktreeRootDir, { recursive: true });
+        await execGit(['init', '-b', 'main'], { cwd: repoDir });
+        await execGit(['config', 'user.name', 'Test'], { cwd: repoDir });
+        await execGit(['config', 'user.email', 'test@bugrca.local'], { cwd: repoDir });
+        await writeFile(path.join(repoDir, 'README.md'), 'hi\n', 'utf8');
+        await execGit(['add', 'README.md'], { cwd: repoDir });
+        await execGit(['commit', '-m', 'init'], { cwd: repoDir });
+
+        const orphanWt = path.join(worktreeRootDir, 'bug-74001');
+        const orphanBranch = 'rca/bug-74001';
+        await addWorktree(repoDir, { path: orphanWt, branch: orphanBranch, branchMode: 'reset' });
+        await addWorkspaceFolder(workspaceFilePath, { path: orphanWt, name: 'Bug#74001' });
+
+        // Simulate unclean shutdown leaving 74001 stuck in analyzing
+        const preStore = new BugSessionStore({ dbPath });
+        preStore.claimForOpen({
+            bugId: 74001,
+            title: 'Orphaned analyzing bug',
+            triggerSource: 'poller',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: orphanBranch,
+            worktreePath: orphanWt,
+        });
+        preStore.close();
+
+        const timeline: string[] = [];
+        const config = validateBugRcaConfig(
+            {
+                zentao: {
+                    baseUrl: 'https://zd.example.com',
+                    account: 'alice',
+                    password: 'secret',
+                },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    defaultUserId: 'u_owner',
+                    permissionApproval: { enabled: false },
+                },
+                session: {
+                    repoPath: repoDir,
+                    worktreeRootDir,
+                    workspaceFilePath,
+                    promptTimeoutMs: 60_000,
+                },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
+                storage: { dbPath },
+                poller: { enabled: true, intervalMs: 60_000 },
+            },
+            tmpRoot,
+        );
+
+        let polledDone!: () => void;
+        const polled = new Promise<void>((resolve) => {
+            polledDone = resolve;
+        });
+
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => {
+                    timeline.push('login');
+                },
+                getAllBugs: async () => {
+                    timeline.push('poller');
+                    return [{ id: toBugId(74001), title: 'Orphaned analyzing bug' }];
+                },
+                getBugDetail: async (bugId) => ({
+                    bug: {
+                        id: bugId,
+                        title: 'Orphaned analyzing bug',
+                        status: 'active',
+                        assignedTo: 'alice',
+                        steps: 'repro',
+                        files: {},
+                    },
+                    actions: [],
+                }),
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => ({
+                onMessage: () => () => undefined,
+                replyCard: async () => ({ messageId: 'reply-1' }),
+                sendCard: async () => ({ messageId: 'send-1' }),
+                createCard: () => new CardBuilder(),
+                start: async () => {
+                    timeline.push(`notification.start:${app.store.getSession(74001)?.status ?? 'missing'}`);
+                },
+                stop: async () => undefined,
+            }),
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => ({
+                    protocolVersion: PROTOCOL_VERSION,
+                    agentInfo: { name: 'mock', version: '1.0.0' },
+                    agentCapabilities: { loadSession: true },
+                }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-startup-rec-1',
+                    prompt: async () => {
+                        polledDone();
+                        return {
+                            sessionId: 'acp-startup-rec-1',
+                            stopReason: 'end_turn',
+                            text: '## 结论摘要\n自愈后重新分析完成。',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => {
+                        throw new Error('unused');
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        await polled;
+        const waitDeadline = Date.now() + 2_000;
+        while (app.store.getSession(74001)?.status !== 'active' && Date.now() < waitDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await app.stop();
+
+        // Recovery moved 74001 out of analyzing -> failed BEFORE notification.start(), then poller re-opened it to active
+        assert.equal(timeline[0], 'login');
+        assert.equal(timeline[1], 'notification.start:failed');
+        assert.equal(timeline[2], 'poller');
+        const postStore = new BugSessionStore({ dbPath });
+        try {
+            assert.equal(postStore.getSession(74001)?.status, 'active');
+        } finally {
+            postStore.close();
+        }
+        assert.ok(await resolveRef(repoDir, orphanBranch));
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

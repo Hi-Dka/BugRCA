@@ -7,13 +7,33 @@ import { type CardActionHandler, type MessageHandler } from './types';
 
 const log = logger.tag('EventReceiver');
 
+const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_DEDUP_MAX_ENTRIES = 2000;
+
+export interface EventReceiverOptions {
+    dedupTtlMs?: number | undefined;
+    dedupMaxEntries?: number | undefined;
+    now?: (() => number) | undefined;
+}
+
 export class EventReceiver {
     private readonly messageHandlers = new Set<MessageHandler>();
     private readonly cardActionHandlers = new Set<CardActionHandler>();
+    private readonly seenMessageIds = new Map<string, number>();
+    private readonly dedupTtlMs: number;
+    private readonly dedupMaxEntries: number;
+    private readonly now: () => number;
     private running = false;
     private startPromise: Promise<void> | undefined = undefined;
 
-    constructor(private readonly larkManager: LarkManager) {}
+    constructor(
+        private readonly larkManager: LarkManager,
+        options: EventReceiverOptions = {},
+    ) {
+        this.dedupTtlMs = options.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
+        this.dedupMaxEntries = options.dedupMaxEntries ?? DEFAULT_DEDUP_MAX_ENTRIES;
+        this.now = options.now ?? Date.now;
+    }
 
     onMessage(handler: MessageHandler): () => void {
         this.messageHandlers.add(handler);
@@ -56,6 +76,10 @@ export class EventReceiver {
                 log.debug('Received im.message.receive_v1 event');
                 try {
                     const event = parseMessageEvent(data);
+                    if (this.isDuplicateMessage(event.messageId)) {
+                        log.debug(`Dropped duplicate im.message.receive_v1 event: ${event.messageId}`);
+                        return;
+                    }
 
                     for (const handler of this.messageHandlers) {
                         try {
@@ -113,7 +137,41 @@ export class EventReceiver {
         log.info('Stopping EventReceiver');
         this.running = false;
         this.startPromise = undefined;
+        this.seenMessageIds.clear();
         await this.larkManager.closeWSClient();
+    }
+
+    private isDuplicateMessage(messageId: string): boolean {
+        if (!messageId) {
+            return false;
+        }
+        const nowMs = this.now();
+        const existingExpiresAt = this.seenMessageIds.get(messageId);
+        if (existingExpiresAt !== undefined) {
+            if (existingExpiresAt > nowMs) {
+                return true;
+            }
+            this.seenMessageIds.delete(messageId);
+        }
+
+        for (const [key, expiresAt] of this.seenMessageIds) {
+            if (expiresAt <= nowMs) {
+                this.seenMessageIds.delete(key);
+            } else {
+                break;
+            }
+        }
+
+        while (this.seenMessageIds.size >= this.dedupMaxEntries) {
+            const oldestKey = this.seenMessageIds.keys().next().value;
+            if (oldestKey === undefined) {
+                break;
+            }
+            this.seenMessageIds.delete(oldestKey);
+        }
+
+        this.seenMessageIds.set(messageId, nowMs + this.dedupTtlMs);
+        return false;
     }
 
     isRunning(): boolean {

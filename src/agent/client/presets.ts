@@ -29,8 +29,6 @@ const DEFAULT_CLIENT_INFO: AgentClientInfo = {
     version: '1.0.0',
 };
 
-const DEFAULT_TIMEOUT_MS = 120_000;
-
 const DEFAULT_OPENCODE_PERMISSIONS: OpenCodePermissionConfig = {
     '*': 'ask',
 };
@@ -93,14 +91,14 @@ function resolveArgs(config: AgentConfig, preset: ProviderPreset): string[] {
 }
 
 /**
- * 解析并校验请求默认超时时间（毫秒）；未传时使用 `DEFAULT_TIMEOUT_MS`（120000 毫秒），传入时必须为有限正数。
+ * 解析并校验请求超时时间（毫秒）；必须显式配置为有限正数，未配置时直接抛出校验错误。
  *
- * @param timeoutMs - 可选的超时毫秒数。
+ * @param timeoutMs - 显式配置的超时毫秒数。
  * @returns 校验后生效的超时毫秒数。
  */
-function resolveTimeoutMs(timeoutMs: number | undefined): number {
+function resolveTimeoutMs(timeoutMs: unknown): number {
     if (timeoutMs === undefined) {
-        return DEFAULT_TIMEOUT_MS;
+        throw AgentError.validation('agent.timeoutMs must be explicitly configured as a positive finite number');
     }
     if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         throw AgentError.validation('timeoutMs must be a positive finite number');
