@@ -246,6 +246,7 @@ export interface MarkSessionClosedInput {
 
 export interface FindFeishuBindingQuery {
     messageId?: string | undefined;
+    parentId?: string | undefined;
     rootId?: string | undefined;
     threadId?: string | undefined;
 }
@@ -701,13 +702,20 @@ export class BugSessionStore extends StorageClient {
     }
 
     /**
-     * Resolves a Feishu binding by matching `messageId`, then `rootId`, then `threadId`.
+     * Resolves a Feishu binding by matching `messageId`, then `parentId` (direct quoted message),
+     * then `rootId`, then `threadId`.
      */
     findFeishuBinding(query: FindFeishuBindingQuery): FeishuBindingRecord | undefined {
         if (query.messageId !== undefined && query.messageId.trim().length > 0) {
             const byMessage = this.findByFeishuMessageId(query.messageId);
             if (byMessage) {
                 return byMessage;
+            }
+        }
+        if (query.parentId !== undefined && query.parentId.trim().length > 0) {
+            const byParent = this.findByFeishuMessageId(query.parentId);
+            if (byParent) {
+                return byParent;
             }
         }
         if (query.rootId !== undefined && query.rootId.trim().length > 0) {

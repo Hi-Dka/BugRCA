@@ -1,0 +1,242 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import {
+    GitError,
+    addWorktree,
+    addWorkspaceFolder,
+    deleteBranch,
+    getCommonDir,
+    logger,
+    pruneWorktrees,
+    removeWorktree,
+    removeWorkspaceFolder,
+} from '../utils';
+import { type BugId, type ZenTaoBugDetailData } from '../zentao';
+import { linkBugLogToWorktree } from './bugLog';
+import { SessionError } from './errors/SessionError';
+
+const log = logger.tag('worktreeProvisioner');
+
+export type RepoLockRunner = <T>(task: () => Promise<T>) => Promise<T>;
+
+export interface WorkspaceProvisionState {
+    createdWorktreePath?: string | undefined;
+    addedWorkspacePath?: string | undefined;
+}
+
+export interface ProvisionBugWorktreeOptions {
+    repoPath: string;
+    worktreeRootDir: string;
+    workspaceFilePath: string;
+    bugId: BugId;
+    worktreePath: string;
+    branchName: string;
+    startPoint?: string | undefined;
+    signal: AbortSignal;
+    withRepoLock: RepoLockRunner;
+}
+
+export interface TeardownBugWorktreeOptions {
+    repoPath: string;
+    workspaceFilePath: string;
+    bugId: BugId;
+    worktreePath?: string | undefined;
+    branchName?: string | undefined;
+    withRepoLock: RepoLockRunner;
+}
+
+function throwIfAborted(signal: AbortSignal, bugId: BugId): void {
+    if (signal.aborted) {
+        throw SessionError.aborted(`Session operation aborted for bug ${bugId}`, bugId);
+    }
+}
+
+/**
+ * Ensures `/BugLog` is listed in `<commonDir>/info/exclude` so per-worktree symlinks stay untracked.
+ */
+export async function ensureBugLogGitExcluded(repoPath: string): Promise<void> {
+    try {
+        const commonDir = await getCommonDir(repoPath);
+        const infoDir = path.join(commonDir, 'info');
+        const excludePath = path.join(infoDir, 'exclude');
+        await mkdir(infoDir, { recursive: true });
+
+        let content = '';
+        try {
+            content = await readFile(excludePath, 'utf8');
+        } catch (err) {
+            const errno = (err as { code?: unknown } | null)?.code;
+            if (errno !== 'ENOENT') {
+                throw err;
+            }
+        }
+
+        const existingLines = content.split(/\r?\n/).map((line) => line.trim());
+        if (
+            existingLines.includes('/BugLog') ||
+            existingLines.includes('BugLog') ||
+            existingLines.includes('BugLog/')
+        ) {
+            return;
+        }
+
+        const prefix = content.length === 0 || content.endsWith('\n') ? '' : '\n';
+        await writeFile(excludePath, `${content}${prefix}/BugLog\n`, 'utf8');
+    } catch (err) {
+        log.debug(`Skipping .git/info/exclude update for ${repoPath}: ${String(err)}`);
+    }
+}
+
+/**
+ * Formats the display folder name used inside the VS Code `.code-workspace` file.
+ */
+export function formatWorkspaceFolderName(bugId: BugId, detail?: ZenTaoBugDetailData): string {
+    if (!detail) {
+        return `Bug#${bugId}`;
+    }
+    return `Bug#${bugId}: ${detail.bug.title}`;
+}
+
+/**
+ * Creates the bug's Git worktree, links `/BugLog`, and registers the initial VS Code workspace folder.
+ * Records created resources on `state` immediately so partial failures can roll back cleanly.
+ */
+export async function provisionBugWorktree(
+    options: ProvisionBugWorktreeOptions,
+    state: WorkspaceProvisionState,
+): Promise<string> {
+    const wtInfo = await options.withRepoLock(async () => {
+        throwIfAborted(options.signal, options.bugId);
+        await mkdir(options.worktreeRootDir, { recursive: true });
+        await pruneWorktrees(options.repoPath).catch((pruneErr: unknown) => {
+            log.debug(`pruneWorktrees before open failed: ${String(pruneErr)}`);
+        });
+
+        throwIfAborted(options.signal, options.bugId);
+        const info = await addWorktree(options.repoPath, {
+            path: options.worktreePath,
+            branch: options.branchName,
+            branchMode: 'reset',
+            ...(options.startPoint !== undefined && { startPoint: options.startPoint }),
+            signal: options.signal,
+        });
+        state.createdWorktreePath = info.path;
+
+        throwIfAborted(options.signal, options.bugId);
+        await ensureBugLogGitExcluded(options.repoPath);
+        await linkBugLogToWorktree(options.repoPath, info.path);
+        return info;
+    });
+
+    throwIfAborted(options.signal, options.bugId);
+    await addWorkspaceFolder(options.workspaceFilePath, {
+        path: wtInfo.path,
+        name: formatWorkspaceFolderName(options.bugId),
+    });
+    state.addedWorkspacePath = wtInfo.path;
+    return wtInfo.path;
+}
+
+/**
+ * Updates the registered VS Code workspace folder title once the ZenTao bug title has been fetched.
+ */
+export async function updateWorkspaceFolderTitle(
+    workspaceFilePath: string,
+    worktreePath: string,
+    bugId: BugId,
+    detail: ZenTaoBugDetailData,
+): Promise<void> {
+    await addWorkspaceFolder(workspaceFilePath, {
+        path: worktreePath,
+        name: formatWorkspaceFolderName(bugId, detail),
+    });
+}
+
+/**
+ * Best-effort cleanup of partially provisioned workspace entries, worktrees, and temporary branches.
+ */
+export async function rollbackBugWorktree(
+    options: {
+        repoPath: string;
+        workspaceFilePath: string;
+        bugId: BugId;
+        branchName: string;
+        withRepoLock: RepoLockRunner;
+    },
+    state: WorkspaceProvisionState,
+): Promise<void> {
+    if (state.addedWorkspacePath !== undefined) {
+        await removeWorkspaceFolder(options.workspaceFilePath, state.addedWorkspacePath).catch(
+            (wsErr: unknown) => {
+                log.warn(
+                    `Rollback failed removing workspace entry for bug ${options.bugId}: ${String(wsErr)}`,
+                );
+            },
+        );
+    }
+
+    if (state.createdWorktreePath !== undefined) {
+        const wtPathToRemove = state.createdWorktreePath;
+        await options.withRepoLock(async () => {
+            await removeWorktree(options.repoPath, wtPathToRemove, {
+                force: true,
+            }).catch((wtErr: unknown) => {
+                if (!(wtErr instanceof GitError && wtErr.kind === 'not_found')) {
+                    log.warn(
+                        `Rollback failed removing worktree for bug ${options.bugId}: ${String(wtErr)}`,
+                    );
+                }
+            });
+            await deleteBranch(options.repoPath, options.branchName, {
+                force: true,
+            }).catch(() => undefined);
+        });
+    }
+}
+
+/**
+ * Tears down workspace registration, Git worktree, and temporary branch for a closing bug session.
+ */
+export async function teardownBugWorktree(options: TeardownBugWorktreeOptions): Promise<void> {
+    if (options.worktreePath !== undefined) {
+        await removeWorkspaceFolder(options.workspaceFilePath, options.worktreePath);
+    }
+
+    if (options.worktreePath === undefined && options.branchName === undefined) {
+        return;
+    }
+
+    await options.withRepoLock(async () => {
+        if (options.worktreePath !== undefined) {
+            try {
+                await removeWorktree(options.repoPath, options.worktreePath, {
+                    force: true,
+                });
+            } catch (err) {
+                if (err instanceof GitError && err.kind === 'not_found') {
+                    await pruneWorktrees(options.repoPath);
+                } else {
+                    throw SessionError.fromError(err, {
+                        bugId: options.bugId,
+                        prefix: `Failed removing worktree for bug ${options.bugId}`,
+                    });
+                }
+            }
+        }
+
+        if (options.branchName !== undefined) {
+            try {
+                await deleteBranch(options.repoPath, options.branchName, {
+                    force: true,
+                });
+            } catch (err) {
+                if (!(err instanceof GitError && err.kind === 'not_found')) {
+                    throw SessionError.fromError(err, {
+                        bugId: options.bugId,
+                        prefix: `Failed deleting branch '${options.branchName}' for bug ${options.bugId}`,
+                    });
+                }
+            }
+        }
+    });
+}

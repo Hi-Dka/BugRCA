@@ -3,6 +3,9 @@ import type { CardActionEvent, MessageEvent, MessageSender } from './types';
 
 interface RawMessageFields {
     message_id: string;
+    root_id?: string;
+    parent_id?: string;
+    thread_id?: string;
     chat_id: string;
     chat_type: string;
     message_type: string;
@@ -53,6 +56,9 @@ interface RawCardActionTrigger {
 
 const parseRawMessage = parseShape<RawMessageFields>({
     message_id: parseString,
+    root_id: optional(parseString),
+    parent_id: optional(parseString),
+    thread_id: optional(parseString),
     chat_id: parseString,
     chat_type: parseString,
     message_type: parseString,
@@ -156,18 +162,26 @@ export function parseMessageEvent(raw: unknown): MessageEvent {
     const parsedText =
         message.message_type === 'text' ? extractTextContent(message.content) : undefined;
     const mappedSender = buildMessageSender(sender);
+    const rootId = message.root_id?.trim();
+    const parentId = message.parent_id?.trim();
+    const threadId = message.thread_id?.trim();
 
-    return {
+    const event: MessageEvent = {
         messageId: message.message_id,
         chatId: message.chat_id,
         chatType: message.chat_type,
         messageType: message.message_type,
         content: message.content,
         raw,
-        ...(parsedText !== undefined && { text: parsedText }),
-        ...(message.create_time !== undefined && { createTime: message.create_time }),
-        ...(mappedSender !== undefined && { sender: mappedSender }),
     };
+    if (rootId) event.rootId = rootId;
+    if (parentId) event.parentId = parentId;
+    if (threadId) event.threadId = threadId;
+    if (parsedText !== undefined) event.text = parsedText;
+    if (message.create_time !== undefined) event.createTime = message.create_time;
+    if (mappedSender !== undefined) event.sender = mappedSender;
+
+    return event;
 }
 
 /**

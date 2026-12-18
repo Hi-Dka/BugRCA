@@ -17,6 +17,8 @@ export default defineConfig({
         // defaultUserId: 'your_feishu_user_id',
         // defaultOpenId: 'ou_optional_open_id',
         // defaultChatId: 'oc_optional_default_chat_id',
+        // allowedUserIds: ['your_feishu_user_id'],
+        // allowedOpenIds: ['ou_optional_open_id'],
         // maxCardMarkdownLength: 4000,
         // permissionApproval: { enabled: true, timeoutMs: 180_000 },
     },

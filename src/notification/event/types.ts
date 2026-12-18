@@ -10,6 +10,12 @@ export interface MessageSender {
 export interface MessageEvent {
     /** Feishu message ID */
     messageId: string;
+    /** Root message ID of the reply/thread chain when present */
+    rootId?: string;
+    /** Parent message ID directly quoted/replied to when present */
+    parentId?: string;
+    /** Thread ID (`omt_*`) when the message belongs to a thread */
+    threadId?: string;
     /** Chat ID where the message was received */
     chatId: string;
     /** Chat type: 'p2p' (direct message) or 'group' (group chat) */

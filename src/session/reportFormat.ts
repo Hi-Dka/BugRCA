@@ -21,12 +21,6 @@ export interface ParsedStructuredReport {
     sections: StructuredReportSection[];
 }
 
-export interface CollapsedPreviewResult {
-    previewMarkdown: string;
-    collapsible: boolean;
-    totalChars: number;
-}
-
 export interface ReportPanelSplitResult {
     leadMarkdown: string;
     detailMarkdown?: string | undefined;
@@ -423,15 +417,6 @@ function extractFirstSummarySentenceText(section: StructuredReportSection): stri
     return sentenceEnd > 0 ? firstLine.slice(0, sentenceEnd).trimEnd() : firstLine.trimEnd();
 }
 
-function extractFirstSummarySentenceBlock(section: StructuredReportSection): string {
-    const headingLine = section.rawBlock.split('\n')[0]?.trim() ?? `## ${section.heading}`;
-    const firstSentence = extractFirstSummarySentenceText(section);
-    if (!firstSentence) {
-        return headingLine;
-    }
-    return `${headingLine}\n${firstSentence}`;
-}
-
 /**
  * Splits a normalized RCA report for Card JSON 2.0 `collapsible_panel` rendering:
  * - Structured reports with `结论摘要` + detail sections place only the single concise
@@ -544,69 +529,6 @@ export function splitReportForCollapsiblePanel(
         collapsible: true,
         totalChars: trimmed.length,
         panelTitle: `查看完整内容（约 ${trimmed.length} 字）`,
-    };
-}
-
-/**
- * Extracts a concise, conclusion-first preview from a structured RCA report (or falls back to
- * bounded leading lines for unstructured / interrupted output).
- */
-export function extractCollapsedReportPreview(
-    normalizedText: string,
-    limits: {
-        minCollapseChars: number;
-        minCollapseLines: number;
-        maxBriefChars: number;
-        maxBriefLines: number;
-        maxStructuredSummaryChars?: number | undefined;
-        maxStructuredSummaryLines?: number | undefined;
-    },
-): CollapsedPreviewResult {
-    const trimmed = normalizedText.trim();
-    const lines = trimmed.length > 0 ? trimmed.split('\n') : [];
-    if (trimmed.length <= limits.minCollapseChars && lines.length <= limits.minCollapseLines) {
-        return {
-            previewMarkdown: normalizedText,
-            collapsible: false,
-            totalChars: trimmed.length,
-        };
-    }
-
-    const parsed = splitStructuredReportSections(trimmed);
-    const summarySection = parsed.sections.find((section) =>
-        SUMMARY_HEADING_REGEX.test(section.heading),
-    );
-
-    if (summarySection && parsed.sections.length > 1) {
-        const structuredMaxChars = limits.maxStructuredSummaryChars ?? 560;
-        const structuredMaxLines = limits.maxStructuredSummaryLines ?? 10;
-        const singleSentenceBlock = extractFirstSummarySentenceBlock(summarySection);
-        const { text: boundedSummary } = truncateLineBudget(
-            singleSentenceBlock,
-            structuredMaxChars,
-            structuredMaxLines,
-            true,
-        );
-        const previewMarkdown = parsed.preamble
-            ? `${parsed.preamble}\n\n${boundedSummary}`
-            : boundedSummary;
-        return {
-            previewMarkdown,
-            collapsible: true,
-            totalChars: trimmed.length,
-        };
-    }
-
-    const { text: fallbackPreview } = truncateLineBudget(
-        trimmed,
-        limits.maxBriefChars,
-        limits.maxBriefLines,
-        false,
-    );
-    return {
-        previewMarkdown: fallbackPreview,
-        collapsible: true,
-        totalChars: trimmed.length,
     };
 }
 
@@ -740,42 +662,34 @@ function stripInlineBackticks(text: string): string {
         .replace(/`+/g, '');
 }
 
-function formatMarkdownInternal(
-    markdown: string,
-    mode: 'card_v1' | 'card_v2',
-): string {
+/**
+ * Formats Markdown for Feishu Card JSON 2.0 `markdown` components:
+ * - Keeps clean `#` / `##` / `###` headings and syntax-highlighted fenced code blocks
+ * - Converts GFM pipe tables into mobile-friendly bullet lists
+ * - Strips horizontal rules (`---`) and unpaired inline backticks on prose lines outside fenced blocks
+ */
+export function formatMarkdownForFeishuCardV2(markdown: string): string {
     const lines = markdown.replace(/\r\n/g, '\n').split('\n');
     const out: string[] = [];
     let inFence = false;
-    const sanitizeTableCellLine =
-        mode === 'card_v2' ? sanitizeUnpairedInlineBackticks : stripInlineBackticks;
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
 
         if (FENCE_LINE_REGEX.test(line)) {
             inFence = !inFence;
-            if (mode === 'card_v2') {
-                if (inFence && out.length > 0 && out[out.length - 1] !== '') {
-                    out.push('');
-                }
-                out.push(line.trim());
-                if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
-                    out.push('');
-                }
-            } else if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
+            if (inFence && out.length > 0 && out[out.length - 1] !== '') {
+                out.push('');
+            }
+            out.push(line.trim());
+            if (!inFence && out.length > 0 && out[out.length - 1] !== '') {
                 out.push('');
             }
             continue;
         }
 
         if (inFence) {
-            const trimmedCode = line.trimEnd();
-            if (mode === 'card_v2') {
-                out.push(trimmedCode);
-            } else {
-                out.push(trimmedCode.length > 0 ? `> ${trimmedCode}` : '>');
-            }
+            out.push(line.trimEnd());
             continue;
         }
 
@@ -798,7 +712,7 @@ function formatMarkdownInternal(
             }
             const bullets = convertTableBlockToBullets(headers, tableRows);
             if (bullets.length > 0) {
-                out.push(...bullets.map(sanitizeTableCellLine));
+                out.push(...bullets.map(sanitizeUnpairedInlineBackticks));
                 i = rowIdx - 1;
                 continue;
             }
@@ -816,52 +730,20 @@ function formatMarkdownInternal(
         if (headingMatch && headingMatch[1] && headingMatch[2]) {
             const level = headingMatch[1].length;
             const title = stripInlineBackticks(headingMatch[2].replace(/#+$/, '').trim());
-            if (mode === 'card_v2') {
-                if (out.length > 0 && out[out.length - 1] !== '') {
-                    out.push('');
-                }
-                const cappedLevel = Math.min(level, 3);
-                out.push(`${'#'.repeat(cappedLevel)} ${title}`);
-            } else if (level <= 2) {
-                if (out.length > 0 && out[out.length - 1] !== '') {
-                    out.push('');
-                }
-                out.push(`**▸ ${title}**`);
-            } else {
-                out.push(`**• ${title}**`);
+            if (out.length > 0 && out[out.length - 1] !== '') {
+                out.push('');
             }
+            const cappedLevel = Math.min(level, 3);
+            out.push(`${'#'.repeat(cappedLevel)} ${title}`);
             continue;
         }
 
-        out.push(
-            mode === 'card_v2' ? sanitizeUnpairedInlineBackticks(line) : stripInlineBackticks(line),
-        );
+        out.push(sanitizeUnpairedInlineBackticks(line));
     }
 
-    if (mode === 'card_v2' && inFence) {
+    if (inFence) {
         out.push('```');
     }
 
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
-/**
- * Converts standard Markdown into Feishu `lark_md`-friendly card markup:
- * - Transforms `#`/`##` headings into bold section titles (`**▸ ...**`) and `###`/`####` into `**• ...**`
- * - Converts Markdown tables into clean bullet lists (Feishu `lark_md` does not render GFM tables)
- * - Strips fenced code delimiters (` ``` `) and renders code/log blocks as quoted lines (`> ...`)
- * - Strips inline backticks (`` ` `` / ` `` `) because Feishu cards render them literally
- */
-export function formatMarkdownForFeishuCard(markdown: string): string {
-    return formatMarkdownInternal(markdown, 'card_v1');
-}
-
-/**
- * Formats Markdown for Feishu Card JSON 2.0 `markdown` components:
- * - Keeps clean `#` / `##` / `###` headings and syntax-highlighted fenced code blocks
- * - Converts GFM pipe tables into mobile-friendly bullet lists
- * - Strips stray inline backticks on prose lines outside fenced code blocks
- */
-export function formatMarkdownForFeishuCardV2(markdown: string): string {
-    return formatMarkdownInternal(markdown, 'card_v2');
 }

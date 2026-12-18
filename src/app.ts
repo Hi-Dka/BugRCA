@@ -100,6 +100,12 @@ export function createBugRcaApp(
               ...(config.feishu.defaultChatId !== undefined && {
                   defaultChatId: config.feishu.defaultChatId,
               }),
+              ...(config.feishu.allowedUserIds !== undefined && {
+                  allowedUserIds: config.feishu.allowedUserIds,
+              }),
+              ...(config.feishu.allowedOpenIds !== undefined && {
+                  allowedOpenIds: config.feishu.allowedOpenIds,
+              }),
               ...(config.feishu.permissionApproval?.timeoutMs !== undefined && {
                   approvalTimeoutMs: config.feishu.permissionApproval.timeoutMs,
               }),
@@ -157,6 +163,12 @@ export function createBugRcaApp(
         }),
         ...(config.feishu.defaultChatId !== undefined && {
             defaultChatId: config.feishu.defaultChatId,
+        }),
+        ...(config.feishu.allowedUserIds !== undefined && {
+            allowedUserIds: config.feishu.allowedUserIds,
+        }),
+        ...(config.feishu.allowedOpenIds !== undefined && {
+            allowedOpenIds: config.feishu.allowedOpenIds,
         }),
         ...(config.feishu.maxCardMarkdownLength !== undefined && {
             maxCardMarkdownLength: config.feishu.maxCardMarkdownLength,

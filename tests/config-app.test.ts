@@ -142,6 +142,59 @@ export default defineConfig({
             tmpRoot,
         );
         assert.equal(withMcp.session.mcpServers?.[0]?.name, 'zentao');
+
+        const withAllowlist = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                feishu: {
+                    appId: 'id',
+                    appSecret: 'sec',
+                    allowedUserIds: [' emp_1 ', 'emp_2'],
+                    allowedOpenIds: [' ou_1 '],
+                },
+                session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
+                agent: { provider: 'opencode' },
+            },
+            tmpRoot,
+        );
+        assert.deepEqual(withAllowlist.feishu.allowedUserIds, ['emp_1', 'emp_2']);
+        assert.deepEqual(withAllowlist.feishu.allowedOpenIds, ['ou_1']);
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            allowedUserIds: 'emp_1',
+                        },
+                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
+                        agent: { provider: 'opencode' },
+                    },
+                    tmpRoot,
+                ),
+            /allowedUserIds/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            appId: 'id',
+                            appSecret: 'sec',
+                            allowedOpenIds: ['ou_1', '   '],
+                        },
+                        session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
+                        agent: { provider: 'opencode' },
+                    },
+                    tmpRoot,
+                ),
+            /allowedOpenIds\[1\]/,
+        );
     } finally {
         if (prevEnv === undefined) {
             delete process.env['BUGRCA_CONFIG'];
@@ -879,6 +932,86 @@ test('createBugRcaApp delivers background poller permission requests and report 
         assert.equal(sentCards[0]?.target, 'user_id:emp_007');
         assert.equal(sentCards[1]?.target, 'chat_id:oc_dm_emp_007');
         assert.match(JSON.stringify(sentCards[1]?.card), /完成后台分析/);
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to FeishuRouter', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-allowlist-'));
+    try {
+        const config = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'sec' },
+                feishu: {
+                    appId: 'cli_123',
+                    appSecret: 'sec_456',
+                    allowedUserIds: ['u_allowed'],
+                    allowedOpenIds: ['ou_allowed'],
+                },
+                session: {
+                    repoPath: path.join(tmpRoot, 'repo'),
+                    worktreeRootDir: path.join(tmpRoot, 'wt'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                },
+                agent: { provider: 'opencode' },
+                storage: { dbPath: ':memory:' },
+            },
+            tmpRoot,
+        );
+
+        let messageHandler: MessageHandler | undefined;
+        const replies: string[] = [];
+        const app = createBugRcaApp(config, {
+            createZenTaoClient: () => ({
+                login: async () => undefined,
+                getAllBugs: async () => [],
+                getBugDetail: async () => {
+                    throw new Error('unused');
+                },
+                downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+            }),
+            createNotificationClient: () => ({
+                onMessage: (h) => {
+                    messageHandler = h;
+                    return () => undefined;
+                },
+                replyCard: async (messageId) => {
+                    replies.push(messageId);
+                    return { messageId: `reply_${replies.length}` };
+                },
+                createCard: () => new CardBuilder(),
+                start: async () => undefined,
+                stop: async () => undefined,
+            }),
+        });
+
+        await app.start();
+        assert.ok(messageHandler);
+        await messageHandler({
+            messageId: 'm_denied',
+            chatId: 'oc_1',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/help',
+            content: '{"text":"/help"}',
+            sender: { userId: 'u_other', openId: 'ou_other' },
+            raw: {},
+        });
+        assert.deepEqual(replies, []);
+
+        await messageHandler({
+            messageId: 'm_ok',
+            chatId: 'oc_1',
+            chatType: 'p2p',
+            messageType: 'text',
+            text: '/help',
+            content: '{"text":"/help"}',
+            sender: { openId: 'ou_allowed' },
+            raw: {},
+        });
+        assert.deepEqual(replies, ['m_ok']);
+        await app.stop();
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

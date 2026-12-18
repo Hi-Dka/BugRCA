@@ -29,6 +29,10 @@ export interface FeishuPermissionApprovalConfig {
 export interface FeishuAppConfig extends NotificationConfig {
     maxCardMarkdownLength?: number | undefined;
     permissionApproval?: FeishuPermissionApprovalConfig | undefined;
+    /** Optional allowlist of Feishu `user_id` values permitted to invoke p2p commands and card actions. */
+    allowedUserIds?: readonly string[] | undefined;
+    /** Optional allowlist of Feishu `open_id` values permitted to invoke p2p commands and card actions. */
+    allowedOpenIds?: readonly string[] | undefined;
 }
 
 /**

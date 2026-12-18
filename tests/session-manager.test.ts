@@ -39,6 +39,11 @@ import {
     type SessionAgentSession,
     type SessionZenTaoClient,
 } from '../src/session';
+import {
+    RCA_OUTPUT_CONTRACT,
+    defaultFallbackPrompt,
+    defaultInitialPrompt,
+} from '../src/session/prompts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1558,4 +1563,113 @@ test('report.md and summary record initial/cold-force/interrupted-resume analyse
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });
     }
+});
+
+test('prompt templates, bug-rca-instructions.md, and SKILL.md stay aligned with RCA_OUTPUT_CONTRACT', async () => {
+    const repoRoot = path.resolve(import.meta.dirname, '..');
+    const instructionsMd = await readFile(path.join(repoRoot, 'prompts/bug-rca-instructions.md'), 'utf8');
+    const skillMd = await readFile(path.join(repoRoot, 'prompts/skills/bug-rca/SKILL.md'), 'utf8');
+
+    const sampleInitialPrompt = defaultInitialPrompt({
+        bugId: toBugId(90001),
+        detail: {
+            bug: {
+                id: toBugId(90001),
+                title: 'Sample bug',
+                status: 'active',
+                steps: '<p>step</p>',
+                openedBuild: 'trunk',
+                files: {},
+            },
+            actions: [],
+        },
+        worktreePath: '/tmp/wt-90001',
+        bugLogDir: '/tmp/BugLog/90001/20261218-000000',
+        downloadedFiles: [],
+    });
+    const sampleFallbackPrompt = defaultFallbackPrompt({
+        session: {
+            bugId: toBugId(90001),
+            title: 'Sample bug',
+            status: 'active',
+            triggerSource: 'feishu',
+            trackAssigntome: false,
+            provider: 'opencode',
+            bugLogDir: '/tmp/BugLog/90001/20261218-000000',
+            summary: '## 结论摘要\n旧总结。',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+        userPrompt: '为什么超时？',
+    });
+
+    const summaryLimitToken = `<= ${RCA_OUTPUT_CONTRACT.summaryMaxChars}`;
+    const followupLimitToken = `<= ${RCA_OUTPUT_CONTRACT.followupMaxChars}`;
+    const bulletRangeToken = `${RCA_OUTPUT_CONTRACT.detailBullets[0]}-${RCA_OUTPUT_CONTRACT.detailBullets[1]}`;
+    const snippetRangeToken = `${RCA_OUTPUT_CONTRACT.fencedSnippetLines[0]}-${RCA_OUTPUT_CONTRACT.fencedSnippetLines[1]}`;
+    const sentenceRangeToken = `${RCA_OUTPUT_CONTRACT.followupSentences[0]}-${RCA_OUTPUT_CONTRACT.followupSentences[1]}`;
+
+    const artifacts = [
+        { name: 'defaultInitialPrompt', text: sampleInitialPrompt, isInitial: true },
+        { name: 'defaultFallbackPrompt', text: sampleFallbackPrompt, isInitial: false },
+        { name: 'prompts/bug-rca-instructions.md', text: instructionsMd, isInitial: true },
+        { name: 'prompts/skills/bug-rca/SKILL.md', text: skillMd, isInitial: true },
+    ];
+
+    for (const artifact of artifacts) {
+        assert.ok(
+            artifact.text.includes(RCA_OUTPUT_CONTRACT.cardFormat),
+            `${artifact.name} must reference ${RCA_OUTPUT_CONTRACT.cardFormat}`,
+        );
+        assert.ok(
+            artifact.text.includes(followupLimitToken),
+            `${artifact.name} must enforce ${followupLimitToken}`,
+        );
+        assert.ok(
+            artifact.text.includes(sentenceRangeToken),
+            `${artifact.name} must specify ${sentenceRangeToken} follow-up sentences`,
+        );
+        assert.ok(
+            artifact.text.includes(snippetRangeToken),
+            `${artifact.name} must specify ${snippetRangeToken} line fenced snippets`,
+        );
+        assert.ok(
+            artifact.text.includes('---'),
+            `${artifact.name} must forbid horizontal rules (---)`,
+        );
+        assert.match(
+            artifact.text,
+            /pipe tables|管道表格/i,
+            `${artifact.name} must forbid Markdown pipe tables`,
+        );
+        assert.match(
+            artifact.text,
+            /inline code|行内代码/i,
+            `${artifact.name} must permit sparse inline code`,
+        );
+
+        if (artifact.isInitial) {
+            assert.ok(
+                artifact.text.includes(summaryLimitToken),
+                `${artifact.name} must enforce ${summaryLimitToken}`,
+            );
+            assert.ok(
+                artifact.text.includes(RCA_OUTPUT_CONTRACT.summaryHeading),
+                `${artifact.name} must include ${RCA_OUTPUT_CONTRACT.summaryHeading}`,
+            );
+            for (const heading of RCA_OUTPUT_CONTRACT.detailHeadings) {
+                assert.ok(
+                    artifact.text.includes(heading),
+                    `${artifact.name} must include ${heading}`,
+                );
+            }
+            assert.ok(
+                artifact.text.includes(bulletRangeToken),
+                `${artifact.name} must specify ${bulletRangeToken} points per detail section`,
+            );
+        }
+    }
+
+    // Ensure SKILL.md does not regress into banning inline code in follow-up Q&A turns
+    assert.doesNotMatch(skillMd, /short plain-text sentences/i);
 });

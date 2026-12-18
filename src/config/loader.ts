@@ -47,6 +47,24 @@ function assertOptionalNonEmptyString(
     return assertNonEmptyString(value, fieldPath, configPath);
 }
 
+function assertOptionalNonEmptyStringArray(
+    value: unknown,
+    fieldPath: string,
+    configPath?: string,
+): string[] | undefined {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (!Array.isArray(value)) {
+        throw new ConfigError(`${fieldPath} must be an array of non-empty strings`, configPath);
+    }
+    const normalized: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+        normalized.push(assertNonEmptyString(value[i], `${fieldPath}[${i}]`, configPath));
+    }
+    return normalized;
+}
+
 function assertOptionalPositiveNumber(
     value: unknown,
     fieldPath: string,
@@ -151,6 +169,16 @@ export function validateBugRcaConfig(
     const maxCardMarkdownLength = assertOptionalPositiveNumber(
         rawFeishu['maxCardMarkdownLength'],
         'feishu.maxCardMarkdownLength',
+        configPath,
+    );
+    const allowedUserIds = assertOptionalNonEmptyStringArray(
+        rawFeishu['allowedUserIds'],
+        'feishu.allowedUserIds',
+        configPath,
+    );
+    const allowedOpenIds = assertOptionalNonEmptyStringArray(
+        rawFeishu['allowedOpenIds'],
+        'feishu.allowedOpenIds',
         configPath,
     );
     const rawPermissionApproval = rawFeishu['permissionApproval'];
@@ -260,6 +288,8 @@ export function validateBugRcaConfig(
         ...(feishuDefaultOpenId !== undefined && { defaultOpenId: feishuDefaultOpenId }),
         ...(feishuDefaultChatId !== undefined && { defaultChatId: feishuDefaultChatId }),
         ...(maxCardMarkdownLength !== undefined && { maxCardMarkdownLength }),
+        ...(allowedUserIds !== undefined && { allowedUserIds }),
+        ...(allowedOpenIds !== undefined && { allowedOpenIds }),
         ...(rawPermissionApproval !== undefined && {
             permissionApproval: {
                 ...(permissionApprovalEnabled !== undefined && {

@@ -7,7 +7,7 @@ import {
     resolveDefaultReceiverTarget,
     type LarkManager,
 } from '../src/notification';
-import { parseCardActionEvent } from '../src/notification/event/parsers';
+import { parseCardActionEvent, parseMessageEvent } from '../src/notification/event/parsers';
 
 test('MessageApi retries transient socket hang up with the same idempotency uuid', async () => {
     const seenUuids: Array<string | undefined> = [];
@@ -301,4 +301,85 @@ test('CardBuilder emits valid Feishu Card JSON 2.0 payloads without deprecated 1
     assert.doesNotMatch(json, /"tag":"note"/);
     assert.doesNotMatch(json, /"tag":"action"/);
     assert.doesNotMatch(json, /"fields":/);
+});
+
+test('parseMessageEvent and MessageApi propagate reply/thread context fields (rootId, parentId, threadId)', async () => {
+    const withContext = parseMessageEvent({
+        message: {
+            message_id: 'om_user_reply_2',
+            root_id: 'om_root_1',
+            parent_id: 'om_bot_card_1',
+            thread_id: 'omt_thread_1',
+            chat_id: 'oc_p2p_1',
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: JSON.stringify({ text: '为什么句柄为 -1？' }),
+        },
+        sender: {
+            sender_id: { open_id: 'ou_1', user_id: 'u_1' },
+            sender_type: 'user',
+        },
+    });
+    assert.equal(withContext.messageId, 'om_user_reply_2');
+    assert.equal(withContext.rootId, 'om_root_1');
+    assert.equal(withContext.parentId, 'om_bot_card_1');
+    assert.equal(withContext.threadId, 'omt_thread_1');
+    assert.equal(withContext.text, '为什么句柄为 -1？');
+
+    const withoutContext = parseMessageEvent({
+        message: {
+            message_id: 'om_user_plain',
+            root_id: '   ',
+            chat_id: 'oc_p2p_1',
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: JSON.stringify({ text: '/help' }),
+        },
+    });
+    assert.equal('rootId' in withoutContext, false);
+    assert.equal('parentId' in withoutContext, false);
+    assert.equal('threadId' in withoutContext, false);
+
+    const manager = {
+        getClient: () => ({
+            im: {
+                message: {
+                    reply: async () => ({
+                        code: 0,
+                        data: {
+                            message_id: 'om_reply_card_9',
+                            root_id: 'om_root_1',
+                            parent_id: 'om_user_reply_2',
+                            thread_id: 'omt_thread_1',
+                            chat_id: 'oc_p2p_1',
+                            create_time: '1700000000000',
+                        },
+                    }),
+                    create: async () => ({
+                        code: 0,
+                        data: {
+                            message_id: 'om_send_card_1',
+                            thread_id: 'omt_new_1',
+                            chat_id: 'oc_p2p_1',
+                        },
+                    }),
+                },
+            },
+        }),
+        getConfig: () => ({ appId: 'id', appSecret: 'sec', defaultChatId: 'oc_p2p_1' }),
+    } as unknown as LarkManager;
+
+    const api = new MessageApi(manager, { maxRetries: 0 });
+    const replied = await api.replyCard('om_user_reply_2', { elements: [] });
+    assert.equal(replied.messageId, 'om_reply_card_9');
+    assert.equal(replied.rootId, 'om_root_1');
+    assert.equal(replied.parentId, 'om_user_reply_2');
+    assert.equal(replied.threadId, 'omt_thread_1');
+    assert.equal(replied.chatId, 'oc_p2p_1');
+    assert.equal(replied.createTime, '1700000000000');
+
+    const sent = await api.sendCard(undefined, { elements: [] });
+    assert.equal(sent.messageId, 'om_send_card_1');
+    assert.equal(sent.threadId, 'omt_new_1');
+    assert.equal('rootId' in sent, false);
 });

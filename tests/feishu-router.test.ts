@@ -41,7 +41,6 @@ import {
     buildZenTaoBugUrl,
     formatBugCardHeaderTitle,
     formatLocalTimestamp,
-    formatMarkdownForFeishuCard,
     parseFeishuCommand,
     truncateCardMarkdown,
     type FeishuNotificationAdapter,
@@ -170,6 +169,57 @@ test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact c
         assert.equal(multiWord.bugId, 59888);
         assert.equal(multiWord.prompt, 'close button fails to save\nLine 2');
     }
+
+    // Bound quote-reply context: non-slash text routes as prompt (even "status"/"close"),
+    // slash shortcuts (/analysis, /force, /close) execute actions, global & explicit /<id> keep priority,
+    // and unknown /foo yields unknown_reply_command
+    const boundBugId = toBugId(59888);
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: 'status' }), { boundBugId }),
+        { kind: 'prompt', bugId: boundBugId, prompt: 'status', rawText: 'status' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: 'close 为什么没生效？' }), { boundBugId }),
+        {
+            kind: 'prompt',
+            bugId: boundBugId,
+            prompt: 'close 为什么没生效？',
+            rawText: 'close 为什么没生效？',
+        },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/close' }), { boundBugId }),
+        { kind: 'close', bugId: boundBugId, rawText: '/close' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/force' }), { boundBugId }),
+        { kind: 'force', bugId: boundBugId, rawText: '/force' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/analysis' }), { boundBugId }),
+        { kind: 'analysis', bugId: boundBugId, rawText: '/analysis' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/status' }), { boundBugId }),
+        { kind: 'list', rawText: '/status' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/help' }), { boundBugId }),
+        { kind: 'help', rawText: '/help' },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/12345 查另一个单' }), { boundBugId }),
+        {
+            kind: 'prompt',
+            bugId: toBugId(12345),
+            prompt: '查另一个单',
+            rawText: '/12345 查另一个单',
+        },
+    );
+    assert.deepEqual(
+        parseFeishuCommand(makeMessageEvent({ text: '/foo' }), { boundBugId }),
+        { kind: 'invalid', reason: 'unknown_reply_command', bugId: boundBugId },
+    );
 });
 
 test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, and formats local timestamps', () => {
@@ -341,6 +391,7 @@ function assertCollapsiblePanelsValid(payload: FeishuCardV2Payload): void {
 
 interface RecordedReply {
     messageId: string;
+    assignedMessageId: string;
     payload: FeishuCardV2Payload;
 }
 
@@ -348,6 +399,8 @@ class FakeNotificationAdapter implements FeishuNotificationAdapter {
     private readonly handlers = new Set<MessageHandler>();
     private readonly cardActionHandlers = new Set<CardActionHandler>();
     public readonly replies: RecordedReply[] = [];
+    public readonly patchedCards: Array<{ messageId: string; payload: FeishuCardV2Payload }> = [];
+    public failPatch = false;
     private seq = 0;
 
     onMessage(handler: MessageHandler): () => void {
@@ -379,8 +432,26 @@ class FakeNotificationAdapter implements FeishuNotificationAdapter {
                   ? JSON.parse(card)
                   : card
         ) as FeishuCardV2Payload;
-        this.replies.push({ messageId, payload });
-        return { messageId: `om_reply_${++this.seq}` };
+        const assignedMessageId = `om_reply_${++this.seq}`;
+        this.replies.push({ messageId, assignedMessageId, payload });
+        return { messageId: assignedMessageId };
+    }
+
+    async patchCard(
+        messageId: string,
+        card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+    ): Promise<void> {
+        if (this.failPatch) {
+            throw new Error('patchCard unavailable');
+        }
+        const payload = (
+            card instanceof CardBuilder
+                ? card.build()
+                : typeof card === 'string'
+                  ? JSON.parse(card)
+                  : card
+        ) as FeishuCardV2Payload;
+        this.patchedCards.push({ messageId, payload });
     }
 
     async sendCard(
@@ -625,6 +696,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59002_force', text: '/59002 force' }),
             );
+            await router.waitForIdle();
             assert.equal(store.getSession(59002)?.status, 'force');
             assert.equal(notification.repliesFor('m_59002_force')[0]?.payload.header?.template, 'green');
             assert.equal(
@@ -642,6 +714,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59002_close', text: '/59002 close' }),
             );
+            await router.waitForIdle();
             assert.equal(store.getSession(59002)?.status, 'force_closed');
             assert.equal(notification.repliesFor('m_59002_close')[0]?.payload.header?.template, 'grey');
 
@@ -724,6 +797,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             await notification.emit(
                 makeMessageEvent({ messageId: 'm_59999_chat', text: '/59999 why?' }),
             );
+            await router.waitForIdle();
             assert.equal(notification.repliesFor('m_59999_close')[0]?.payload.header?.template, 'grey');
             assert.equal(notification.repliesFor('m_59999_chat')[0]?.payload.header?.template, 'orange');
             assert.equal(store.getSession(59999), undefined);
@@ -1145,22 +1219,14 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     assert.match(presentation.detailMarkdown, /^### 日志证据/m);
     assert.match(presentation.detailMarkdown, /```cpp\nint ret = wait_first_cts\(\);\n```/);
 
-    // Card 1.0 text cleaner + Card 2.0 Markdown converter
-    const formattedFull = formatMarkdownForFeishuCard(normalized);
-    assert.doesNotMatch(formattedFull, /^##\s/m);
-    assert.doesNotMatch(formattedFull, /```/);
-    assert.doesNotMatch(formattedFull, /\| :--- \|/);
-    assert.match(formattedFull, /\*\*▸ 关键证据\*\*/);
-    assert.match(formattedFull, /\*\*• 日志证据\*\*/);
-    assert.match(formattedFull, /\*\*20250618-004404\.log\*\*/);
-    assert.doesNotMatch(formattedFull, /`/);
-    assert.match(formattedFull, /^> int ret = wait_first_cts\(\);$/m);
-
+    // Card 2.0 Markdown converter: preserves headings, paired inline code, and fenced blocks while converting tables & rules
     const formattedV2 = formatMarkdownForFeishuCardV2(normalized);
     assert.match(formattedV2, /^## 关键证据/m);
     assert.match(formattedV2, /^### 日志证据/m);
+    assert.doesNotMatch(formattedV2, /\| :--- \|/);
     assert.match(formattedV2, /\*\*`20250618-004404\.log`\*\*/);
     assert.match(formattedV2, /```cpp\nint ret = wait_first_cts\(\);\n```/);
+    assert.doesNotMatch(formatMarkdownForFeishuCardV2('结论摘要\n---\n详情'), /^---$/m);
 
     // Structured report.md omits redundant "## 根因分析" wrapper and strips cleanly on reload
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'bugrca-report-format-'));
@@ -1780,6 +1846,328 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
 
         // Read-only status queries must never invoke AI agent turns
         assert.equal(agentInvocations, 0);
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('FeishuRouter routes quote-replies via bound context without repeating /<bugId>', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-quote-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+        const seenPrompts: Array<{ sessionId: string; prompt: string }> = [];
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Quoted Bug ${bugId}`,
+                    status: 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-quote-1',
+                    prompt: async () => makePromptResult('acp-quote-1', '## 结论摘要\n首轮完成。'),
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (input) => {
+                        const text = typeof input === 'string' ? input : JSON.stringify(input);
+                        seenPrompts.push({ sessionId, prompt: text });
+                        return makePromptResult(sessionId, `追问答复: ${text}`);
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentao,
+            zentaoBaseUrl: 'https://zd.example.com',
+        });
+        router.start();
+
+        // Start session 62001 normally
+        await notification.emit(
+            makeMessageEvent({ messageId: 'm_62001_ana', text: '/62001 analysis' }),
+        );
+        await router.waitForIdle();
+
+        // Send /status (global card) -> must not be bound
+        await notification.emit(makeMessageEvent({ messageId: 'm_global_status', text: '/status' }));
+        await router.waitForIdle();
+        assert.equal(store.findFeishuBinding({ messageId: 'm_global_status' }), undefined);
+
+        // 1. Plain quote-reply targeting the BOT's outbound report card (not only user's inbound msg)
+        const outboundCompletionCardId = notification.repliesFor('m_62001_ana')[1]!.assignedMessageId;
+        const outboundProgressCardId = notification.repliesFor('m_62001_ana')[0]!.assignedMessageId;
+        assert.ok(store.findByFeishuMessageId(outboundCompletionCardId));
+        assert.ok(store.findByFeishuMessageId(outboundProgressCardId));
+        assert.equal(notification.patchedCards.length, 1);
+        assert.equal(notification.patchedCards[0]?.messageId, outboundProgressCardId);
+        assert.equal(notification.patchedCards[0]?.payload.header?.template, 'green');
+        assert.match(cardText(notification.patchedCards[0]!.payload), /分析已完成/);
+
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q1',
+                parentId: outboundCompletionCardId,
+                rootId: 'm_62001_ana',
+                text: 'status',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(seenPrompts.length, 1);
+        assert.equal(seenPrompts[0]?.prompt, 'status');
+        assert.match(cardText(notification.repliesFor('m_q1')[0]!.payload), /追问答复: status/);
+
+        // 1b. Single-bug /<id> status card is also bound so replying to it works; patchCard error degrades gracefully
+        notification.failPatch = true;
+        await notification.emit(makeMessageEvent({ messageId: 'm_62001_status', text: '/62001 status' }));
+        await router.waitForIdle();
+        const statusCardMsgId = notification.repliesFor('m_62001_status')[0]!.assignedMessageId;
+        assert.equal(store.findByFeishuMessageId(statusCardMsgId)?.bugId, 62001);
+
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q_from_status',
+                parentId: statusCardMsgId,
+                text: '再查一下日志',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(seenPrompts.length, 2);
+        assert.equal(seenPrompts[1]?.prompt, '再查一下日志');
+
+        // 1c. Cold analysis with failing patchCard still delivers final report card
+        await notification.emit(makeMessageEvent({ messageId: 'm_62002_ana', text: '/62002 analysis' }));
+        await router.waitForIdle();
+        assert.equal(notification.repliesFor('m_62002_ana').length, 2);
+        assert.equal(notification.repliesFor('m_62002_ana')[1]?.payload.header?.template, 'green');
+        notification.failPatch = false;
+
+        // 2. Unrecognized slash shortcut in bound reply returns guidance without hitting agent
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q_bad_cmd',
+                parentId: 'm_62001_ana',
+                text: '/unknown',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(seenPrompts.length, 2);
+        assert.equal(notification.repliesFor('m_q_bad_cmd')[0]?.payload.header?.template, 'orange');
+        assert.match(cardText(notification.repliesFor('m_q_bad_cmd')[0]!.payload), /未识别的引用快捷指令/);
+
+        // 3. Global /status inside a bound reply executes global list instead of prompt
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q_global',
+                parentId: 'm_62001_ana',
+                text: '/status',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(
+            notification.repliesFor('m_q_global')[0]?.payload.header?.title.content,
+            'Bug 状态列表',
+        );
+
+        // 4. Reply to unbound /status message falls back to help card safely
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q_unbound',
+                parentId: 'm_global_status',
+                text: '为什么报错？',
+            }),
+        );
+        assert.equal(
+            notification.repliesFor('m_q_unbound')[0]?.payload.header?.title.content,
+            'BugRCA 指令说明',
+        );
+
+        // 5. Slash shortcut /close in bound reply closes 62001
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_q_close',
+                parentId: 'm_62001_ana',
+                text: '/close',
+            }),
+        );
+        await router.waitForIdle();
+        assert.equal(store.getSession(62001)?.status, 'force_closed');
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and protects static default target', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-auth-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const worktreeRootDir = path.join(tmpRoot, 'worktrees');
+        const workspaceFilePath = path.join(tmpRoot, 'bugrca.code-workspace');
+
+        let releaseAnalysis!: () => void;
+        const analysisBlocker = new Promise<void>((resolve) => {
+            releaseAnalysis = resolve;
+        });
+        let startedAnalysis!: () => void;
+        const analysisStarted = new Promise<void>((resolve) => {
+            startedAnalysis = resolve;
+        });
+
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: `Auth Bug ${bugId}`,
+                    status: 'active',
+                    steps: 'Steps',
+                    assignedTo: 'alice',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir,
+            workspaceFilePath,
+            agent: { provider: 'opencode' },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-auth-1',
+                    prompt: async () => {
+                        startedAnalysis();
+                        await analysisBlocker;
+                        return {
+                            sessionId: 'acp-auth-1',
+                            stopReason: 'end_turn',
+                            text: '## 结论摘要\n分析完成。',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'end_turn' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async () => makePromptResult(sessionId, 'ok'),
+                }),
+                close: async () => {
+                    await new Promise((resolve) => setTimeout(resolve, 60));
+                },
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentao,
+            defaultUserId: 'u_owner',
+            allowedUserIds: ['u_owner'],
+            allowedOpenIds: ['ou_trusted'],
+        });
+        router.start();
+
+        // 1. Unauthorized sender cannot trigger commands, card actions, or overwrite default target
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_unauth_help',
+                text: '/help',
+                sender: { userId: 'u_stranger', openId: 'ou_stranger' },
+            }),
+        );
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_unauth_ana',
+                text: '/63001 analysis',
+                sender: { userId: 'u_stranger', openId: 'ou_stranger' },
+            }),
+        );
+        assert.equal(notification.replies.length, 0);
+        assert.equal(store.getSession(63001), undefined);
+        assert.equal(store.getDefaultFeishuTarget(), undefined);
+
+        const deniedCardAction = await notification.emitCardAction({
+            userId: 'u_stranger',
+            openId: 'ou_stranger',
+            actionTag: 'button',
+            actionValue: { kind: 'bugrca_continue', bugId: 63001 },
+            raw: {},
+        });
+        assert.match(String((deniedCardAction?.['toast'] as { content?: string })?.content), /无权限/);
+
+        // 2. Authorized sender works, and static defaultUserId protects store default target from overwrite
+        await notification.emit(
+            makeMessageEvent({
+                messageId: 'm_auth_ana',
+                text: '/63001 analysis',
+                sender: { openId: 'ou_trusted' },
+            }),
+        );
+        await analysisStarted;
+        assert.equal(store.getDefaultFeishuTarget(), undefined);
+
+        // 3. /close returns without awaiting slow agent teardown (non-blocking)
+        let closeEmittedReturned = false;
+        const closeEmitPromise = notification
+            .emit(
+                makeMessageEvent({
+                    messageId: 'm_auth_close',
+                    text: '/63001 close',
+                    sender: { userId: 'u_owner' },
+                }),
+            )
+            .then(() => {
+                closeEmittedReturned = true;
+            });
+        await closeEmitPromise;
+        assert.equal(closeEmittedReturned, true);
+        assert.equal(notification.repliesFor('m_auth_close').length, 0);
+
+        releaseAnalysis();
+        await router.waitForIdle();
+        assert.equal(store.getSession(63001)?.status, 'force_closed');
+        assert.equal(notification.repliesFor('m_auth_close')[0]?.payload.header?.template, 'grey');
     } finally {
         store.close();
         await rm(tmpRoot, { recursive: true, force: true });

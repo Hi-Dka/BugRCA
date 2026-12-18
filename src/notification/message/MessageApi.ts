@@ -21,6 +21,9 @@ interface LarkMessageResponse {
     data?:
         | {
               message_id?: string | undefined;
+              root_id?: string | undefined;
+              parent_id?: string | undefined;
+              thread_id?: string | undefined;
               chat_id?: string | undefined;
               create_time?: string | undefined;
           }
@@ -267,16 +270,23 @@ export class MessageApi {
                 }
 
                 const messageId = res.data?.message_id ?? '';
+                const rootId = res.data?.root_id?.trim();
+                const parentId = res.data?.parent_id?.trim();
+                const threadId = res.data?.thread_id?.trim();
                 const chatId = res.data?.chat_id;
                 const createTime = res.data?.create_time;
 
                 log.info(`${action} succeeded, message_id: ${messageId}`);
-                return {
+                const result: SendMessageResult = {
                     messageId,
-                    ...(chatId !== undefined && { chatId }),
-                    ...(createTime !== undefined && { createTime }),
                     raw: res,
                 };
+                if (rootId) result.rootId = rootId;
+                if (parentId) result.parentId = parentId;
+                if (threadId) result.threadId = threadId;
+                if (chatId !== undefined) result.chatId = chatId;
+                if (createTime !== undefined) result.createTime = createTime;
+                return result;
             } catch (err) {
                 if (attempt < maxAttempts && isTransientTransportError(err)) {
                     const delayMs = this.retryDelayMs * attempt;

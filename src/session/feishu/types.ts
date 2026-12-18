@@ -10,6 +10,7 @@ import {
     type SendMessageResult,
 } from '../../notification';
 import { type BugId, type ZenTaoBugDetailData, type ZenTaoBugListItem } from '../../zentao';
+import { type FindFeishuBindingQuery } from '../store/BugSessionStore';
 import {
     type ActiveOpenSessionResult,
     type BugSessionRecord,
@@ -34,6 +35,12 @@ export interface FeishuNotificationAdapter {
         card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
         options?: ReplyOptions,
     ): Promise<SendMessageResult>;
+    patchCard?:
+        | ((
+              messageId: string,
+              card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
+          ) => Promise<void>)
+        | undefined;
     sendCard?:
         | ((
               target: ReceiverTarget | undefined,
@@ -51,6 +58,7 @@ export interface FeishuSessionStore {
     getSession(bugId: BugId | number): BugSessionRecord | undefined;
     listSessions?: ((filter?: { status?: BugSessionStatus }) => BugSessionRecord[]) | undefined;
     bindFeishuMessage?: ((input: CreateFeishuBindingInput, now?: string) => FeishuBindingRecord) | undefined;
+    findFeishuBinding?: ((query: FindFeishuBindingQuery) => FeishuBindingRecord | undefined) | undefined;
     listFeishuBindingsByBugId?: ((bugId: BugId | number) => FeishuBindingRecord[]) | undefined;
     saveDefaultFeishuTarget?: ((target: ReceiverTarget, now?: string) => void) | undefined;
     getDefaultFeishuTarget?: (() => ReceiverTarget | undefined) | undefined;
@@ -92,7 +100,8 @@ export type InvalidFeishuCommandReason =
     | 'missing_bug_id'
     | 'invalid_bug_id'
     | 'missing_action'
-    | 'invalid_list_filter';
+    | 'invalid_list_filter'
+    | 'unknown_reply_command';
 
 /**
  * Discriminated union produced by `parseFeishuCommand`.
@@ -156,6 +165,8 @@ export interface FeishuRouterConfig {
     defaultUserId?: string | undefined;
     defaultOpenId?: string | undefined;
     defaultChatId?: string | undefined;
+    allowedUserIds?: readonly string[] | undefined;
+    allowedOpenIds?: readonly string[] | undefined;
     formatBugUrl?: ((bugId: BugId | number) => string) | undefined;
     maxCardMarkdownLength?: number | undefined;
     onBackgroundError?: ((error: unknown, event: MessageEvent) => void) | undefined;

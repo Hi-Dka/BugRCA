@@ -186,6 +186,43 @@ test('BugSessionStore persists and queries feishu_bindings by messageId, rootId,
         );
         assert.equal(store.findFeishuBinding({ messageId: 'om_unknown' }), undefined);
         assert.equal(store.listFeishuBindingsByBugId(45999).length, 2);
+
+        // parentId takes precedence over rootId/threadId when pointing to a specific bug card
+        store.claimForOpen({
+            bugId: 46000,
+            title: 'Separate quoted bug',
+            triggerSource: 'feishu',
+            trackAssigntome: true,
+            provider: 'opencode',
+            branchName: 'rca/bug-46000',
+            worktreePath: '/tmp/wt/bug-46000',
+        });
+        store.bindFeishuMessage(
+            {
+                messageId: 'om_direct_card_46000',
+                chatId: 'oc_p2p_1',
+                chatType: 'p2p',
+                bugId: 46000,
+            },
+            '2026-12-17T04:10:00.000Z',
+        );
+        assert.equal(
+            store.findFeishuBinding({
+                parentId: 'om_direct_card_46000',
+                rootId: 'om_card_1',
+                threadId: 'omt_thread_1',
+            })?.bugId,
+            46000,
+        );
+        // Falls back to rootId when parentId is not bound
+        assert.equal(
+            store.findFeishuBinding({
+                parentId: 'om_unbound_mid',
+                rootId: 'om_card_1',
+                threadId: 'omt_thread_1',
+            })?.bugId,
+            45999,
+        );
     } finally {
         store.close();
     }

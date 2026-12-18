@@ -65,6 +65,8 @@ export interface FeishuPermissionCoordinatorConfig {
     defaultUserId?: string | undefined;
     defaultOpenId?: string | undefined;
     defaultChatId?: string | undefined;
+    allowedUserIds?: readonly string[] | undefined;
+    allowedOpenIds?: readonly string[] | undefined;
     approvalTimeoutMs?: number | undefined;
     fallbackDecision?: PermissionDecision | undefined;
 }
@@ -82,6 +84,7 @@ interface PendingApprovalEntry {
     requestId: string;
     snapshot: CardRenderSnapshot;
     sentMessageId: string;
+    terminalPatchReason?: 'timeout' | 'aborted' | undefined;
     settle: (decision: PermissionDecision, reason: ResolutionReason) => void;
 }
 
@@ -246,6 +249,9 @@ function resolutionMeta(reason: ResolutionReason): {
 export class FeishuPermissionCoordinator {
     private readonly approvalTimeoutMs: number;
     private readonly fallbackDecision: PermissionDecision;
+    private readonly allowedUserIds: ReadonlySet<string>;
+    private readonly allowedOpenIds: ReadonlySet<string>;
+    private readonly hasSenderAllowlist: boolean;
     private readonly pending = new Map<string, PendingApprovalEntry>();
     private unsubscribe: (() => void) | undefined;
 
@@ -254,6 +260,13 @@ export class FeishuPermissionCoordinator {
         this.approvalTimeoutMs =
             Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_APPROVAL_TIMEOUT_MS;
         this.fallbackDecision = config.fallbackDecision ?? 'reject_once';
+        this.allowedUserIds = new Set(
+            (config.allowedUserIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        );
+        this.allowedOpenIds = new Set(
+            (config.allowedOpenIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        );
+        this.hasSenderAllowlist = this.allowedUserIds.size > 0 || this.allowedOpenIds.size > 0;
     }
 
     /**
@@ -341,19 +354,12 @@ export class FeishuPermissionCoordinator {
                         }
                         turnContext.signal?.removeEventListener('abort', onAbort);
 
-                        if (
-                            (reason === 'timeout' || reason === 'aborted') &&
-                            entry.sentMessageId.trim().length > 0 &&
-                            this.config.notification.patchCard
-                        ) {
-                            const updatedCard = this.buildResolvedCard(snapshot, reason);
-                            void this.config.notification
-                                .patchCard(entry.sentMessageId, updatedCard)
-                                .catch((patchErr: unknown) => {
-                                    log.warn(
-                                        `Failed patching expired/aborted approval card ${entry.sentMessageId}: ${String(patchErr)}`,
-                                    );
-                                });
+                        if (reason === 'timeout' || reason === 'aborted') {
+                            if (entry.sentMessageId.trim().length > 0) {
+                                this.patchTerminalCard(entry.sentMessageId, snapshot, reason);
+                            } else {
+                                entry.terminalPatchReason = reason;
+                            }
                         }
 
                         resolve(decision);
@@ -388,6 +394,13 @@ export class FeishuPermissionCoordinator {
                             return;
                         }
                         entry.sentMessageId = sent.messageId;
+                        if (settled && entry.terminalPatchReason !== undefined) {
+                            this.patchTerminalCard(
+                                sent.messageId,
+                                snapshot,
+                                entry.terminalPatchReason,
+                            );
+                        }
                     })
                     .catch((sendErr: unknown) => {
                         log.error(
@@ -406,6 +419,15 @@ export class FeishuPermissionCoordinator {
         const value = event.actionValue;
         if (!value || value['kind'] !== PERMISSION_ACTION_KIND) {
             return undefined;
+        }
+
+        if (!this.isAuthorizedOperator(event)) {
+            return {
+                toast: {
+                    type: 'warning',
+                    content: '无权限执行此审批操作',
+                },
+            };
         }
 
         const requestId = value['requestId'];
@@ -452,7 +474,14 @@ export class FeishuPermissionCoordinator {
         const replyMessageId = turnContext.replyTarget?.messageId?.trim();
         if (replyMessageId) {
             try {
-                return await this.config.notification.replyCard(replyMessageId, card);
+                const sent = await this.config.notification.replyCard(replyMessageId, card);
+                this.recordApprovalCardBinding(
+                    turnContext,
+                    sent,
+                    turnContext.replyTarget?.chatId?.trim(),
+                    replyMessageId,
+                );
+                return sent;
             } catch (replyErr) {
                 log.warn(
                     `Failed replying permission card to message ${replyMessageId}, trying chat fallback: ${String(replyErr)}`,
@@ -465,22 +494,73 @@ export class FeishuPermissionCoordinator {
             return undefined;
         }
         const sent = await this.config.notification.sendCard(target, card);
-        const boundChatId = sent.chatId ?? (target.type === 'chat_id' ? target.id : undefined);
-        if (sent.messageId && boundChatId && this.config.store?.bindFeishuMessage) {
-            try {
-                this.config.store.bindFeishuMessage({
-                    messageId: sent.messageId,
-                    chatId: boundChatId,
-                    chatType: 'p2p',
-                    bugId: turnContext.bugId,
-                });
-            } catch (bindErr) {
-                log.debug(
-                    `Skipping Feishu binding update for permission card on bug ${turnContext.bugId}: ${String(bindErr)}`,
-                );
-            }
-        }
+        this.recordApprovalCardBinding(
+            turnContext,
+            sent,
+            target.type === 'chat_id' ? target.id : undefined,
+        );
         return sent;
+    }
+
+    private recordApprovalCardBinding(
+        turnContext: PermissionApprovalContext,
+        sent: SendMessageResult,
+        fallbackChatId?: string,
+        fallbackRootId?: string,
+    ): void {
+        const boundChatId =
+            sent.chatId ?? fallbackChatId ?? turnContext.replyTarget?.chatId?.trim();
+        if (!sent.messageId || !boundChatId || !this.config.store?.bindFeishuMessage) {
+            return;
+        }
+        const rootId = sent.rootId ?? fallbackRootId;
+        try {
+            this.config.store.bindFeishuMessage({
+                messageId: sent.messageId,
+                ...(rootId !== undefined && { rootId }),
+                ...(sent.threadId !== undefined && { threadId: sent.threadId }),
+                chatId: boundChatId,
+                chatType: 'p2p',
+                bugId: turnContext.bugId,
+            });
+        } catch (bindErr) {
+            log.debug(
+                `Skipping Feishu binding update for permission card on bug ${turnContext.bugId}: ${String(bindErr)}`,
+            );
+        }
+    }
+
+    private patchTerminalCard(
+        messageId: string,
+        snapshot: CardRenderSnapshot,
+        reason: 'timeout' | 'aborted',
+    ): void {
+        if (!messageId.trim() || !this.config.notification.patchCard) {
+            return;
+        }
+        const updatedCard = this.buildResolvedCard(snapshot, reason);
+        void this.config.notification
+            .patchCard(messageId, updatedCard)
+            .catch((patchErr: unknown) => {
+                log.warn(
+                    `Failed patching expired/aborted approval card ${messageId}: ${String(patchErr)}`,
+                );
+            });
+    }
+
+    private isAuthorizedOperator(event: CardActionEvent): boolean {
+        if (!this.hasSenderAllowlist) {
+            return true;
+        }
+        const userId = event.userId?.trim();
+        if (userId && this.allowedUserIds.has(userId)) {
+            return true;
+        }
+        const openId = event.openId?.trim();
+        if (openId && this.allowedOpenIds.has(openId)) {
+            return true;
+        }
+        return false;
     }
 
     private resolveFallbackTarget(turnContext: PermissionApprovalContext): ReceiverTarget | undefined {

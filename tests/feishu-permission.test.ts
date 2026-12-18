@@ -22,6 +22,7 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
     }> = [];
     public readonly patchedCards: Array<{ messageId: string; payload: FeishuCardV2Payload }> = [];
     public failReply = false;
+    public sendDelayMs = 0;
     private seq = 0;
 
     createCard(): CardBuilder {
@@ -41,6 +42,9 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
         messageId: string,
         card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
     ) {
+        if (this.sendDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, this.sendDelayMs));
+        }
         if (this.failReply) {
             throw new Error('reply unavailable');
         }
@@ -56,6 +60,9 @@ class FakePermissionNotification implements FeishuPermissionNotificationAdapter 
         target: ReceiverTarget | undefined,
         card: CardBuilder | FeishuCardPayload | Record<string, unknown> | string,
     ) {
+        if (this.sendDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, this.sendDelayMs));
+        }
         const payload = (
             card instanceof CardBuilder ? card.build() : card
         ) as FeishuCardV2Payload;
@@ -396,4 +403,98 @@ test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and mis
     );
     assert.equal(storeDecision, 'reject_once');
     assert.equal(storeFallbackNotification.sentCards[0]?.target, 'user_id:u_remembered');
+});
+
+test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards after timeout, and enforces operator allowlist', async () => {
+    // 1. Timeout fires BEFORE replyCard resolves -> still patches once messageId arrives, and binds card
+    const lateNotification = new FakePermissionNotification();
+    lateNotification.sendDelayMs = 45;
+    const boundInputs: Array<{ messageId: string; bugId: number; rootId?: string | undefined }> = [];
+
+    const lateCoordinator = new FeishuPermissionCoordinator({
+        notification: lateNotification,
+        approvalTimeoutMs: 10,
+        store: {
+            listFeishuBindingsByBugId: () => [],
+            bindFeishuMessage: (input) => {
+                boundInputs.push({
+                    messageId: input.messageId,
+                    bugId: Number(input.bugId),
+                    rootId: input.rootId,
+                });
+                return {
+                    messageId: input.messageId,
+                    ...(input.rootId !== undefined && { rootId: input.rootId }),
+                    chatId: input.chatId,
+                    chatType: input.chatType,
+                    bugId: toBugId(Number(input.bugId)),
+                    createdAt: '2026-12-18T00:00:00.000Z',
+                };
+            },
+        },
+    });
+    lateCoordinator.start();
+
+    try {
+        const decision = await lateCoordinator.createHandler({
+            bugId: toBugId(463950),
+            replyTarget: { messageId: 'om_trigger_late', chatId: 'oc_late' },
+        })(makePermissionContext({ toolCallId: 'tc-late-race' }));
+        assert.equal(decision, 'reject_once');
+        assert.equal(lateNotification.patchedCards.length, 0);
+
+        await new Promise((resolve) => setTimeout(resolve, 65));
+        assert.equal(lateNotification.sentCards.length, 1);
+        assert.equal(lateNotification.patchedCards.length, 1);
+        assert.equal(lateNotification.patchedCards[0]?.messageId, lateNotification.sentCards[0]?.assignedMessageId);
+        assert.match(JSON.stringify(lateNotification.patchedCards[0]?.payload), /等待超时/);
+        assert.equal(boundInputs.length, 1);
+        assert.equal(boundInputs[0]?.messageId, lateNotification.sentCards[0]?.assignedMessageId);
+        assert.equal(boundInputs[0]?.rootId, 'om_trigger_late');
+    } finally {
+        lateCoordinator.stop();
+    }
+
+    // 2. Allowlist blocks unauthorized operators from approving pending permission cards
+    const authNotification = new FakePermissionNotification();
+    const authCoordinator = new FeishuPermissionCoordinator({
+        notification: authNotification,
+        allowedUserIds: ['u_owner'],
+        approvalTimeoutMs: 5000,
+    });
+    authCoordinator.start();
+
+    try {
+        const decisionPromise = authCoordinator.createHandler({
+            bugId: toBugId(463951),
+            replyTarget: { messageId: 'om_auth_1', chatId: 'oc_auth' },
+        })(makePermissionContext({ toolCallId: 'tc-auth' }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const allowValue = extractButtonValues(authNotification.sentCards[0]!.payload).find(
+            (b) => b['decision'] === 'allow_once',
+        );
+        assert.ok(allowValue);
+
+        const deniedResp = await authNotification.triggerAction({
+            userId: 'u_stranger',
+            openId: 'ou_stranger',
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.match(String((deniedResp?.['toast'] as { content?: string })?.content), /无权限/);
+        assert.equal(authCoordinator.pendingCount, 1);
+
+        await authNotification.triggerAction({
+            userId: 'u_owner',
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.equal(await decisionPromise, 'allow_once');
+        assert.equal(authCoordinator.pendingCount, 0);
+    } finally {
+        authCoordinator.stop();
+    }
 });

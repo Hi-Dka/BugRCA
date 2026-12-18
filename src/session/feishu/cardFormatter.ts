@@ -7,7 +7,6 @@ import {
 import { type BugId } from '../../zentao';
 import {
     countCodeFenceDelimiters,
-    formatMarkdownForFeishuCard,
     formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
     sanitizeUnpairedInlineBackticks,
@@ -17,7 +16,6 @@ import { type BugSessionStatus, type SessionTriggerSource } from '../types/Sessi
 import { type FeishuBugListFilter, type ParsedFeishuCommand } from './types';
 
 export {
-    formatMarkdownForFeishuCard,
     formatMarkdownForFeishuCardV2,
     normalizeRcaReportMarkdown,
 };
@@ -356,6 +354,7 @@ export function buildHelpCard(
         '- /bugid force：强制开启分析或锁定会话不被自动关闭',
         '- /bugid close：强制中断任务并关闭会话',
         '- /bugid 你的问题：在已有分析会话中继续向 Agent 追问',
+        '- 直接引用回复 Bug 卡片：无需重复输入 /bugid，可直接发送文字追问，或发送 /analysis、/force、/close',
     );
 
     return createCard()
@@ -371,6 +370,21 @@ export function buildFormatErrorCard(
     invalid: Extract<ParsedFeishuCommand, { kind: 'invalid' }>,
     bugUrl?: string,
 ): CardBuilder {
+    if (invalid.reason === 'unknown_reply_command' && invalid.bugId !== undefined) {
+        return buildBugCard(createCard, {
+            bugId: invalid.bugId,
+            color: 'orange',
+            ...(bugUrl !== undefined && { bugUrl }),
+            markdown: [
+                '未识别的引用快捷指令。可直接发送纯文本继续追问，或使用以下指令：',
+                '- /analysis：检查状态并开始分析',
+                '- /force：强制开启或锁定会话',
+                '- /close：强制中断并关闭会话',
+                `- /${invalid.bugId} status：查看该 Bug 实时状态与目录信息`,
+            ].join('\n'),
+        });
+    }
+
     if (invalid.reason === 'missing_action' && invalid.bugId !== undefined) {
         return buildBugCard(createCard, {
             bugId: invalid.bugId,
