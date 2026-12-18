@@ -25,8 +25,8 @@ export const REPORT_COLLAPSE_MIN_CHARS = 380;
 export const REPORT_COLLAPSE_MIN_LINES = 8;
 const BRIEF_REPORT_MAX_CHARS = 240;
 const BRIEF_REPORT_MAX_LINES = 4;
-const STRUCTURED_SUMMARY_MAX_CHARS = 80;
-const STRUCTURED_SUMMARY_MAX_LINES = 2;
+const STRUCTURED_SUMMARY_MAX_CHARS = 200;
+const STRUCTURED_SUMMARY_MAX_LINES = 4;
 const MAX_BUG_HEADER_TITLE_CHARS = 90;
 
 export interface BugCardField {
@@ -337,53 +337,72 @@ export function buildHelpCard(
     options: HelpCardOptions = {},
 ): CardBuilder {
     const isCollaborator = options.role === 'collaborator';
-    const lines: string[] = [];
+    const card = createCard()
+        .setTitle(
+            isCollaborator ? 'BugRCA 群聊指令说明（协作者）' : 'BugRCA 群聊指令说明',
+            options.color ?? 'blue',
+        )
+        .setSubtitle(
+            isCollaborator
+                ? '可查询 Bug 进度并参与群内追问（只读协作权限）'
+                : '支持 Bug 根因分析、会话控制与群协作者授权',
+        )
+        .addHeaderTag(isCollaborator ? '协作者' : '项目管理员', isCollaborator ? 'blue' : 'green');
+
     if (options.notice && options.notice.trim().length > 0) {
-        lines.push(stripPlainBackticks(options.notice.trim()), '');
+        card.addMarkdown(stripPlainBackticks(options.notice.trim())).addDivider();
     }
 
     if (isCollaborator) {
-        lines.push(
-            '### 群聊全局查询与帮助（协作者）',
-            '- @机器人 status 或 @机器人 list：实时合并禅道指派与本地会话状态',
-            '- @机器人 list active：筛选分析中 / 活跃 / 锁定中的 Bug',
-            '- @机器人 list failed：筛选上次分析失败的 Bug',
-            '- @机器人 list closed：筛选已关闭或强制关闭的历史记录',
-            '- @机器人 list all：查看全部合并列表',
-            '- @机器人 id：查看当前群 Chat ID',
-            '- @机器人 help：显示本帮助卡片',
-            '',
-            '### 单条 Bug 查询与追问（协作者）',
-            '- @机器人 bugid status：查看单条 Bug 禅道最新状态与本地进度',
-            '- @机器人 bugid 你的问题：对已分析的 Bug 继续追问',
-            '- 直接引用回复 Bug 卡片：直接发送文字追问（当前协作者角色不支持 analysis / force / close 或 member 管理）',
-        );
+        card.addMarkdown(
+            [
+                '**单条 Bug 查询与追问**',
+                '- **@机器人 bugid status**：查看单条 Bug 禅道最新状态与本地进度',
+                '- **@机器人 bugid 你的问题**：对已分析的 Bug 继续追问',
+            ].join('\n'),
+        )
+            .addDivider()
+            .addMarkdown(
+                [
+                    '**群聊列表与帮助**',
+                    '- **@机器人 status** 或 **@机器人 list**：合并查看禅道指派与本地会话状态',
+                    '- **@机器人 list active / failed / closed / all**：按状态筛选 Bug 列表',
+                    '- **@机器人 id**：查看当前群 Chat ID',
+                    '- **@机器人 help**：显示本使用指南',
+                ].join('\n'),
+            )
+            .addNote(
+                '快捷用法：直接引用回复 Bug 卡片即可追问（协作者角色不支持 analysis / force / close 或 member 管理）。',
+            );
     } else {
-        lines.push(
-            '### 群聊全局查询与群管',
-            '- @机器人 status 或 @机器人 list：实时合并禅道指派与本地会话状态',
-            '- @机器人 list active：筛选分析中 / 活跃 / 锁定中的 Bug',
-            '- @机器人 list failed：筛选上次分析失败的 Bug',
-            '- @机器人 list closed：筛选已关闭或强制关闭的历史记录',
-            '- @机器人 list all：查看全部合并列表',
-            '- @机器人 id：查看当前群 Chat ID',
-            '- @机器人 claim 口令：首次绑定或恢复当前群的本地 BugRCA 实例',
-            '- @机器人 member add @同事 / remove @同事 / list：管理本群协作者权限',
-            '- @机器人 help：显示本帮助卡片',
-            '',
-            '### 单条 Bug 操作与追问（无需 / 前缀）',
-            '- @机器人 bugid status：查看单条 Bug 禅道最新状态与本地进度',
-            '- @机器人 bugid analysis：检查禅道状态并开始分析',
-            '- @机器人 bugid force：强制开启分析或锁定会话不被自动关闭',
-            '- @机器人 bugid close：强制中断任务并关闭会话',
-            '- @机器人 bugid 你的问题：在已有分析会话中继续向 Agent 追问',
-            '- 直接引用回复 Bug 卡片：无需重复输入 bugid，可直接发送文字追问，或发送 analysis、force、close',
-        );
+        card.addMarkdown(
+            [
+                '**单条 Bug 操作与追问**',
+                '- **@机器人 bugid status**：查看单条 Bug 禅道最新状态与本地进度',
+                '- **@机器人 bugid analysis**：检查禅道状态并开始根因分析',
+                '- **@机器人 bugid force**：强制启动分析或锁定会话（不自动关闭）',
+                '- **@机器人 bugid close**：中断当前任务并关闭会话',
+                '- **@机器人 bugid 你的问题**：在已有会话中继续向 Agent 追问',
+            ].join('\n'),
+        )
+            .addDivider()
+            .addMarkdown(
+                [
+                    '**群聊列表与群管理**',
+                    '- **@机器人 status** 或 **@机器人 list**：合并查看禅道指派与本地会话状态',
+                    '- **@机器人 list active / failed / closed / all**：按状态筛选 Bug 列表',
+                    '- **@机器人 id**：查看当前群 Chat ID',
+                    '- **@机器人 claim 口令**：绑定或恢复当前群的本地 BugRCA 实例',
+                    '- **@机器人 member add @同事 / remove @同事 / list**：管理本群协作者权限',
+                    '- **@机器人 help**：显示本使用指南',
+                ].join('\n'),
+            )
+            .addNote(
+                '快捷用法：直接引用回复 Bug 卡片即可追问或回复 analysis / force / close（群内命令无需 / 前缀）。',
+            );
     }
 
-    return createCard()
-        .setTitle(isCollaborator ? 'BugRCA 群聊指令说明（协作者）' : 'BugRCA 群聊指令说明', options.color ?? 'blue')
-        .addMarkdown(lines.join('\n'));
+    return card;
 }
 
 /**

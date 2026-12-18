@@ -445,7 +445,7 @@ export class GatewayControl {
             this.config.feishu
                 .createCard()
                 .setTitle('无操作权限', 'red')
-                .addMarkdown('仅超级管理员可执行 /user 或 /gateway 管理指令。如有需要请联系管理员。'),
+                .addMarkdown('该管理指令仅限超级管理员使用，如有需要请联系企业管理员。'),
         );
     }
 
@@ -458,33 +458,63 @@ export class GatewayControl {
         const boundList =
             bindings.length > 0
                 ? bindings.map((b) => `- 群 Chat ID：${b.chatId}`).join('\n')
-                : '- 暂未绑定项目群：可将机器人拉入项目群后发送 @机器人 claim 口令 完成绑定';
-        const lines = [
-            '私聊不支持执行 Bug 分析，请在项目群聊中 @机器人 发送指令。',
-            '',
-            '### 已绑定的项目群',
-            boundList,
-            '',
-            '### 私聊自助指令',
-            '- /password 新密码：直接修改网关登录密码（无需审核）',
-            '- 如需新的群绑定 Claim 口令，请联系超级管理员签发。',
-            ...(isAdmin
-                ? [
-                      '',
-                      '### 超级管理员指令',
-                      '- /user add 邮箱 [密码] / claim 邮箱 [分钟] / list / reset 邮箱 新密码 / disable 邮箱 / enable 邮箱 / kick 邮箱 / unbind 群ID',
-                      '- /gateway 或 /gw：查看网关与在线客户端状态',
-                  ]
-                : []),
-        ];
-        await this.replyCardAndRecord(
-            event.messageId,
-            event.chatId,
-            this.config.feishu
-                .createCard()
-                .setTitle('请在项目群内使用 BugRCA', 'blue')
-                .addMarkdown(lines.join('\n')),
-        );
+                : '- 暂未绑定项目群：将机器人拉入项目群后发送 @机器人 claim 口令 完成绑定';
+
+        const card = this.config.feishu
+            .createCard()
+            .setTitle(isAdmin ? 'BugRCA 网关助手' : 'BugRCA 个人助手', 'blue')
+            .setSubtitle(
+                isAdmin
+                    ? '私聊支持个人自助与企业网关管理，Bug 分析请在项目群内使用'
+                    : '私聊用于账号自助管理，Bug 分析请在已绑定的项目群内进行',
+            )
+            .addHeaderTag(isAdmin ? '超级管理员' : '普通成员', isAdmin ? 'purple' : 'blue')
+            .addMarkdown(
+                [
+                    '**已绑定的项目群**',
+                    boundList,
+                    '',
+                    '**私聊自助指令**',
+                    ...(user
+                        ? ['- **/password 新密码**：直接修改自己的网关登录密码（无需审核）']
+                        : [
+                              '- **开通本人账号**：请先发送 /user add 你的企业邮箱（开通后可用 /password 改密）',
+                          ]),
+                    ...(isAdmin
+                        ? []
+                        : ['- **申请新 Claim 口令**：请联系超级管理员为你签发']),
+                ].join('\n'),
+            );
+
+        if (isAdmin) {
+            card.addDivider()
+                .addMarkdown(
+                    [
+                        '**超级管理员 · 员工与群管理**',
+                        '- **/user add 企业邮箱 [可选密码]**：开通员工并私聊下发凭据与 Claim',
+                        '- **/user claim 邮箱 [分钟数]**：为已开通员工重新签发 2 次 Claim 口令',
+                        '- **/user list**：查看已开通员工列表与飞书 OpenID 绑定',
+                        '- **/user reset 邮箱 新密码**：重置指定员工登录密码',
+                        '- **/user disable 邮箱** / **/user enable 邮箱**：禁用或启用账号',
+                        '- **/user kick 邮箱**：强制断开该账号在线客户端',
+                        '- **/user unbind 群ChatID**：解除指定项目群绑定',
+                    ].join('\n'),
+                )
+                .addDivider()
+                .addMarkdown(
+                    [
+                        '**超级管理员 · 运行状态**',
+                        '- **/gateway** 或 **/gw**：查看飞书长连接、在线客户端与活跃群路由',
+                    ].join('\n'),
+                )
+                .addNote(
+                    '私聊不支持执行 Bug 分析；管理员本人如需使用客户端，可直接发送 /user add 自己的邮箱 开通凭据。',
+                );
+        } else {
+            card.addNote('私聊不支持执行 Bug 分析，请进入项目群聊并 @机器人 发送指令。');
+        }
+
+        await this.replyCardAndRecord(event.messageId, event.chatId, card);
     }
 
     private async handlePasswordCommand(
@@ -533,14 +563,17 @@ export class GatewayControl {
         claimToken: string;
         expiresAt: string;
     }): Promise<boolean> {
-        const lines = [
+        const credentialLines = [
+            '**账号与绑定凭据**',
             `- 网关地址：${this.config.publicGatewayUrl}`,
             `- 登录邮箱：${input.email}`,
+            `- 绑定飞书 OpenID：${input.openId}`,
             `- 初始密码：${input.initialPassword}（可在私聊通过 /password 新密码 自助修改）`,
             `- 群绑定 Claim 口令：${input.claimToken}`,
             `- 口令限制：最多使用 2 次（有效期至 ${formatExpiry(input.expiresAt)}），仅限你本人飞书账号兑换`,
-            '',
-            '### 群聊绑定步骤',
+        ];
+        const stepLines = [
+            '**群聊绑定与接入步骤**',
             '1. 创建内部项目群并将 BugRCA 机器人拉入群中；',
             '2. 群内发送 @机器人 id 获取群 Chat ID，填入本地 bugrca.config.ts 的 feishu.defaultChatId；',
             `3. 群内发送 @机器人 claim ${input.claimToken}（你将成为该群项目管理员）；`,
@@ -552,7 +585,11 @@ export class GatewayControl {
                 this.config.feishu
                     .createCard()
                     .setTitle('BugRCA 企业账号已开通', 'green')
-                    .addMarkdown(lines.join('\n')),
+                    .addHeaderTag('内部员工', 'green')
+                    .addMarkdown(credentialLines.join('\n'))
+                    .addDivider()
+                    .addMarkdown(stepLines.join('\n'))
+                    .addNote('请妥善保管账号凭据，仅限企业内部项目使用。'),
             );
             return true;
         } catch (err) {
@@ -576,6 +613,7 @@ export class GatewayControl {
                     .addMarkdown(
                         [
                             `- 网关账号：${email}`,
+                            `- 绑定飞书 OpenID：${openId}`,
                             `- Claim 口令（最多 2 次有效）：${claimToken}`,
                             `- 过期时间：${formatExpiry(expiresAt)}`,
                             `- 在目标项目群内发送 @机器人 claim ${claimToken} 即可完成绑定。`,
@@ -834,6 +872,7 @@ export class GatewayControl {
                         .addMarkdown(
                             [
                                 `- 邮箱：${user.email}`,
+                                `- 绑定飞书 OpenID：${user.feishuOpenId ?? '未绑定'}`,
                                 `- Claim 口令（最多 2 次）：${claim.token}`,
                                 `- 过期时间：${formatExpiry(claim.expiresAt)}`,
                                 dmSent
@@ -965,26 +1004,32 @@ export class GatewayControl {
     }
 
     private async replyAdminUserHelp(event: MessageEvent, notice?: string): Promise<void> {
-        const lines = [
-            notice ?? '超级管理员用户管理指令（仅限企业内部员工）：',
-            '- /user add 企业邮箱 [可选初始密码]',
-            '- /user claim 邮箱 [有效分钟数]',
-            '- /user list',
-            '- /user reset 邮箱 新密码',
-            '- /user disable 邮箱',
-            '- /user enable 邮箱',
-            '- /user kick 邮箱',
-            '- /user unbind 群ChatID',
-            '- /gateway 或 /gw',
-        ];
-        await this.replyCardAndRecord(
-            event.messageId,
-            event.chatId,
-            this.config.feishu
-                .createCard()
-                .setTitle('超级管理员管理帮助', notice ? 'orange' : 'blue')
-                .addMarkdown(lines.join('\n')),
-        );
+        const card = this.config.feishu
+            .createCard()
+            .setTitle('超级管理员指令参考', notice ? 'orange' : 'blue')
+            .addHeaderTag('超级管理员', 'purple');
+
+        if (notice) {
+            card.addMarkdown(notice).addDivider();
+        }
+
+        card.addMarkdown(
+            [
+                '**账号开通与口令**',
+                '- **/user add 企业邮箱 [可选密码]**：开通员工并私聊发送凭据与 Claim',
+                '- **/user claim 邮箱 [有效分钟数]**：签发新的 2 次有效 Claim 口令',
+                '- **/user list**：查看员工账号与飞书 OpenID 绑定',
+                '- **/user reset 邮箱 新密码**：重置指定账号密码',
+                '- **/user disable 邮箱** / **/user enable 邮箱**：禁用或恢复账号',
+                '- **/user kick 邮箱**：断开指定账号的在线客户端',
+                '- **/user unbind 群ChatID**：解除指定项目群绑定',
+            ].join('\n'),
+        )
+            .addDivider()
+            .addMarkdown('**网关状态**\n- **/gateway** 或 **/gw**：查看飞书长连接与在线路由统计')
+            .addNote('提示：管理指令仅限在私聊中发送；普通用户私聊仅支持 /password 改密。');
+
+        await this.replyCardAndRecord(event.messageId, event.chatId, card);
     }
 
     private async handleGroupMessage(event: MessageEvent): Promise<void> {

@@ -457,6 +457,7 @@ test('GatewayFeishuControl enforces enterprise-internal startup resolution, dire
         const dmText = cardText(dmWelcome);
         assert.match(dmText, /wss:\/\/gw\.example\.com\/ws/);
         assert.match(dmText, /alice@company\.com/);
+        assert.match(dmText, /绑定飞书 OpenID：ou_alice_1/);
         assert.doesNotMatch(JSON.stringify(dmWelcome), /`/);
         const pwMatch = /初始密码：([^\s（]+)/.exec(dmText);
         assert.ok(pwMatch?.[1], 'auto-generated initial password should appear in onboarding DM');
@@ -466,19 +467,68 @@ test('GatewayFeishuControl enforces enterprise-internal startup resolution, dire
         assert.ok(initialClaimMatch);
         const claimToken1 = initialClaimMatch[0];
 
-        // 3. Registered employee p2p self-service: bug message redirects to group, /password updates, /gateway rejected
+        // 3. Registered employee p2p self-service: /help hides super-admin docs, /password updates, /gateway rejected
         await feishu.emitMessage({
             messageId: 'm_p2p_bug',
             chatId: 'oc_dm_alice',
             chatType: 'p2p',
             tenantKey: 'tenant_corp',
             messageType: 'text',
-            text: '59888 analysis',
-            content: '{"text":"59888 analysis"}',
+            text: '/help',
+            content: '{"text":"/help"}',
             sender: { openId: 'ou_alice_1', tenantKey: 'tenant_corp' },
             raw: {},
         });
-        assert.match(cardText(feishu.repliesFor('m_p2p_bug')[0]!.payload), /私聊不支持执行 Bug 分析/);
+        const userHelpText = cardText(feishu.repliesFor('m_p2p_bug')[0]!.payload);
+        assert.match(userHelpText, /BugRCA 个人助手/);
+        assert.match(userHelpText, /私聊不支持执行 Bug 分析/);
+        assert.match(userHelpText, /\/password 新密码/);
+        assert.doesNotMatch(userHelpText, /\/user add|\/gateway|超级管理员 · 员工/);
+
+        // Unprovisioned super-admin p2p /help guides self-provisioning via `/user add` plus admin commands
+        await feishu.emitMessage({
+            messageId: 'm_adm_help',
+            chatId: 'oc_dm_lead',
+            chatType: 'p2p',
+            tenantKey: 'tenant_corp',
+            messageType: 'text',
+            text: '/help',
+            content: '{"text":"/help"}',
+            sender: { openId: 'ou_lead', tenantKey: 'tenant_corp' },
+            raw: {},
+        });
+        const adminHelpText = cardText(feishu.repliesFor('m_adm_help')[0]!.payload);
+        assert.match(adminHelpText, /BugRCA 网关助手/);
+        assert.match(adminHelpText, /开通本人账号\*\*：.*\/user add/);
+        assert.match(adminHelpText, /\/user add 企业邮箱/);
+        assert.match(adminHelpText, /\/gateway/);
+
+        // Once provisioned (e.g. via seedUsers / `/user add`), super-admin /help shows `/password 新密码` + admin docs
+        await feishu.emitMessage({
+            messageId: 'm_lead_self_add',
+            chatId: 'oc_dm_lead',
+            chatType: 'p2p',
+            tenantKey: 'tenant_corp',
+            messageType: 'text',
+            text: '/user add lead@company.com',
+            content: '{"text":"/user add lead@company.com"}',
+            sender: { openId: 'ou_lead', tenantKey: 'tenant_corp' },
+            raw: {},
+        });
+        await feishu.emitMessage({
+            messageId: 'm_adm_help_2',
+            chatId: 'oc_dm_lead',
+            chatType: 'p2p',
+            tenantKey: 'tenant_corp',
+            messageType: 'text',
+            text: '/help',
+            content: '{"text":"/help"}',
+            sender: { openId: 'ou_lead', tenantKey: 'tenant_corp' },
+            raw: {},
+        });
+        const adminHelpText2 = cardText(feishu.repliesFor('m_adm_help_2')[0]!.payload);
+        assert.match(adminHelpText2, /\/password 新密码/);
+        assert.match(adminHelpText2, /\/gateway/);
 
         await feishu.emitMessage({
             messageId: 'm_p2p_pw',
@@ -506,7 +556,9 @@ test('GatewayFeishuControl enforces enterprise-internal startup resolution, dire
             sender: { openId: 'ou_alice_1', tenantKey: 'tenant_corp' },
             raw: {},
         });
-        assert.match(cardText(feishu.repliesFor('m_p2p_gw_deny')[0]!.payload), /无操作权限/);
+        const gwDenyText = cardText(feishu.repliesFor('m_p2p_gw_deny')[0]!.payload);
+        assert.match(gwDenyText, /无操作权限/);
+        assert.doesNotMatch(gwDenyText, /\/user|\/gateway/);
 
         // 4. BotAddedEvent isolation: external=true, cross-tenant, and unauthorized operator all auto-leave
         await feishu.emitBotAdded({
@@ -755,6 +807,10 @@ test('GatewayFeishuControl enforces enterprise-internal startup resolution, dire
         assert.match(cardText(feishu.repliesFor('m_adm_claim_backfill')[0]!.payload), /已签发 Claim 口令/);
         assert.equal(server.store.getUserByEmail('late@company.com')?.feishuOpenId, 'ou_late');
         assert.equal(feishu.repliesFor('open_id:ou_late').length, 1);
+        assert.match(
+            cardText(feishu.repliesFor('open_id:ou_late')[0]!.payload),
+            /绑定飞书 OpenID：ou_late/,
+        );
 
         await feishu.emitMessage({
             messageId: 'm_adm_gw',

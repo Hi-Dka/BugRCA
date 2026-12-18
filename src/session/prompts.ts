@@ -17,7 +17,7 @@ export const RCA_OUTPUT_CONTRACT = {
         '## 修复建议',
         '## 待确认项',
     ] as const,
-    summaryMaxChars: 50,
+    summaryMaxChars: 140,
     followupMaxChars: 60,
     followupSentences: [1, 2] as const,
     detailBullets: [2, 4] as const,
@@ -35,7 +35,7 @@ const FOLLOWUP_SENTENCE_RANGE = `${RCA_OUTPUT_CONTRACT.followupSentences[0]}-${R
 export const RCA_INITIAL_OUTPUT_INSTRUCTIONS =
     `5. Output ALL text in ultra-simple, concise Simplified Chinese ONLY (replies render in Feishu ${RCA_OUTPUT_CONTRACT.cardFormat} native markdown). ` +
     'Do NOT emit English/Chinese step narration during tool calls, and NEVER emit Markdown pipe tables or horizontal rules (---). ' +
-    `Start directly with "${RCA_OUTPUT_CONTRACT.summaryHeading}" using ONLY ONE short plain sentence (<= ${RCA_OUTPUT_CONTRACT.summaryMaxChars} chars, e.g. "程序崩溃：STC 不通（SPI 首次 CTS 超时）。", no file paths/line numbers/inline code/disclaimers/bullet lists inside the summary). ` +
+    `Start directly with "${RCA_OUTPUT_CONTRACT.summaryHeading}" in 1-2 direct, concise plain sentences (<= ${RCA_OUTPUT_CONTRACT.summaryMaxChars} chars) stating symptom + direct root cause + impact directly (e.g. "DAB 解调芯片 si46922 上电后始终不响应 CTS，HAL 打开超时并主动 abort，最终导致搜台与播放失败。"). NEVER add labels like "摘要："/"结论："/"现象：", and NEVER emit bullet lists, subheadings, file paths, line numbers, or inline code inside "${RCA_OUTPUT_CONTRACT.summaryHeading}". ` +
     `In expanded detail sections (${DETAIL_SECTIONS_SUMMARY}, ${BULLET_RANGE} concise bullets each) and follow-up Q&A, ` +
     `you MAY sparingly use inline code (\`file.cpp:123\`, \`func()\`) for key symbols/locations, and use brief fenced snippets (\`\`\`cpp / \`\`\`log, ${SNIPPET_RANGE} lines) only when essential or explicitly requested. ` +
     `Keep ordinary follow-up Q&A strictly to ${FOLLOWUP_SENTENCE_RANGE} short sentences (<= ${RCA_OUTPUT_CONTRACT.followupMaxChars} chars) unless the user asks for details.`;

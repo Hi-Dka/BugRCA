@@ -287,80 +287,271 @@ export function splitStructuredReportSections(normalizedText: string): ParsedStr
     };
 }
 
-function sliceLineAtSentenceOrBudget(line: string, budget: number): string {
-    const bounded = sliceSafely(line, budget);
-    const minSentenceOffset = Math.floor(budget * 0.45);
-    let lastEnd = -1;
-    for (let i = bounded.length - 1; i >= minSentenceOffset; i--) {
-        const ch = bounded[i];
-        if (ch === '。' || ch === '；' || ch === '!' || ch === '！') {
-            lastEnd = i + 1;
-            break;
-        }
-        if (ch === '.' && (i === bounded.length - 1 || bounded[i + 1] === ' ')) {
-            lastEnd = i + 1;
-            break;
-        }
-    }
-    if (lastEnd > 0) {
-        return bounded.slice(0, lastEnd).trimEnd();
-    }
-    return `${bounded.trimEnd()}...`;
+interface FenceTracker {
+    inFence: boolean;
+    fenceLine: string;
+    openOffset: number;
 }
 
-function truncateLineBudget(
+interface TextRange {
+    start: number;
+    end: number;
+}
+
+const REDUNDANT_SUMMARY_PREFIX_REGEX =
+    /^(?:[-*+]\s+)?(?:\*\*)?(?:结论摘要|核心结论|一句话结论|问题结论|问题总结|结论|摘要|总结)\s*[：:]\s*(?:\*\*)?\s*/;
+
+function stripRedundantSummaryPrefix(summaryBody: string): string {
+    const trimmed = summaryBody.trim();
+    if (!trimmed) {
+        return '';
+    }
+    const cleaned = trimmed.replace(REDUNDANT_SUMMARY_PREFIX_REGEX, '').trimStart();
+    if (cleaned.startsWith('**') && !trimmed.startsWith('**')) {
+        return cleaned.slice(2).trimStart();
+    }
+    return cleaned;
+}
+
+function collectProtectedInlineRanges(line: string): TextRange[] {
+    const ranges: TextRange[] = [];
+
+    // 1. Paired single or multi-backtick code spans.
+    let i = 0;
+    while (i < line.length) {
+        if (line[i] !== '`') {
+            i += 1;
+            continue;
+        }
+        let openEnd = i;
+        while (openEnd < line.length && line[openEnd] === '`') {
+            openEnd += 1;
+        }
+        const runLen = openEnd - i;
+        let scan = openEnd;
+        let closeEnd = -1;
+        while (scan < line.length) {
+            if (line[scan] !== '`') {
+                scan += 1;
+                continue;
+            }
+            let runEnd = scan;
+            while (runEnd < line.length && line[runEnd] === '`') {
+                runEnd += 1;
+            }
+            if (runEnd - scan === runLen) {
+                closeEnd = runEnd;
+                break;
+            }
+            scan = runEnd;
+        }
+        if (closeEnd !== -1) {
+            ranges.push({ start: i, end: closeEnd });
+            i = closeEnd;
+        } else {
+            i = openEnd;
+        }
+    }
+
+    const insideExisting = (pos: number): boolean =>
+        ranges.some((r) => pos >= r.start && pos < r.end);
+
+    // 2. Markdown inline links `[label](url)` outside backticks.
+    const linkRegex = /\[[^\]\n]+\]\([^)\n]+\)/g;
+    let linkMatch: RegExpExecArray | null;
+    while ((linkMatch = linkRegex.exec(line)) !== null) {
+        const start = linkMatch.index;
+        const end = start + linkMatch[0].length;
+        if (!insideExisting(start)) {
+            ranges.push({ start, end });
+        }
+    }
+
+    // 3. Paired `**bold**` spans outside backticks.
+    let boldScan = 0;
+    while (boldScan < line.length - 1) {
+        const openIdx = line.indexOf('**', boldScan);
+        if (openIdx === -1) {
+            break;
+        }
+        if (insideExisting(openIdx)) {
+            boldScan = openIdx + 2;
+            continue;
+        }
+        let closeSearch = openIdx + 2;
+        let foundClose = -1;
+        while (closeSearch < line.length - 1) {
+            const candidate = line.indexOf('**', closeSearch);
+            if (candidate === -1) {
+                break;
+            }
+            if (!insideExisting(candidate)) {
+                foundClose = candidate + 2;
+                break;
+            }
+            closeSearch = candidate + 2;
+        }
+        if (foundClose !== -1) {
+            ranges.push({ start: openIdx, end: foundClose });
+            boldScan = foundClose;
+        } else {
+            boldScan = openIdx + 2;
+        }
+    }
+
+    return ranges.sort((a, b) => a.start - b.start);
+}
+
+function findEnclosingRange(offset: number, ranges: readonly TextRange[]): TextRange | undefined {
+    return ranges.find((r) => r.start < offset && offset < r.end);
+}
+
+function findBestSplitIndexInLine(line: string, maxOffset: number): number {
+    const boundedLen = sliceSafely(line, maxOffset).length;
+    if (boundedLen <= 0) {
+        return 0;
+    }
+
+    const protectedRanges = collectProtectedInlineRanges(line);
+    const minPreferred = Math.floor(boundedLen * 0.4);
+    const isSafeSplit = (offset: number): boolean => !findEnclosingRange(offset, protectedRanges);
+
+    for (let i = boundedLen - 1; i >= minPreferred; i--) {
+        const ch = line[i];
+        const isCjkSentenceEnd = ch === '。' || ch === '！' || ch === '？' || ch === '；';
+        const isAsciiSentenceEnd =
+            (ch === '.' || ch === '!' || ch === '?') &&
+            (i + 1 === line.length || /\s/.test(line[i + 1]!));
+        if ((isCjkSentenceEnd || isAsciiSentenceEnd) && isSafeSplit(i + 1)) {
+            return i + 1;
+        }
+    }
+
+    for (let i = boundedLen - 1; i >= minPreferred; i--) {
+        const ch = line[i];
+        const isSoftPause =
+            ch === '，' ||
+            ch === '、' ||
+            ch === ',' ||
+            ch === ';' ||
+            ch === ' ';
+        if (isSoftPause && isSafeSplit(i + 1)) {
+            return i + 1;
+        }
+    }
+
+    let end = boundedLen;
+    const enclosing = findEnclosingRange(end, protectedRanges);
+    if (enclosing && enclosing.start > 0) {
+        end = enclosing.start;
+    } else if (
+        end < line.length &&
+        /[A-Za-z0-9_]/.test(line[end - 1] ?? '') &&
+        /[A-Za-z0-9_]/.test(line[end] ?? '')
+    ) {
+        for (let i = end - 1; i >= minPreferred; i--) {
+            if (/[\s/\\:_-]/.test(line[i]!) && isSafeSplit(i + 1)) {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+
+    const safe = sliceSafely(line, end).length;
+    return safe > 0 ? safe : boundedLen;
+}
+
+/**
+ * Splits `text` cleanly into a bounded leading preview and its seamless remaining tail
+ * without ellipses, duplicate prefixes, broken inline backticks, or torn code fences.
+ */
+function splitTextIntoLeadAndRemaining(
     text: string,
     maxChars: number,
     maxLines: number,
-    appendEllipsisWhenTrimmed: boolean,
-): { text: string; wasTrimmed: boolean } {
-    const lines = text.split('\n');
-    const previewLines: string[] = [];
-    let totalChars = 0;
-    let wasTrimmed = false;
+): { lead: string; remaining: string } {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+        return { lead: '', remaining: '' };
+    }
 
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        if (previewLines.length >= maxLines) {
-            wasTrimmed = true;
+    const lines = trimmed.split('\n');
+    if (trimmed.length <= maxChars && lines.length <= maxLines) {
+        return { lead: trimmed, remaining: '' };
+    }
+
+    let offset = 0;
+    let splitOffset = -1;
+    let fence: FenceTracker = { inFence: false, fenceLine: '', openOffset: -1 };
+    let splitFence: FenceTracker = { ...fence };
+
+    for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx]!;
+        const lineStart = offset;
+        const lineEnd = lineStart + line.length;
+
+        if (idx >= maxLines) {
+            splitOffset = lineStart;
+            splitFence = { ...fence };
             break;
         }
-        const separatorLen = previewLines.length > 0 ? 1 : 0;
-        const nextLen = totalChars + separatorLen + line.length;
-        if (nextLen > maxChars) {
-            const remaining = maxChars - totalChars - separatorLen;
-            if (previewLines.length === 0 || (remaining >= 40 && line.trim().length > 0)) {
-                const effectiveBudget = Math.max(24, remaining);
-                previewLines.push(sliceLineAtSentenceOrBudget(line, effectiveBudget));
+
+        if (lineEnd > maxChars) {
+            const remainingBudget = maxChars - lineStart;
+            if (idx === 0 || (remainingBudget >= 40 && line.trim().length > 0)) {
+                const inLineOffset = findBestSplitIndexInLine(
+                    line,
+                    Math.max(24, remainingBudget),
+                );
+                splitOffset = lineStart + inLineOffset;
+            } else {
+                splitOffset = lineStart;
             }
-            wasTrimmed = true;
+            splitFence = { ...fence };
             break;
         }
-        previewLines.push(line);
-        totalChars = nextLen;
+
+        if (FENCE_LINE_REGEX.test(line)) {
+            fence = fence.inFence
+                ? { inFence: false, fenceLine: '', openOffset: -1 }
+                : { inFence: true, fenceLine: line.trim(), openOffset: lineStart };
+        }
+
+        offset = lineEnd + 1;
     }
 
-    let fenceCount = 0;
-    for (const line of previewLines) {
-        if (FENCE_LINE_REGEX.test(line)) {
-            fenceCount += 1;
+    if (splitOffset === -1 || splitOffset >= trimmed.length) {
+        return { lead: trimmed, remaining: '' };
+    }
+
+    if (splitFence.inFence && splitFence.openOffset > 0) {
+        const beforeFence = trimmed.slice(0, splitFence.openOffset).trimEnd();
+        if (beforeFence.length >= 24) {
+            const remaining = trimmed.slice(splitFence.openOffset).trimStart();
+            return { lead: beforeFence, remaining };
         }
     }
-    if (fenceCount % 2 === 1) {
-        previewLines.push('```');
+
+    if (splitOffset > 0) {
+        const prevCode = trimmed.charCodeAt(splitOffset - 1);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+            splitOffset -= 1;
+        }
     }
 
-    let result = previewLines.join('\n').trimEnd();
-    if (
-        wasTrimmed &&
-        appendEllipsisWhenTrimmed &&
-        !result.endsWith('...') &&
-        !result.endsWith('。') &&
-        fenceCount % 2 === 0
-    ) {
-        result = `${result}\n...`;
+    let lead = trimmed.slice(0, splitOffset).trimEnd();
+    let remaining = trimmed.slice(splitOffset).trimStart();
+
+    if (!remaining) {
+        return { lead: trimmed, remaining: '' };
     }
-    return { text: result, wasTrimmed };
+
+    if (splitFence.inFence && lead.length > 0) {
+        lead = `${lead}\n\`\`\``;
+        remaining = `${splitFence.fenceLine || '```'}\n${remaining}`;
+    }
+
+    return { lead, remaining };
 }
 
 const PRE_TOOL_CHINESE_NARRATION_REGEX =
@@ -524,40 +715,14 @@ export function extractFinalResponseFromPromptResult(promptResult: {
     return normalizeRcaReportMarkdown(rawFallback) || rawFallback;
 }
 
-function extractFirstSummarySentenceText(section: StructuredReportSection): string {
-    const bodyLines = section.body
-        .split('\n')
-        .map((line) => line.trimEnd())
-        .filter((line) => line.trim().length > 0);
-    if (bodyLines.length === 0) {
-        return '';
-    }
-
-    const firstLine = bodyLines[0]!;
-    let sentenceEnd = -1;
-    for (let i = 0; i < firstLine.length; i++) {
-        const ch = firstLine[i];
-        if ((ch === '。' || ch === '！' || ch === '!') && i >= 6) {
-            sentenceEnd = i + 1;
-            break;
-        }
-        if (ch === '.' && (i === firstLine.length - 1 || firstLine[i + 1] === ' ') && i >= 10) {
-            sentenceEnd = i + 1;
-            break;
-        }
-    }
-
-    return sentenceEnd > 0 ? firstLine.slice(0, sentenceEnd).trimEnd() : firstLine.trimEnd();
-}
-
 /**
  * Splits a normalized RCA report for Card JSON 2.0 `collapsible_panel` rendering:
- * - Structured reports with `结论摘要` + detail sections place only the single concise
- *   conclusion sentence in `leadMarkdown` (with optional preamble) and move remaining
- *   evidence/trace/fix sections into `detailMarkdown`.
+ * - Structured reports with `结论摘要` + detail sections place the concise conclusion summary
+ *   in `leadMarkdown` (with optional preamble) and start `detailMarkdown` cleanly at the
+ *   evidence/trace/fix sections (`查看详细报告`) without repeating the summary heading.
  * - Short single-section `结论摘要` reports strip the redundant summary heading.
- * - Oversized unstructured replies keep a bounded lead preview and place the full text
- *   into `detailMarkdown`.
+ * - Oversized unstructured replies split cleanly into a leading preview and seamless
+ *   `查看剩余内容` continuation without ellipses or duplicated opening text.
  */
 export function splitReportForCollapsiblePanel(
     normalizedText: string,
@@ -578,33 +743,26 @@ export function splitReportForCollapsiblePanel(
     );
 
     if (summarySection && parsed.sections.length > 1) {
-        const structuredMaxChars = limits.maxStructuredSummaryChars ?? 80;
-        const structuredMaxLines = limits.maxStructuredSummaryLines ?? 2;
-        const firstSentence = extractFirstSummarySentenceText(summarySection);
-        const { text: boundedSummary, wasTrimmed } = firstSentence
-            ? truncateLineBudget(firstSentence, structuredMaxChars, structuredMaxLines, true)
-            : { text: '', wasTrimmed: false };
+        const structuredMaxChars = limits.maxStructuredSummaryChars ?? 200;
+        const structuredMaxLines = limits.maxStructuredSummaryLines ?? 4;
+        const summaryBody = stripRedundantSummaryPrefix(summarySection.body);
+        const { lead: boundedSummary, remaining: summaryRemainder } = summaryBody
+            ? splitTextIntoLeadAndRemaining(summaryBody, structuredMaxChars, structuredMaxLines)
+            : { lead: '', remaining: '' };
 
-        const leadCore = boundedSummary || summarySection.body.trim();
+        const leadCore = boundedSummary || summaryBody;
         const leadMarkdown = parsed.preamble
             ? leadCore
                 ? `${parsed.preamble}\n\n${leadCore}`
                 : parsed.preamble
             : leadCore;
 
-        const nonEmptySummaryLines = summarySection.body
-            .split('\n')
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
-        const summaryTruncatedOrMultiLine =
-            wasTrimmed ||
-            nonEmptySummaryLines.length > 1 ||
-            (firstSentence.length > 0 &&
-                firstSentence.trim() !== summarySection.body.trim());
-
         const otherSections = parsed.sections.filter((section) => section !== summarySection);
-        const detailSections = summaryTruncatedOrMultiLine ? parsed.sections : otherSections;
-        const detailMarkdown = detailSections.map((section) => section.rawBlock).join('\n\n').trim();
+        const detailBlocks = [
+            ...(summaryRemainder ? [summaryRemainder] : []),
+            ...otherSections.map((section) => section.rawBlock),
+        ];
+        const detailMarkdown = detailBlocks.join('\n\n').trim();
 
         if (detailMarkdown.length > 0) {
             return {
@@ -629,7 +787,7 @@ export function splitReportForCollapsiblePanel(
         trimmed.length <= limits.minCollapseChars &&
         lines.length <= limits.minCollapseLines
     ) {
-        const bodyText = summarySection.body.trim();
+        const bodyText = stripRedundantSummaryPrefix(summarySection.body);
         const leadMarkdown = parsed.preamble
             ? bodyText
                 ? `${parsed.preamble}\n\n${bodyText}`
@@ -650,18 +808,24 @@ export function splitReportForCollapsiblePanel(
         };
     }
 
-    const { text: leadPreview } = truncateLineBudget(
+    const { lead: leadPreview, remaining: remainingDetail } = splitTextIntoLeadAndRemaining(
         trimmed,
         limits.maxBriefChars,
         limits.maxBriefLines,
-        true,
     );
+    if (!remainingDetail) {
+        return {
+            leadMarkdown: trimmed,
+            collapsible: false,
+            totalChars: trimmed.length,
+        };
+    }
     return {
         leadMarkdown: leadPreview,
-        detailMarkdown: trimmed,
+        detailMarkdown: remainingDetail,
         collapsible: true,
         totalChars: trimmed.length,
-        panelTitle: `查看完整内容（约 ${trimmed.length} 字）`,
+        panelTitle: `查看剩余内容（约 ${remainingDetail.length} 字）`,
     };
 }
 

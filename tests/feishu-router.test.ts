@@ -445,7 +445,7 @@ test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, 
     const ownerHelpCard = buildHelpCard(() => new CardBuilder(), { role: 'owner' }).build();
     assert.equal(ownerHelpCard.header?.title.content, 'BugRCA 群聊指令说明');
     const ownerHelpJson = JSON.stringify(ownerHelpCard);
-    assert.match(ownerHelpJson, /@机器人 status 或 @机器人 list/);
+    assert.match(ownerHelpJson, /@机器人 status\*\* 或 \*\*@机器人 list/);
     assert.match(ownerHelpJson, /@机器人 bugid analysis/);
     assert.match(ownerHelpJson, /@机器人 member add/);
     assert.doesNotMatch(ownerHelpJson, /<bugId>|<你的问题>|\/bugid|`/);
@@ -453,7 +453,7 @@ test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, 
     const collabHelpCard = buildHelpCard(() => new CardBuilder(), { role: 'collaborator' }).build();
     assert.equal(collabHelpCard.header?.title.content, 'BugRCA 群聊指令说明（协作者）');
     const collabHelpJson = JSON.stringify(collabHelpCard);
-    assert.match(collabHelpJson, /@机器人 status 或 @机器人 list/);
+    assert.match(collabHelpJson, /@机器人 status\*\* 或 \*\*@机器人 list/);
     assert.match(collabHelpJson, /@机器人 bugid status/);
     assert.match(collabHelpJson, /@机器人 bugid 你的问题/);
     assert.doesNotMatch(collabHelpJson, /@机器人 bugid analysis|@机器人 bugid force|@机器人 bugid close|@机器人 member|`/);
@@ -1612,11 +1612,13 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
         '数字模块在 open() 超时后会关闭 fd，后续未判空直接 ioctl 触发 EBADF。',
     );
 
-    // Verbose >220-char conclusion is trimmed cleanly at sentence boundary without dropping the body
+    // Verbose >220-char conclusion splits cleanly without ellipses or duplicating top sentences in detail
     const verboseReport = [
         '## 结论摘要',
         'DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭，后续调用未检查返回值引发大量 Bad file descriptor 并最终 abort 重启。' +
-            '此外责任还涉及到这里一大段超长的补充解释细节与历史背景分析、各种跨模块耦合状态机描述、以及芯片供电晶振与台架硬件核查免责长句用于确保超出上限时会被截断。',
+            '此外本单在冷启动阶段还存在芯片上电时序与多路复用总线争用叠加异常，导致复位后连续三轮读取版本寄存器全部返回全零，' +
+            '进一步触发状态机陷入死循环与服务守护重启，最终表现为上层无法打开任意数字广播频道并伴随周期性音频中断。' +
+            '另外还有一大段跨模块历史背景描述与台架供电排查免责长句用于确保严格超出两百字上限时能被干净拆分到折叠详情区。',
         '',
         '## 关键证据',
         ...Array.from(
@@ -1632,49 +1634,104 @@ test('strips multi-step English tool chatter and bounds verbose conclusions to 1
         /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/,
     );
     assert.doesNotMatch(verbosePresentation.leadMarkdown, /免责长句/);
+    assert.doesNotMatch(verbosePresentation.leadMarkdown, /\.\.\.$/);
     assert.doesNotMatch(verbosePresentation.leadMarkdown, /`/);
     assert.doesNotMatch(verbosePresentation.leadMarkdown, /结论摘要|点击下方按钮/);
+    assert.match(verbosePresentation.detailMarkdown ?? '', /免责长句/);
+    assert.doesNotMatch(
+        verbosePresentation.detailMarkdown ?? '',
+        /DAB 数字模块首次 CTS 握手超时导致 SPI 句柄被关闭/,
+    );
 
-    // Short multi-sentence and multi-bullet summaries also collapse strictly to sentence 1 / line 1 without heading
+    // Multi-sentence concise summary fits on top in full, and detail starts directly at ## 关键证据
     const multiSentenceReport = [
         '## 结论摘要',
-        '程序崩溃：STC 不通。这里还有很长的第二句补充解释各种可能的原因与上下文。',
-        '- 补充要点：不应在默认卡片首屏展开。',
+        'si46922 是 DAB 解调芯片。它始终不响应 CTS，HAL 判断为致命错误后主动 abort，最终导致 openTuner 失败。',
         '',
         '## 关键证据',
         ...Array.from({ length: 12 }, (_, idx) => `- 日志记录第 ${idx + 1} 条详细信息用于触发折叠。`),
     ].join('\n');
 
-    const oneLinePresentation = buildCardReportPresentation(multiSentenceReport);
-    assert.equal(oneLinePresentation.collapsible, true);
-    assert.equal(oneLinePresentation.leadMarkdown, '程序崩溃：STC 不通。');
-    assert.doesNotMatch(oneLinePresentation.leadMarkdown, /第二句补充解释|补充要点|结论摘要/);
-    assert.ok(oneLinePresentation.detailMarkdown);
-    assert.match(oneLinePresentation.detailMarkdown, /第二句补充解释/);
-    assert.match(oneLinePresentation.detailMarkdown, /日志记录第 12 条/);
+    const twoSentencePresentation = buildCardReportPresentation(multiSentenceReport);
+    assert.equal(twoSentencePresentation.collapsible, true);
+    assert.equal(
+        twoSentencePresentation.leadMarkdown,
+        'si46922 是 DAB 解调芯片。它始终不响应 CTS，HAL 判断为致命错误后主动 abort，最终导致 openTuner 失败。',
+    );
+    assert.doesNotMatch(twoSentencePresentation.leadMarkdown, /结论摘要/);
+    assert.ok(twoSentencePresentation.detailMarkdown);
+    assert.ok(twoSentencePresentation.detailMarkdown.startsWith('## 关键证据'));
+    assert.doesNotMatch(twoSentencePresentation.detailMarkdown, /结论摘要|si46922 是 DAB 解调芯片/);
+    assert.match(twoSentencePresentation.detailMarkdown, /日志记录第 12 条/);
 
-    // Repeating preamble before ## 结论摘要 retains both preamble and 1-sentence conclusion
+    // Repeating preamble before ## 结论摘要 retains both preamble and complete concise conclusion
     const withPreamble = `Bug #59888 已完成分析，无需重复分析。\n\n${multiSentenceReport}`;
     const preamblePresentation = buildCardReportPresentation(withPreamble);
     assert.equal(preamblePresentation.collapsible, true);
     assert.match(preamblePresentation.leadMarkdown, /已完成分析，无需重复分析/);
-    assert.match(preamblePresentation.leadMarkdown, /程序崩溃：STC 不通。/);
-    assert.doesNotMatch(preamblePresentation.leadMarkdown, /第二句补充解释/);
+    assert.match(preamblePresentation.leadMarkdown, /si46922 是 DAB 解调芯片。它始终不响应 CTS/);
+    assert.ok(preamblePresentation.detailMarkdown?.startsWith('## 关键证据'));
 
-    // Unstructured long text splits cleanly into bounded lead preview + full collapsible content
-    const unstructuredLong = Array.from({ length: 12 }, (_, i) => `排查步骤行 ${i + 1}：说明详情。`).join('\n');
+    // Unstructured long Q&A reply splits cleanly into lead + seamless `查看剩余内容` without ellipses or overlap
+    const unstructuredLong =
+        '有这个可能，而且能解释整个现象：零件号来自软件属性 `PROP_RADIO_CAR_HW_PART_NUMBER`，并不是直接从硬件读取。' +
+        '日志中的 VP64-14H158-DB 按规则匹配到 `radio_board_config.cpp:139`，因此程序强制进入 DAB 初始化；' +
+        '如果台架实际是无 DAB 的板，就会永远等不到 CTS，随后 47942 报 STC 超时并 abort。' +
+        '并且连续多轮日志都能复现同样现象，说明并不是偶发总线抖动。' +
+        '\n\n佐证：44 分钟日志里 first CTS found 次数为 0，但同时段模拟通路完全正常，符合配置误开启了不存在的 DAB 芯片。';
     const unstructuredSplit = splitReportForCollapsiblePanel(unstructuredLong, {
-        minCollapseChars: 80,
-        minCollapseLines: 4,
-        maxBriefChars: 90,
-        maxBriefLines: 3,
+        minCollapseChars: 180,
+        minCollapseLines: 8,
+        maxBriefChars: 150,
+        maxBriefLines: 4,
     });
     assert.equal(unstructuredSplit.collapsible, true);
-    assert.doesNotMatch(unstructuredSplit.leadMarkdown, /排查步骤行 12/);
-    assert.match(unstructuredSplit.detailMarkdown ?? '', /排查步骤行 12/);
+    assert.match(unstructuredSplit.panelTitle ?? '', /^查看剩余内容（约 \d+ 字）$/);
+    assert.doesNotMatch(unstructuredSplit.leadMarkdown, /\.\.\.$/);
+    assert.doesNotMatch(unstructuredSplit.leadMarkdown, /佐证：/);
+    assert.doesNotMatch(unstructuredSplit.detailMarkdown ?? '', /有这个可能，而且能解释整个现象/);
+    assert.match(unstructuredSplit.detailMarkdown ?? '', /佐证：44 分钟日志里/);
+    assert.ok(
+        unstructuredSplit.detailMarkdown?.startsWith('如果台架实际是无 DAB 的板') ||
+            unstructuredSplit.detailMarkdown?.startsWith('日志中的'),
+        `unexpected seamless continuation start: ${unstructuredSplit.detailMarkdown?.slice(0, 60)}`,
+    );
+
+    // Split protects `**bold**`, multi-backtick ``code``, and `[label](url)` markdown links across boundaries
+    const markdownProtected =
+        '先看结论说明：**请重点核对 [Bug #463845](https://zd.bicv.com/bug-view-463845.html) 中的 ``PROP_RADIO_CAR_HW_PART_NUMBER`` 映射规则**。' +
+        '后续日志如果继续报错，建议对比同一台架的冷启动时序并抓取完整的 SPI 波形数据供硬件确认。' +
+        '同时核查最近十天内对应分支上的板型匹配表变更记录，避免误命中老版本兼容规则导致重复触发。';
+    const protectedSplit = splitReportForCollapsiblePanel(markdownProtected, {
+        minCollapseChars: 120,
+        minCollapseLines: 8,
+        maxBriefChars: 55,
+        maxBriefLines: 4,
+    });
+    assert.equal(protectedSplit.collapsible, true);
+    assert.equal(protectedSplit.leadMarkdown, '先看结论说明：');
+    assert.ok(
+        protectedSplit.detailMarkdown?.startsWith('**请重点核对 '),
+        `expected whole bold span to stay intact in detail: ${protectedSplit.detailMarkdown?.slice(0, 40)}`,
+    );
+    assert.equal(((protectedSplit.detailMarkdown ?? '').match(/\*\*/g) ?? []).length % 2, 0);
+    assert.match(protectedSplit.detailMarkdown ?? '', /\[Bug #463845\]\(https:\/\/zd\.bicv\.com\/bug-view-463845\.html\)/);
+    assert.match(protectedSplit.detailMarkdown ?? '', /``PROP_RADIO_CAR_HW_PART_NUMBER``/);
+
+    // Strips redundant leading `结论：` / `摘要：` / `- **结论：**` prefixes on summary sections
+    const prefixedSummaryReport = [
+        '## 结论摘要',
+        '结论：芯片 SPI 无响应导致 HAL 初始化阻塞并崩溃。',
+        '',
+        '## 关键证据',
+        ...Array.from({ length: 10 }, (_, idx) => `- 证据 ${idx + 1}`),
+    ].join('\n');
+    const strippedPrefixPres = buildCardReportPresentation(prefixedSummaryReport);
+    assert.equal(strippedPrefixPres.leadMarkdown, '芯片 SPI 无响应导致 HAL 初始化阻塞并崩溃。');
+    assert.ok(strippedPrefixPres.detailMarkdown?.startsWith('## 关键证据'));
 
     // Short single-section summary strips redundant ## 结论摘要 without creating a collapsible panel
-    const shortStructured = '## 结论摘要\n程序崩溃：STC 不通。';
+    const shortStructured = '## 结论摘要\n摘要：程序崩溃：STC 不通。';
     const shortPresentation = buildCardReportPresentation(shortStructured);
     assert.equal(shortPresentation.collapsible, false);
     assert.equal(shortPresentation.leadMarkdown, '程序崩溃：STC 不通。');
@@ -2467,7 +2524,8 @@ test('FeishuRouter in-flight progress card supports quote-reply close and termin
         const afterTermReply = notification.repliesFor('m_quote_after_term')[0];
         assert.ok(afterTermReply);
         assert.equal(afterTermReply.payload.header?.title.content, 'BugRCA 群聊指令说明');
-        assert.match(cardText(afterTermReply.payload), /群聊全局查询与群管/);
+        assert.match(cardText(afterTermReply.payload), /单条 Bug 操作与追问/);
+        assert.match(cardText(afterTermReply.payload), /群聊列表与群管理/);
         assert.doesNotMatch(cardText(afterTermReply.payload), /64002/);
     } finally {
         store.close();
