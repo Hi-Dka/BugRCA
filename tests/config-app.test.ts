@@ -9,6 +9,7 @@ import { createBugRcaApp, type BugRcaAppNotification, type BugRcaAppZenTao } fro
 import { ConfigError, loadBugRcaConfig, resolveConfigPath, validateBugRcaConfig } from '../src/config';
 import {
     CardBuilder,
+    GatewayNotificationClient,
     type CardActionHandler,
     type MessageEvent,
     type MessageHandler,
@@ -42,8 +43,10 @@ export default defineConfig({
         password: 'secret',
     },
     feishu: {
-        appId: 'cli_123',
-        appSecret: 'sec_456',
+        gatewayUrl: 'ws://127.0.0.1:8787/ws',
+        email: 'alice@example.com',
+        password: 'secret-password',
+        defaultChatId: 'oc_group_1',
         maxCardMarkdownLength: 3500,
         permissionApproval: { enabled: true, timeoutMs: 60000 },
     },
@@ -88,13 +91,18 @@ export default defineConfig({
         assert.equal(exampleLoaded.agent.provider, 'opencode');
         assert.equal(exampleLoaded.poller.enabled, true);
 
-        // Validation errors throw ConfigError
+        // Validation errors throw ConfigError (including legacy direct-mode configs missing gateway fields)
         assert.throws(
             () =>
                 validateBugRcaConfig(
                     {
                         zentao: { baseUrl: '', account: 'a', password: 'b' },
-                        feishu: { appId: 'id', appSecret: 'sec' },
+                        feishu: {
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
+                        },
                         session: { repoPath: '/r', worktreeRootDir: '/w', workspaceFilePath: '/f' },
                         agent: { provider: 'opencode' },
                     },
@@ -109,8 +117,84 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            appId: 'cli_legacy',
+                            appSecret: 'sec_legacy',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /feishu\.gatewayUrl/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            gatewayUrl: 'https://not-ws.example.com',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /ws:\/\/ or wss:\/\//,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
+                            allowedChatIds: [],
+                            permissionApproval: { enabled: false },
+                        },
+                        session: {
+                            repoPath: '/r',
+                            worktreeRootDir: '/w',
+                            workspaceFilePath: '/f',
+                            promptTimeoutMs: 60_000,
+                        },
+                        agent: { provider: 'opencode', timeoutMs: 30_000 },
+                    },
+                    tmpRoot,
+                ),
+            /feishu\.allowedChatIds/,
+        );
+
+        assert.throws(
+            () =>
+                validateBugRcaConfig(
+                    {
+                        zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
+                        feishu: {
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                         },
                         session: {
@@ -131,8 +215,10 @@ export default defineConfig({
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                 feishu: {
-                    appId: 'id',
-                    appSecret: 'sec',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'a@example.com',
+                    password: 'sec',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: false },
                 },
                 session: {
@@ -160,8 +246,12 @@ export default defineConfig({
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                 feishu: {
-                    appId: 'id',
-                    appSecret: 'sec',
+                    gatewayUrl: 'wss://gw.example.com/ws',
+                    email: 'a@example.com',
+                    password: 'sec',
+                    defaultChatId: ' oc_1 ',
+                    allowedChatIds: [' oc_1 ', 'oc_2'],
+                    botOpenId: ' ou_bot_1 ',
                     permissionApproval: { enabled: true, timeoutMs: 30_000 },
                     allowedUserIds: [' emp_1 ', 'emp_2'],
                     allowedOpenIds: [' ou_1 '],
@@ -176,6 +266,9 @@ export default defineConfig({
             },
             tmpRoot,
         );
+        assert.equal(withAllowlist.feishu.defaultChatId, 'oc_1');
+        assert.deepEqual(withAllowlist.feishu.allowedChatIds, ['oc_1', 'oc_2']);
+        assert.equal(withAllowlist.feishu.botOpenId, 'ou_bot_1');
         assert.deepEqual(withAllowlist.feishu.allowedUserIds, ['emp_1', 'emp_2']);
         assert.deepEqual(withAllowlist.feishu.allowedOpenIds, ['ou_1']);
 
@@ -185,8 +278,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                             allowedUserIds: 'emp_1',
                         },
@@ -209,8 +304,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                             allowedOpenIds: ['ou_1', '   '],
                         },
@@ -233,8 +330,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                         },
                         session: {
@@ -256,8 +355,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                         },
                         session: {
@@ -278,8 +379,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                         },
                         session: {
                             repoPath: '/r',
@@ -300,8 +403,10 @@ export default defineConfig({
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'id',
-                            appSecret: 'sec',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: true, timeoutMs: 60_000 },
                         },
                         session: {
@@ -346,8 +451,10 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
                     password: 'secret',
                 },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: true, timeoutMs: 30_000 },
                 },
                 session: {
@@ -453,64 +560,70 @@ test('createBugRcaApp wires ZenTao, SessionManager, FeishuRouter, poller, and gr
         });
 
         await app.start();
-        assert.equal(loginCalled, true);
-        assert.equal(notificationStarted, true);
-        assert.ok(messageHandler);
+        try {
+            assert.equal(loginCalled, true);
+            assert.equal(notificationStarted, true);
+            assert.ok(messageHandler);
 
-        // Dispatch a Feishu analysis message and verify session, workspace, and BugLog creation
-        const event: MessageEvent = {
-            messageId: 'msg_1',
-            chatId: 'chat_1',
-            chatType: 'p2p',
-            messageType: 'text',
-            text: '/453560 analysis',
-            content: '{"text":"/453560 analysis"}',
-            sender: { openId: 'ou_1' },
-            raw: {},
-        };
-        await messageHandler!(event);
-        await app.router.waitForIdle();
+            // Dispatch a Feishu group @bot analysis message and verify session, workspace, and BugLog creation
+            const event: MessageEvent = {
+                messageId: 'msg_1',
+                chatId: 'oc_1',
+                chatType: 'group',
+                messageType: 'text',
+                botOpenId: 'ou_bot_app',
+                mentions: [{ key: '@_user_1', openId: 'ou_bot_app' }],
+                text: '@_user_1 453560 analysis',
+                content: '{"text":"@_user_1 453560 analysis"}',
+                sender: { openId: 'ou_1' },
+                raw: {},
+            };
+            await messageHandler!(event);
+            await app.router.waitForIdle();
 
-        const session = app.store.getSession(toBugId(453560));
-        assert.equal(session?.status, 'active');
-        assert.ok(session?.bugLogDir);
-        await access(path.join(session.bugLogDir, 'bug.md'));
+            const session = app.store.getSession(toBugId(453560));
+            assert.equal(session?.status, 'active');
+            assert.ok(session?.bugLogDir);
+            await access(path.join(session.bugLogDir, 'bug.md'));
 
-        const wsRaw = JSON.parse(await readFile(config.session.workspaceFilePath, 'utf8')) as {
-            folders: Array<{ name?: string; path: string }>;
-        };
-        assert.equal(wsRaw.folders[0]?.name, 'Bug#453560: Sample bug');
-        assert.match(
-            JSON.stringify(replies[1]?.card),
-            /https:\/\/zd\.example\.com\/bug-view-453560\.html/,
-        );
-        assert.ok(pollSyncCount >= 1);
+            const wsRaw = JSON.parse(await readFile(config.session.workspaceFilePath, 'utf8')) as {
+                folders: Array<{ name?: string; path: string }>;
+            };
+            assert.equal(wsRaw.folders[0]?.name, 'Bug#453560: Sample bug');
+            assert.match(
+                JSON.stringify(replies[1]?.card),
+                /https:\/\/zd\.example\.com\/bug-view-453560\.html/,
+            );
+            assert.ok(pollSyncCount >= 1);
 
-        // Verify createBugRcaApp wired ZenTao into FeishuRouter for live /<bugId> status queries
-        let getDetailCalls = 0;
-        const origGetBugDetail = mockZenTao.getBugDetail;
-        mockZenTao.getBugDetail = async (id) => {
-            getDetailCalls += 1;
-            return origGetBugDetail(id);
-        };
-        await messageHandler!({
-            messageId: 'msg_status_1',
-            chatId: 'chat_1',
-            chatType: 'p2p',
-            messageType: 'text',
-            text: '/453560 status',
-            content: '{"text":"/453560 status"}',
-            sender: { openId: 'ou_1' },
-            raw: {},
-        });
-        await app.router.waitForIdle();
-        assert.equal(getDetailCalls, 1);
-        const statusReply = replies.find((r) => r.messageId === 'msg_status_1');
-        assert.ok(statusReply);
-        assert.match(JSON.stringify(statusReply.card), /\*\*报告状态\*\*\\n已完成/);
-
-        // Concurrent/repeated stop calls cleanly terminate without error
-        await Promise.all([app.stop(), app.stop()]);
+            // Verify createBugRcaApp wired ZenTao into FeishuRouter for live @bot <bugId> status queries
+            let getDetailCalls = 0;
+            const origGetBugDetail = mockZenTao.getBugDetail;
+            mockZenTao.getBugDetail = async (id) => {
+                getDetailCalls += 1;
+                return origGetBugDetail(id);
+            };
+            await messageHandler!({
+                messageId: 'msg_status_1',
+                chatId: 'oc_1',
+                chatType: 'group',
+                messageType: 'text',
+                botOpenId: 'ou_bot_app',
+                mentions: [{ key: '@_user_1', openId: 'ou_bot_app' }],
+                text: '@_user_1 453560 status',
+                content: '{"text":"@_user_1 453560 status"}',
+                sender: { openId: 'ou_1' },
+                raw: {},
+            });
+            await app.router.waitForIdle();
+            assert.equal(getDetailCalls, 1);
+            const statusReply = replies.find((r) => r.messageId === 'msg_status_1');
+            assert.ok(statusReply);
+            assert.match(JSON.stringify(statusReply.card), /\*\*报告状态\*\*\\n已完成/);
+        } finally {
+            // Concurrent/repeated stop calls cleanly terminate without error
+            await Promise.all([app.stop(), app.stop()]);
+        }
         assert.equal(notificationStopped, true);
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
@@ -537,8 +650,10 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
                     password: 'secret',
                 },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: {
                         enabled: true,
                         timeoutMs: 10_000,
@@ -647,6 +762,7 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
                         assert.ok(match?.[1]);
                         for (const handler of cardActionHandlers) {
                             await handler({
+                                chatId: 'oc_1',
                                 actionTag: 'button',
                                 actionValue: {
                                     kind: 'bugrca_permission',
@@ -685,11 +801,13 @@ test('createBugRcaApp composes Feishu interactive permission approval when notif
         await app.start();
         await messageHandler!({
             messageId: 'om_trigger_perm',
-            chatId: 'oc_trigger',
-            chatType: 'p2p',
+            chatId: 'oc_1',
+            chatType: 'group',
             messageType: 'text',
-            text: '/463845 analysis',
-            content: '{"text":"/463845 analysis"}',
+            botOpenId: 'ou_bot_perm',
+            mentions: [{ key: '@_user_1', openId: 'ou_bot_perm' }],
+            text: '@_user_1 463845 analysis',
+            content: '{"text":"@_user_1 463845 analysis"}',
             raw: {},
         });
         await app.router.waitForIdle();
@@ -718,8 +836,10 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
                 feishu: {
-                    appId: 'cli_1',
-                    appSecret: 'sec_1',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: false },
                 },
                 session: {
@@ -740,8 +860,10 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'cli_1',
-                            appSecret: 'sec_1',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                         },
                         session: {
@@ -763,8 +885,10 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
                     {
                         zentao: { baseUrl: 'https://zd.example.com', account: 'a', password: 'b' },
                         feishu: {
-                            appId: 'cli_1',
-                            appSecret: 'sec_1',
+                            gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                            email: 'a@example.com',
+                            password: 'sec',
+                            defaultChatId: 'oc_1',
                             permissionApproval: { enabled: false },
                         },
                         session: {
@@ -785,8 +909,10 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
                 feishu: {
-                    appId: 'cli_1',
-                    appSecret: 'sec_1',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: false },
                 },
                 session: {
@@ -921,7 +1047,7 @@ test('validateBugRcaConfig validates poller.concurrency and createBugRcaApp runs
     }
 });
 
-test('createBugRcaApp delivers background poller permission requests and report cards via feishu.defaultUserId', async () => {
+test('createBugRcaApp delivers background poller permission requests and report cards via feishu.defaultChatId', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-poller-userid-'));
     try {
         const repoDir = path.join(tmpRoot, 'repo');
@@ -937,9 +1063,10 @@ test('createBugRcaApp delivers background poller permission requests and report 
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
-                    defaultUserId: ' emp_007 ',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: ' oc_poller_1 ',
                     permissionApproval: { enabled: true, timeoutMs: 5000 },
                 },
                 session: {
@@ -954,7 +1081,7 @@ test('createBugRcaApp delivers background poller permission requests and report 
             },
             tmpRoot,
         );
-        assert.equal(config.feishu.defaultUserId, 'emp_007');
+        assert.equal(config.feishu.defaultChatId, 'oc_poller_1');
 
         const cardActionHandlers = new Set<CardActionHandler>();
         const sentCards: Array<{ target: string; card: unknown }> = [];
@@ -1033,11 +1160,12 @@ test('createBugRcaApp delivers background poller permission requests and report 
                             }),
                         );
                         await new Promise((resolve) => setTimeout(resolve, 15));
-                        assert.equal(sentCards[0]?.target, 'user_id:emp_007');
+                        assert.equal(sentCards[0]?.target, 'chat_id:oc_poller_1');
                         const match = /"requestId":"([^"]+)"/.exec(JSON.stringify(sentCards[0]?.card));
                         assert.ok(match?.[1]);
                         for (const h of cardActionHandlers) {
                             await h({
+                                chatId: 'oc_poller_1',
                                 actionTag: 'button',
                                 actionValue: {
                                     kind: 'bugrca_permission',
@@ -1083,7 +1211,7 @@ test('createBugRcaApp delivers background poller permission requests and report 
 
         assert.equal(receivedDecision, 'allow_once');
         assert.equal(sentCards.length, 2);
-        assert.equal(sentCards[0]?.target, 'user_id:emp_007');
+        assert.equal(sentCards[0]?.target, 'chat_id:oc_poller_1');
         assert.equal(sentCards[1]?.target, 'chat_id:oc_dm_emp_007');
         assert.match(JSON.stringify(sentCards[1]?.card), /完成后台分析/);
     } finally {
@@ -1098,8 +1226,10 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
             {
                 zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'sec' },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: false },
                     allowedUserIds: ['u_allowed'],
                     allowedOpenIds: ['ou_allowed'],
@@ -1147,10 +1277,12 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
         await messageHandler({
             messageId: 'm_denied',
             chatId: 'oc_1',
-            chatType: 'p2p',
+            chatType: 'group',
             messageType: 'text',
-            text: '/help',
-            content: '{"text":"/help"}',
+            botOpenId: 'ou_bot_acl',
+            mentions: [{ key: '@_user_1', openId: 'ou_bot_acl' }],
+            text: '@_user_1 help',
+            content: '{"text":"@_user_1 help"}',
             sender: { userId: 'u_other', openId: 'ou_other' },
             raw: {},
         });
@@ -1159,10 +1291,12 @@ test('createBugRcaApp passes feishu allowedUserIds/allowedOpenIds through to Fei
         await messageHandler({
             messageId: 'm_ok',
             chatId: 'oc_1',
-            chatType: 'p2p',
+            chatType: 'group',
             messageType: 'text',
-            text: '/help',
-            content: '{"text":"/help"}',
+            botOpenId: 'ou_bot_acl',
+            mentions: [{ key: '@_user_1', openId: 'ou_bot_acl' }],
+            text: '@_user_1 help',
+            content: '{"text":"@_user_1 help"}',
             sender: { openId: 'ou_allowed' },
             raw: {},
         });
@@ -1193,8 +1327,10 @@ test('createBugRcaApp settles and patches pending Feishu permission approval car
                     password: 'secret',
                 },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: {
                         enabled: true,
                         timeoutMs: 30_000,
@@ -1307,11 +1443,13 @@ test('createBugRcaApp settles and patches pending Feishu permission approval car
         await app.start();
         await messageHandler!({
             messageId: 'om_trigger_timeout_perm',
-            chatId: 'oc_trigger',
-            chatType: 'p2p',
+            chatId: 'oc_1',
+            chatType: 'group',
             messageType: 'text',
-            text: '/463846 analysis',
-            content: '{"text":"/463846 analysis"}',
+            botOpenId: 'ou_bot_timeout',
+            mentions: [{ key: '@_user_1', openId: 'ou_bot_timeout' }],
+            text: '@_user_1 463846 analysis',
+            content: '{"text":"@_user_1 463846 analysis"}',
             raw: {},
         });
         await app.router.waitForIdle();
@@ -1348,8 +1486,10 @@ test('createBugRcaApp wires onBackgroundError to emit fallback notice card when 
                     password: 'secret',
                 },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_1',
                     permissionApproval: { enabled: false },
                 },
                 session: {
@@ -1411,11 +1551,13 @@ test('createBugRcaApp wires onBackgroundError to emit fallback notice card when 
         await app.start();
         await messageHandler!({
             messageId: 'm_bg_err_list',
-            chatId: 'oc_bg_chat',
-            chatType: 'p2p',
+            chatId: 'oc_1',
+            chatType: 'group',
             messageType: 'text',
-            text: '/list',
-            content: '{"text":"/list"}',
+            botOpenId: 'ou_bot_bg',
+            mentions: [{ key: '@_user_1', openId: 'ou_bot_bg' }],
+            text: '@_user_1 list',
+            content: '{"text":"@_user_1 list"}',
             raw: {},
         });
         await app.router.waitForIdle();
@@ -1472,9 +1614,10 @@ test('createBugRcaApp recovers orphaned analyzing sessions on start before polle
                     password: 'secret',
                 },
                 feishu: {
-                    appId: 'cli_123',
-                    appSecret: 'sec_456',
-                    defaultUserId: 'u_owner',
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_owner',
                     permissionApproval: { enabled: false },
                 },
                 session: {
@@ -1577,6 +1720,38 @@ test('createBugRcaApp recovers orphaned analyzing sessions on start before polle
             postStore.close();
         }
         assert.ok(await resolveRef(repoDir, orphanBranch));
+    } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('createBugRcaApp instantiates GatewayNotificationClient by default', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-app-gw-default-'));
+    try {
+        const config = validateBugRcaConfig(
+            {
+                zentao: { baseUrl: 'https://zd.example.com', account: 'alice', password: 'secret' },
+                feishu: {
+                    gatewayUrl: 'ws://127.0.0.1:8787/ws',
+                    email: 'alice@example.com',
+                    password: 'secret',
+                    defaultChatId: 'oc_group_1',
+                    permissionApproval: { enabled: true, timeoutMs: 30_000 },
+                },
+                session: {
+                    repoPath: path.join(tmpRoot, 'repo'),
+                    worktreeRootDir: path.join(tmpRoot, 'wt'),
+                    workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+                    promptTimeoutMs: 60_000,
+                },
+                agent: { provider: 'opencode', timeoutMs: 30_000 },
+                storage: { dbPath: ':memory:' },
+            },
+            tmpRoot,
+        );
+        const app = createBugRcaApp(config);
+        assert.ok(app.notification instanceof GatewayNotificationClient);
+        await app.stop();
     } finally {
         await rm(tmpRoot, { recursive: true, force: true });
     }

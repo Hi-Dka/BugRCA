@@ -110,7 +110,7 @@ export class FeishuBugCardBuilder {
             ...(buttons.length > 0 && { buttons }),
             ...(isInterrupted && {
                 footerNote: isResumeAnalysis
-                    ? `分析未完成，上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
+                    ? `分析未完成，上下文已保留，可点击「继续分析」或发送 @机器人 ${bugId} close 重开`
                     : '回答未完成，上下文已保留，可点击「继续回答」或继续发送追问',
             }),
         });
@@ -160,8 +160,8 @@ export class FeishuBugCardBuilder {
         }
 
         const footerNote = isInterrupted
-            ? `分析未完成，上下文已保留，可点击「继续分析」或发送 /${bugId} close 重开`
-            : `发送 /${bugId} 你的问题 可继续追问`;
+            ? `分析未完成，上下文已保留，可点击「继续分析」或发送 @机器人 ${bugId} close 重开`
+            : `发送 @机器人 ${bugId} 你的问题 可继续追问`;
 
         const buttons: BugCardButton[] = isInterrupted
             ? [
@@ -222,7 +222,7 @@ export class FeishuBugCardBuilder {
                         expanded: false,
                     },
                 }),
-            footerNote: `发送 /${session.bugId} 你的问题 可继续追问`,
+            footerNote: `发送 @机器人 ${session.bugId} 你的问题 可继续追问`,
         };
     }
 
@@ -291,7 +291,7 @@ export class FeishuBugCardBuilder {
             bugTitle: info.title,
             headerTags: [{ text: '失败', color: 'red' }],
             markdown: `后台自动分析失败：${info.errorMessage}`,
-            footerNote: `可发送 /${info.bugId} analysis 重试，或 /${info.bugId} force 强制分析`,
+            footerNote: `可发送 @机器人 ${info.bugId} analysis 重试，或 @机器人 ${info.bugId} force 强制分析`,
         });
     }
 
@@ -307,7 +307,7 @@ export class FeishuBugCardBuilder {
             bugTitle: info.session.title,
             headerTags: [{ text: '已关闭', color: 'neutral' }],
             markdown: `后台同步检测到禅道状态已变更为 ${info.zentaoStatus}${assigneeText}，已自动关闭分析会话并清理工作区。`,
-            footerNote: `如需重新分析，可发送 /${info.session.bugId} force`,
+            footerNote: `如需重新分析，可发送 @机器人 ${info.session.bugId} force`,
         });
     }
 }

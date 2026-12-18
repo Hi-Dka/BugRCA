@@ -65,6 +65,7 @@ export interface FeishuPermissionCoordinatorConfig {
     defaultUserId?: string | undefined;
     defaultOpenId?: string | undefined;
     defaultChatId?: string | undefined;
+    allowedChatIds?: readonly string[] | undefined;
     allowedUserIds?: readonly string[] | undefined;
     allowedOpenIds?: readonly string[] | undefined;
     approvalTimeoutMs: number;
@@ -262,6 +263,8 @@ function resolutionMeta(reason: ResolutionReason): {
 export class FeishuPermissionCoordinator {
     private readonly approvalTimeoutMs: number;
     private readonly fallbackDecision: PermissionDecision;
+    private readonly allowedChatIds: ReadonlySet<string>;
+    private readonly hasChatAllowlist: boolean;
     private readonly allowedUserIds: ReadonlySet<string>;
     private readonly allowedOpenIds: ReadonlySet<string>;
     private readonly hasSenderAllowlist: boolean;
@@ -277,6 +280,10 @@ export class FeishuPermissionCoordinator {
         }
         this.approvalTimeoutMs = timeoutMs;
         this.fallbackDecision = config.fallbackDecision ?? 'reject_once';
+        this.allowedChatIds = new Set(
+            (config.allowedChatIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        );
+        this.hasChatAllowlist = this.allowedChatIds.size > 0;
         this.allowedUserIds = new Set(
             (config.allowedUserIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
         );
@@ -441,6 +448,15 @@ export class FeishuPermissionCoordinator {
             return undefined;
         }
 
+        if (event.senderRole === 'collaborator') {
+            return {
+                toast: {
+                    type: 'warning',
+                    content: '仅群项目管理员可执行此审批操作',
+                },
+            };
+        }
+
         if (!this.isAuthorizedOperator(event)) {
             return {
                 toast: {
@@ -540,7 +556,7 @@ export class FeishuPermissionCoordinator {
                 ...(rootId !== undefined && { rootId }),
                 ...(sent.threadId !== undefined && { threadId: sent.threadId }),
                 chatId: boundChatId,
-                chatType: 'p2p',
+                chatType: 'group',
                 bugId: turnContext.bugId,
             });
         } catch (bindErr) {
@@ -569,6 +585,15 @@ export class FeishuPermissionCoordinator {
     }
 
     private isAuthorizedOperator(event: CardActionEvent): boolean {
+        if (event.senderRole === 'collaborator') {
+            return false;
+        }
+        if (this.hasChatAllowlist) {
+            const chatId = event.chatId?.trim();
+            if (!chatId || !this.allowedChatIds.has(chatId)) {
+                return false;
+            }
+        }
         if (!this.hasSenderAllowlist) {
             return true;
         }

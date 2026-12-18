@@ -28,18 +28,20 @@ import {
     buildFormatErrorCard,
     buildHelpCard,
 } from './cardFormatter';
-import { parseFeishuCommand } from './commandParser';
-import { type FeishuBugListFilter, type FeishuRouterConfig } from './types';
+import { parseGroupCommand } from './commandParser';
+import { type FeishuBugListFilter, type FeishuRouterConfig, type ParsedFeishuCommand } from './types';
 
 const log = logger.tag('FeishuRouter');
 
 /**
- * Routes personal-assistant Feishu `p2p` commands, quote-reply follow-ups, and card actions to
+ * Routes Feishu group `@bot` commands, quote-reply follow-ups, and card actions to
  * {@link SessionManager}, delegating status queries to {@link FeishuStatusService} and card
  * rendering to {@link FeishuBugCardBuilder}.
  */
 export class FeishuRouter {
     private readonly maxCardMarkdownLength: number;
+    private readonly allowedChatIds: ReadonlySet<string>;
+    private readonly hasChatAllowlist: boolean;
     private readonly allowedUserIds: ReadonlySet<string>;
     private readonly allowedOpenIds: ReadonlySet<string>;
     private readonly hasSenderAllowlist: boolean;
@@ -55,6 +57,10 @@ export class FeishuRouter {
     constructor(private readonly config: FeishuRouterConfig) {
         this.maxCardMarkdownLength =
             config.maxCardMarkdownLength ?? DEFAULT_MAX_CARD_MARKDOWN_LENGTH;
+        this.allowedChatIds = new Set(
+            (config.allowedChatIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        );
+        this.hasChatAllowlist = this.allowedChatIds.size > 0;
         this.allowedUserIds = new Set(
             (config.allowedUserIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
         );
@@ -122,23 +128,34 @@ export class FeishuRouter {
      * Processes a single inbound Feishu {@link MessageEvent}.
      */
     async handleMessage(event: MessageEvent): Promise<void> {
-        if (event.chatType !== 'p2p') {
-            log.debug(`Ignoring non-p2p Feishu message ${event.messageId} (chatType=${event.chatType})`);
+        if (event.chatType !== 'group') {
+            log.debug(`Ignoring non-group Feishu message ${event.messageId} (chatType=${event.chatType})`);
             return;
         }
-        if (!this.isAuthorizedSender(event.sender)) {
+        if (this.hasChatAllowlist && !this.allowedChatIds.has(event.chatId)) {
             log.warn(
-                `Rejected unauthorized Feishu p2p message ${event.messageId} (userId=${event.sender?.userId ?? 'none'}, openId=${event.sender?.openId ?? 'none'})`,
+                `Rejected unauthorized Feishu group chat ${event.chatId} for message ${event.messageId}`,
             );
             return;
         }
-        this.rememberP2pSenderTarget(event);
-        const parsed = this.parseIncomingCommand(event);
 
+        const parsed = this.parseIncomingCommand(event);
         if (parsed.kind === 'ignored') {
-            log.debug(`Ignoring non-p2p Feishu message ${event.messageId} (chatType=${event.chatType})`);
+            log.debug(
+                `Ignoring unaddressed group Feishu message ${event.messageId} (reason=${parsed.reason})`,
+            );
             return;
         }
+
+        if (!this.isAuthorizedSender(event.sender)) {
+            log.warn(
+                `Rejected unauthorized Feishu group message ${event.messageId} (userId=${event.sender?.userId ?? 'none'}, openId=${event.sender?.openId ?? 'none'})`,
+            );
+            return;
+        }
+
+        const senderRole = event.senderRole;
+        const isCollaborator = senderRole === 'collaborator';
 
         if (parsed.kind === 'invalid') {
             const bugUrl =
@@ -147,6 +164,7 @@ export class FeishuRouter {
                 () => this.config.notification.createCard(),
                 parsed,
                 bugUrl,
+                { role: senderRole },
             );
             await this.config.notification.replyCard(event.messageId, card);
             return;
@@ -156,8 +174,30 @@ export class FeishuRouter {
             case 'help':
                 await this.config.notification.replyCard(
                     event.messageId,
-                    buildHelpCard(() => this.config.notification.createCard()),
+                    buildHelpCard(() => this.config.notification.createCard(), {
+                        role: senderRole,
+                    }),
                 );
+                return;
+            case 'chat_id': {
+                const card = this.config.notification
+                    .createCard()
+                    .setTitle('当前群聊 Chat ID', 'blue')
+                    .addMarkdown(`Chat ID：${event.chatId}`);
+                await this.config.notification.replyCard(event.messageId, card);
+                return;
+            }
+            case 'claim':
+                log.debug(`Ignoring gateway control-plane claim command in router for chat ${event.chatId}`);
+                return;
+            case 'member':
+                if (isCollaborator) {
+                    await this.replyRoleDeniedCard(event, 'member');
+                } else {
+                    log.debug(
+                        `Ignoring gateway control-plane member command in router for chat ${event.chatId}`,
+                    );
+                }
                 return;
             case 'list':
                 this.handleListCommand(event, parsed.filter);
@@ -166,12 +206,24 @@ export class FeishuRouter {
                 this.handleBugStatusCommand(event, parsed.bugId);
                 return;
             case 'analysis':
+                if (isCollaborator) {
+                    await this.replyRoleDeniedCard(event, 'analysis', parsed.bugId);
+                    return;
+                }
                 await this.handleAnalysisCommand(event, parsed.bugId);
                 return;
             case 'force':
+                if (isCollaborator) {
+                    await this.replyRoleDeniedCard(event, 'force', parsed.bugId);
+                    return;
+                }
                 await this.handleForceCommand(event, parsed.bugId);
                 return;
             case 'close':
+                if (isCollaborator) {
+                    await this.replyRoleDeniedCard(event, 'close', parsed.bugId);
+                    return;
+                }
                 this.handleCloseCommand(event, parsed.bugId);
                 return;
             case 'prompt':
@@ -199,11 +251,24 @@ export class FeishuRouter {
             };
         }
         if (kind === CONTINUE_ANALYSIS_ACTION_KIND) {
-            if (!this.isAuthorizedSender(event)) {
+            if (
+                (this.hasChatAllowlist &&
+                    event.chatId !== undefined &&
+                    !this.allowedChatIds.has(event.chatId)) ||
+                !this.isAuthorizedSender(event)
+            ) {
                 return {
                     toast: {
                         type: 'warning',
                         content: '无权限执行此操作',
+                    },
+                };
+            }
+            if (event.senderRole === 'collaborator') {
+                return {
+                    toast: {
+                        type: 'warning',
+                        content: '仅群项目管理员可执行继续分析或继续回答操作',
                     },
                 };
             }
@@ -251,11 +316,25 @@ export class FeishuRouter {
         );
     }
 
-    private parseIncomingCommand(event: MessageEvent) {
-        const initial = parseFeishuCommand(event);
+    private resolveBotOpenId(): string | undefined {
+        const live = this.config.getBotOpenId?.()?.trim();
+        if (live && live.length > 0) {
+            return live;
+        }
+        const configured = this.config.botOpenId?.trim();
+        return configured && configured.length > 0 ? configured : undefined;
+    }
+
+    private parseIncomingCommand(event: MessageEvent): ParsedFeishuCommand {
+        const botOpenId = this.resolveBotOpenId() ?? event.botOpenId;
+        const initial = parseGroupCommand(event, { botOpenId });
+        const canFallbackToReply =
+            (initial.kind === 'ignored' && initial.reason === 'not_addressed') ||
+            (initial.kind === 'invalid' &&
+                (initial.reason === 'unknown_command' || initial.reason === 'slash_command_disallowed'));
+
         if (
-            initial.kind === 'invalid' &&
-            initial.reason === 'missing_bug_id' &&
+            canFallbackToReply &&
             (event.parentId !== undefined ||
                 event.rootId !== undefined ||
                 event.threadId !== undefined)
@@ -264,7 +343,7 @@ export class FeishuRouter {
                 if (candidateId !== undefined) {
                     const pendingBugId = this.pendingMessageBugIds.get(candidateId);
                     if (pendingBugId !== undefined) {
-                        return parseFeishuCommand(event, { boundBugId: pendingBugId });
+                        return parseGroupCommand(event, { boundBugId: pendingBugId, botOpenId });
                     }
                 }
             }
@@ -275,11 +354,29 @@ export class FeishuRouter {
                     ...(event.threadId !== undefined && { threadId: event.threadId }),
                 });
                 if (binding) {
-                    return parseFeishuCommand(event, { boundBugId: binding.bugId });
+                    return parseGroupCommand(event, { boundBugId: binding.bugId, botOpenId });
                 }
             }
         }
         return initial;
+    }
+
+    private async replyRoleDeniedCard(
+        event: MessageEvent,
+        action: string,
+        bugId?: BugId,
+    ): Promise<void> {
+        const bugHint =
+            bugId !== undefined
+                ? `可发送 @机器人 ${bugId} status 查看进度，或在已有会话中直接发送追问问题。`
+                : '可发送 @机器人 status、@机器人 list 或针对已有 Bug 卡片追问与查询状态。';
+        const card = this.config.notification
+            .createCard()
+            .setTitle('权限不足（仅群项目管理员可执行）', 'orange')
+            .addMarkdown(
+                `当前你的群内角色为协作者，不能执行 ${action} 操作。\n${bugHint}`,
+            );
+        await this.sendCardWithFallback(event.messageId, event.chatId, undefined, card);
     }
 
     private handleListCommand(event: MessageEvent, filter?: FeishuBugListFilter): void {
@@ -349,7 +446,7 @@ export class FeishuRouter {
                 event.messageId,
                 this.bugCardBuilder.buildClosedCardOptions(
                     session,
-                    `该 Bug 会话已关闭，默认不重新开启分析。如需强行重新分析，请发送 /${bugId} force。`,
+                    `该 Bug 会话已关闭，默认不重新开启分析。如需强行重新分析，请发送 @机器人 ${bugId} force。`,
                 ),
                 this.outboundBindingContext(event),
             );
@@ -416,7 +513,7 @@ export class FeishuRouter {
                         bugTitle: latestSession?.title ?? session?.title,
                         headerTags: [{ text: '失败', color: 'red' }],
                         markdown: `分析失败：${message}`,
-                        footerNote: `可发送 /${bugId} analysis 重试，或 /${bugId} force 强制重新分析`,
+                        footerNote: `可发送 @机器人 ${bugId} analysis 重试，或 @机器人 ${bugId} force 强制重新分析`,
                     },
                     latestSession ? outboundCtx : undefined,
                 );
@@ -443,7 +540,7 @@ export class FeishuRouter {
                     color: 'grey',
                     bugTitle: detail.title,
                     headerTags: [{ text: '已跳过', color: 'neutral' }],
-                    markdown: `该 Bug 在禅道中已处于 ${detail.status} 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 /${bugId} force。`,
+                    markdown: `该 Bug 在禅道中已处于 ${detail.status} 状态，无需进入分析步骤（未写入本地会话数据库）。如需强制分析，可发送 @机器人 ${bugId} force。`,
                 });
                 await this.patchProgressCard(progressSent.messageId, {
                     bugId,
@@ -500,7 +597,7 @@ export class FeishuRouter {
                     color: 'red',
                     bugTitle: session?.title,
                     headerTags: [{ text: '分析中', color: 'blue' }],
-                    markdown: `Bug #${bugId} 当前正在初始分析中，禁止执行 force 强制开启。请等待分析完成，或发送 /${bugId} close 强行中断。`,
+                    markdown: `Bug #${bugId} 当前正在初始分析中，禁止执行 force 强制开启。请等待分析完成，或发送 @机器人 ${bugId} close 强行中断。`,
                 },
                 session ? this.outboundBindingContext(event) : undefined,
             );
@@ -517,7 +614,7 @@ export class FeishuRouter {
                     bugTitle: session.title,
                     headerTags: [{ text: '已锁定', color: 'orange' }],
                     bugLogDir: session.bugLogDir,
-                    markdown: `已处于强制锁定状态，不会随禅道变更自动关闭；可直接发送 /${bugId} 你的问题 继续追问，或发送 /${bugId} close 关闭。`,
+                    markdown: `已处于强制锁定状态，不会随禅道变更自动关闭；可直接发送 @机器人 ${bugId} 你的问题 继续追问，或发送 @机器人 ${bugId} close 关闭。`,
                 },
                 this.outboundBindingContext(event),
             );
@@ -543,7 +640,7 @@ export class FeishuRouter {
                                 bugTitle: outcome.session.title,
                                 headerTags: [{ text: '已锁定', color: 'orange' }],
                                 bugLogDir: outcome.session.bugLogDir,
-                                markdown: `已将 Bug #${bugId} 原地锁定（保留现有工作区与上下文），后续不会因禅道状态变化自动关闭，需发送 /${bugId} close 才会关闭。`,
+                                markdown: `已将 Bug #${bugId} 原地锁定（保留现有工作区与上下文），后续不会因禅道状态变化自动关闭，需发送 @机器人 ${bugId} close 才会关闭。`,
                             },
                             outboundCtx,
                         );
@@ -669,7 +766,7 @@ export class FeishuRouter {
                         bugTitle: outcome.session.title,
                         headerTags: [{ text: '已锁定', color: 'orange' }],
                         bugLogDir: outcome.session.bugLogDir,
-                        markdown: `已将 Bug #${bugId} 锁定，后续需发送 /${bugId} close 才会关闭。`,
+                        markdown: `已将 Bug #${bugId} 锁定，后续需发送 @机器人 ${bugId} close 才会关闭。`,
                     },
                     outboundCtx,
                 );
@@ -729,7 +826,7 @@ export class FeishuRouter {
                             event.messageId,
                             this.bugCardBuilder.buildClosedCardOptions(
                                 result.session,
-                                `Bug #${bugId} 已处于 force_closed 状态，后台 Poller 不会自动拉起。如需重开请发送 /${bugId} force。`,
+                                `Bug #${bugId} 已处于 force_closed 状态，后台 Poller 不会自动拉起。如需重开请发送 @机器人 ${bugId} force。`,
                             ),
                             this.outboundBindingContext(event),
                         );
@@ -797,7 +894,7 @@ export class FeishuRouter {
             await this.replyWithBugCard(event.messageId, {
                 bugId,
                 color: 'orange',
-                markdown: `Bug #${bugId} 尚未开始分析，请先发送 /${bugId} analysis（或 /${bugId} force）。`,
+                markdown: `Bug #${bugId} 尚未开始分析，请先发送 @机器人 ${bugId} analysis（或 @机器人 ${bugId} force）。`,
             });
             return;
         }
@@ -808,7 +905,7 @@ export class FeishuRouter {
                 event.messageId,
                 this.bugCardBuilder.buildClosedCardOptions(
                     session,
-                    `Bug #${bugId} 会话已关闭（当前状态：${session.status}），无法继续对话。如需重新分析请发送 /${bugId} force。`,
+                    `Bug #${bugId} 会话已关闭（当前状态：${session.status}），无法继续对话。如需重新分析请发送 @机器人 ${bugId} force。`,
                 ),
                 this.outboundBindingContext(event),
             );
@@ -825,7 +922,7 @@ export class FeishuRouter {
                     bugTitle: session.title,
                     headerTags: [{ text: '失败', color: 'red' }],
                     markdown: `上次分析失败${session.errorMessage ? `（${session.errorMessage}）` : ''}，无法继续追问。`,
-                    footerNote: `请先发送 /${bugId} analysis 重试，或 /${bugId} force 强制重新分析`,
+                    footerNote: `请先发送 @机器人 ${bugId} analysis 重试，或 @机器人 ${bugId} force 强制重新分析`,
                 },
                 this.outboundBindingContext(event),
             );
@@ -934,7 +1031,7 @@ export class FeishuRouter {
         const syntheticEvent: MessageEvent = {
             messageId: event.messageId ?? `card_continue_${bugId}`,
             chatId: event.chatId ?? this.resolveBindingChatId(bugId) ?? '',
-            chatType: 'p2p',
+            chatType: 'group',
             messageType: 'text',
             content: '',
             raw: event.raw,
@@ -1115,7 +1212,7 @@ export class FeishuRouter {
         const target = this.resolveProactiveTarget(bugId);
         if (!target) {
             log.warn(
-                `No Feishu destination available for proactive poller card on bug ${bugId}; configure feishu.defaultUserId (or send a direct message to the bot)`,
+                `No Feishu destination available for proactive poller card on bug ${bugId}; configure feishu.defaultChatId`,
             );
             return;
         }
@@ -1142,47 +1239,15 @@ export class FeishuRouter {
         return false;
     }
 
-    private rememberP2pSenderTarget(event: MessageEvent): void {
-        if (!this.config.store.saveDefaultFeishuTarget) {
-            return;
-        }
-        if (resolveDefaultReceiverTarget(this.config) !== undefined) {
-            return;
-        }
-        const userId = event.sender?.userId?.trim();
-        const openId = event.sender?.openId?.trim();
-        const chatId = event.chatId.trim();
-        const target: ReceiverTarget | undefined = userId
-            ? { type: 'user_id', id: userId }
-            : openId
-              ? { type: 'open_id', id: openId }
-              : chatId
-                ? { type: 'chat_id', id: chatId }
-                : undefined;
-        if (!target) {
-            return;
-        }
-        const existing = this.config.store.getDefaultFeishuTarget?.();
-        if (existing && existing.type === target.type && existing.id === target.id) {
-            return;
-        }
-        try {
-            this.config.store.saveDefaultFeishuTarget(target);
-            log.info(
-                `Feishu p2p sender detected (chatId=${chatId}, userId=${userId || 'none'}, openId=${openId || 'none'}); default target=${target.type}:${target.id}`,
-            );
-        } catch (err) {
-            log.debug(`Failed saving default Feishu p2p target: ${String(err)}`);
-        }
-    }
-
     private outboundBindingContext(event: MessageEvent): {
         chatId: string;
+        chatType: MessageEvent['chatType'];
         rootId: string;
         threadId?: string | undefined;
     } {
         return {
             chatId: event.chatId,
+            chatType: event.chatType,
             rootId: event.rootId ?? event.messageId,
             ...(event.threadId !== undefined && { threadId: event.threadId }),
         };
@@ -1193,6 +1258,7 @@ export class FeishuRouter {
         sent: SendMessageResult | undefined,
         context?: {
             chatId?: string | undefined;
+            chatType?: MessageEvent['chatType'] | undefined;
             rootId?: string | undefined;
             threadId?: string | undefined;
         },
@@ -1212,7 +1278,7 @@ export class FeishuRouter {
                 ...(rootId !== undefined && { rootId }),
                 ...(threadId !== undefined && { threadId }),
                 chatId: boundChatId,
-                chatType: 'p2p',
+                chatType: context?.chatType ?? 'group',
                 bugId,
             });
         } catch (err) {

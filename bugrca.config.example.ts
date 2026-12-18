@@ -2,8 +2,8 @@ import { createReadOnlyExecutePermissionHandler } from './src/agent';
 import { defineConfig } from './src/config';
 
 /**
- * Copy this template to `bugrca.config.ts` (gitignored) and fill in your local credentials
- * and workspace paths before running `npm start` or `npm run dev`.
+ * Copy this template to `bugrca.config.ts` (gitignored) and fill in your local credentials,
+ * gateway account/group `defaultChatId`, and workspace paths before running `npm start` or `npm run dev`.
  */
 export default defineConfig({
     zentao: {
@@ -12,15 +12,15 @@ export default defineConfig({
         password: 'your-zentao-password',
     },
     feishu: {
-        appId: 'cli_your_feishu_app_id',
-        appSecret: 'your_feishu_app_secret',
-        // defaultUserId: 'your_feishu_user_id',
-        // defaultOpenId: 'ou_optional_open_id',
-        // defaultChatId: 'oc_optional_default_chat_id',
-        // allowedUserIds: ['your_feishu_user_id'],
-        // allowedOpenIds: ['ou_optional_open_id'],
+        gatewayUrl: 'ws://127.0.0.1:23400/ws',
+        email: 'hidka@hidka.com',
+        password: 'lU3CN-A0t9Z9',
+        defaultChatId: 'oc_5fdf24cfec0916e6ead6b9cd46719559',
+        // allowedChatIds: ['oc_your_claimed_group_chat_id'],
         // maxCardMarkdownLength: 4000,
         permissionApproval: { enabled: true, timeoutMs: 180_000 },
+        // allowedUserIds: ['your_feishu_user_id'],
+        // allowedOpenIds: ['ou_optional_open_id'],
     },
     session: {
         repoPath: '/path/to/your/main-git-repo',

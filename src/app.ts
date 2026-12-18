@@ -3,7 +3,7 @@ import {
     isDefaultReadOnlyExecuteHandler,
 } from './agent';
 import { type ResolvedBugRcaConfig } from './config';
-import { NotificationClient, resolveDefaultReceiverTarget } from './notification';
+import { GatewayNotificationClient, resolveDefaultReceiverTarget } from './notification';
 import {
     BugSessionStore,
     FeishuPermissionCoordinator,
@@ -21,10 +21,15 @@ export type BugRcaAppZenTao = Pick<
 >;
 
 export type BugRcaAppNotification = Pick<
-    NotificationClient,
+    GatewayNotificationClient,
     'onMessage' | 'replyCard' | 'createCard' | 'start' | 'stop'
 > &
-    Partial<Pick<NotificationClient, 'sendCard' | 'patchCard' | 'onCardAction'>>;
+    Partial<
+        Pick<
+            GatewayNotificationClient,
+            'sendCard' | 'patchCard' | 'onCardAction' | 'getBotOpenId'
+        >
+    >;
 
 export interface BugRcaAppDeps {
     createZenTaoClient?: ((baseUrl: string) => BugRcaAppZenTao) | undefined;
@@ -45,10 +50,17 @@ export interface BugRcaApp {
     stop(): Promise<void>;
 }
 
+function resolveClaimedChatIds(feishu: ResolvedBugRcaConfig['feishu']): string[] {
+    const ids = [feishu.defaultChatId, ...(feishu.allowedChatIds ?? [])]
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0);
+    return [...new Set(ids)];
+}
+
 /**
  * Assembles the BugRCA runtime graph (`BugSessionStore`, `ZenTaoClient`, `SessionManager`,
- * `NotificationClient`, `FeishuRouter`, and optional background ZenTao poller) from a resolved
- * configuration object.
+ * `GatewayNotificationClient`, `FeishuRouter`, and optional background ZenTao poller) from a
+ * resolved gateway-mode configuration object.
  */
 export function createBugRcaApp(
     config: ResolvedBugRcaConfig,
@@ -64,9 +76,32 @@ export function createBugRcaApp(
               }),
           });
 
+    const claimedChatIds = resolveClaimedChatIds(config.feishu);
+
     const notification = deps.createNotificationClient
         ? deps.createNotificationClient(config.feishu)
-        : new NotificationClient(config.feishu);
+        : new GatewayNotificationClient({
+              gatewayUrl: config.feishu.gatewayUrl,
+              email: config.feishu.email,
+              password: config.feishu.password,
+              claimedChatIds,
+              defaultChatId: config.feishu.defaultChatId,
+              ...(config.feishu.botOpenId !== undefined && {
+                  botOpenId: config.feishu.botOpenId,
+              }),
+              ...(config.feishu.reconnectDelayMs !== undefined && {
+                  reconnectDelayMs: config.feishu.reconnectDelayMs,
+              }),
+              ...(config.feishu.maxReconnectDelayMs !== undefined && {
+                  maxReconnectDelayMs: config.feishu.maxReconnectDelayMs,
+              }),
+              ...(config.feishu.heartbeatIntervalMs !== undefined && {
+                  heartbeatIntervalMs: config.feishu.heartbeatIntervalMs,
+              }),
+              ...(config.feishu.heartbeatTimeoutMs !== undefined && {
+                  heartbeatTimeoutMs: config.feishu.heartbeatTimeoutMs,
+              }),
+          });
 
     const approvalEnabled = config.feishu.permissionApproval?.enabled !== false;
     const approvalTimeoutMs = config.feishu.permissionApproval?.timeoutMs;
@@ -93,15 +128,8 @@ export function createBugRcaApp(
               },
               store,
               zentaoBaseUrl: config.zentao.baseUrl,
-              ...(config.feishu.defaultUserId !== undefined && {
-                  defaultUserId: config.feishu.defaultUserId,
-              }),
-              ...(config.feishu.defaultOpenId !== undefined && {
-                  defaultOpenId: config.feishu.defaultOpenId,
-              }),
-              ...(config.feishu.defaultChatId !== undefined && {
-                  defaultChatId: config.feishu.defaultChatId,
-              }),
+              defaultChatId: config.feishu.defaultChatId,
+              allowedChatIds: claimedChatIds,
               ...(config.feishu.allowedUserIds !== undefined && {
                   allowedUserIds: config.feishu.allowedUserIds,
               }),
@@ -153,14 +181,13 @@ export function createBugRcaApp(
         store,
         zentao,
         zentaoBaseUrl: config.zentao.baseUrl,
-        ...(config.feishu.defaultUserId !== undefined && {
-            defaultUserId: config.feishu.defaultUserId,
+        defaultChatId: config.feishu.defaultChatId,
+        allowedChatIds: claimedChatIds,
+        ...(config.feishu.botOpenId !== undefined && {
+            botOpenId: config.feishu.botOpenId,
         }),
-        ...(config.feishu.defaultOpenId !== undefined && {
-            defaultOpenId: config.feishu.defaultOpenId,
-        }),
-        ...(config.feishu.defaultChatId !== undefined && {
-            defaultChatId: config.feishu.defaultChatId,
+        ...(typeof notification.getBotOpenId === 'function' && {
+            getBotOpenId: notification.getBotOpenId.bind(notification),
         }),
         ...(config.feishu.allowedUserIds !== undefined && {
             allowedUserIds: config.feishu.allowedUserIds,
@@ -276,7 +303,7 @@ export function createBugRcaApp(
 
             permissionCoordinator?.start();
             router.start();
-            log.info('Starting Feishu WebSocket receiver');
+            log.info(`Connecting to BugRCA Feishu gateway at ${config.feishu.gatewayUrl}`);
             await notification.start();
 
             started = true;

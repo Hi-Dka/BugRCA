@@ -296,7 +296,7 @@ test('FeishuPermissionCoordinator handles timeout, abort, chat fallback, and mis
                           {
                               messageId: 'om_hist',
                               chatId: 'oc_from_binding',
-                              chatType: 'p2p',
+                              chatType: 'group',
                               bugId: toBugId(463845),
                               createdAt: '2026-12-17T00:00:00.000Z',
                           },
@@ -453,7 +453,12 @@ test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards
     // 1. Timeout fires BEFORE replyCard resolves -> still patches once messageId arrives, and binds card
     const lateNotification = new FakePermissionNotification();
     lateNotification.sendDelayMs = 45;
-    const boundInputs: Array<{ messageId: string; bugId: number; rootId?: string | undefined }> = [];
+    const boundInputs: Array<{
+        messageId: string;
+        bugId: number;
+        chatType: string;
+        rootId?: string | undefined;
+    }> = [];
 
     const lateCoordinator = new FeishuPermissionCoordinator({
         notification: lateNotification,
@@ -464,6 +469,7 @@ test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards
                 boundInputs.push({
                     messageId: input.messageId,
                     bugId: Number(input.bugId),
+                    chatType: input.chatType,
                     rootId: input.rootId,
                 });
                 return {
@@ -494,15 +500,17 @@ test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards
         assert.match(JSON.stringify(lateNotification.patchedCards[0]?.payload), /等待超时/);
         assert.equal(boundInputs.length, 1);
         assert.equal(boundInputs[0]?.messageId, lateNotification.sentCards[0]?.assignedMessageId);
+        assert.equal(boundInputs[0]?.chatType, 'group');
         assert.equal(boundInputs[0]?.rootId, 'om_trigger_late');
     } finally {
         lateCoordinator.stop();
     }
 
-    // 2. Allowlist blocks unauthorized operators from approving pending permission cards
+    // 2. Allowlist, allowedChatIds, and collaborator role checks block unauthorized/collaborator operators
     const authNotification = new FakePermissionNotification();
     const authCoordinator = new FeishuPermissionCoordinator({
         notification: authNotification,
+        allowedChatIds: ['oc_auth'],
         allowedUserIds: ['u_owner'],
         approvalTimeoutMs: 5000,
     });
@@ -521,6 +529,7 @@ test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards
         assert.ok(allowValue);
 
         const deniedResp = await authNotification.triggerAction({
+            chatId: 'oc_auth',
             userId: 'u_stranger',
             openId: 'ou_stranger',
             actionTag: 'button',
@@ -530,8 +539,35 @@ test('FeishuPermissionCoordinator binds reply cards, patches late-arriving cards
         assert.match(String((deniedResp?.['toast'] as { content?: string })?.content), /无权限/);
         assert.equal(authCoordinator.pendingCount, 1);
 
-        await authNotification.triggerAction({
+        const collabDeniedResp = await authNotification.triggerAction({
+            chatId: 'oc_auth',
             userId: 'u_owner',
+            senderRole: 'collaborator',
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.match(
+            String((collabDeniedResp?.['toast'] as { content?: string })?.content),
+            /仅群项目管理员/,
+        );
+        assert.equal(authCoordinator.pendingCount, 1);
+
+        const wrongChatDeniedResp = await authNotification.triggerAction({
+            chatId: 'oc_other_chat',
+            userId: 'u_owner',
+            senderRole: 'owner',
+            actionTag: 'button',
+            actionValue: allowValue,
+            raw: {},
+        });
+        assert.match(String((wrongChatDeniedResp?.['toast'] as { content?: string })?.content), /无权限/);
+        assert.equal(authCoordinator.pendingCount, 1);
+
+        await authNotification.triggerAction({
+            chatId: 'oc_auth',
+            userId: 'u_owner',
+            senderRole: 'owner',
             actionTag: 'button',
             actionValue: allowValue,
             raw: {},

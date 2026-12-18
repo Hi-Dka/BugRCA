@@ -8,8 +8,17 @@ import {
     type SendCardOptions,
     type ReplyOptions,
 } from '../types/MessagePayloadTypes';
-import { type MessageHandler, type CardActionHandler } from '../event/types';
-import { LarkManager } from './LarkManager';
+import {
+    type BotAddedHandler,
+    type CardActionHandler,
+    type MessageHandler,
+    type P2pChatEnteredHandler,
+} from '../event/types';
+import {
+    type FeishuBotInfo,
+    type FeishuEmailLookupEntry,
+    LarkManager,
+} from './LarkManager';
 import { MessageApi } from '../message/MessageApi';
 import { EventReceiver } from '../event/EventReceiver';
 import { CardBuilder } from '../message/CardBuilder';
@@ -82,6 +91,26 @@ export class NotificationClient {
 
     onCardAction(handler: CardActionHandler): () => void {
         return this.eventReceiver.onCardAction(handler);
+    }
+
+    onBotAdded(handler: BotAddedHandler): () => void {
+        return this.eventReceiver.onBotAdded(handler);
+    }
+
+    onP2pChatEntered(handler: P2pChatEnteredHandler): () => void {
+        return this.eventReceiver.onP2pChatEntered(handler);
+    }
+
+    async resolveBotInfo(options?: { forceRefresh?: boolean | undefined }): Promise<FeishuBotInfo> {
+        return this.larkManager.resolveBotInfo(options);
+    }
+
+    async leaveGroup(chatId: string): Promise<void> {
+        return this.larkManager.leaveGroup(chatId);
+    }
+
+    async lookupUserIdsByEmails(emails: readonly string[]): Promise<FeishuEmailLookupEntry[]> {
+        return this.larkManager.lookupUserIdsByEmails(emails);
     }
 
     async start(): Promise<void> {

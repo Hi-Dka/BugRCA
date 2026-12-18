@@ -36,6 +36,27 @@ function assertNonEmptyString(value: unknown, fieldPath: string, configPath?: st
     return value.trim();
 }
 
+function assertPasswordString(value: unknown, fieldPath: string, configPath?: string): string {
+    if (typeof value !== 'string' || value.length === 0 || value.trim().length === 0) {
+        throw new ConfigError(`${fieldPath} must be a non-empty string`, configPath);
+    }
+    return value;
+}
+
+function assertWebSocketUrl(value: unknown, fieldPath: string, configPath?: string): string {
+    const raw = assertNonEmptyString(value, fieldPath, configPath);
+    let parsed: URL;
+    try {
+        parsed = new URL(raw);
+    } catch (err) {
+        throw new ConfigError(`${fieldPath} must be a valid ws:// or wss:// URL`, configPath, err);
+    }
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+        throw new ConfigError(`${fieldPath} must use ws:// or wss:// protocol`, configPath);
+    }
+    return raw;
+}
+
 function assertOptionalNonEmptyString(
     value: unknown,
     fieldPath: string,
@@ -159,25 +180,52 @@ export function validateBugRcaConfig(
     if (!isRecord(rawFeishu)) {
         throw new ConfigError('config.feishu must be an object', configPath);
     }
-    const feishuAppId = assertNonEmptyString(rawFeishu['appId'], 'feishu.appId', configPath);
-    const feishuAppSecret = assertNonEmptyString(
-        rawFeishu['appSecret'],
-        'feishu.appSecret',
+    const gatewayUrl = assertWebSocketUrl(rawFeishu['gatewayUrl'], 'feishu.gatewayUrl', configPath);
+    const feishuEmail = assertNonEmptyString(rawFeishu['email'], 'feishu.email', configPath);
+    const feishuPassword = assertPasswordString(
+        rawFeishu['password'],
+        'feishu.password',
         configPath,
     );
-    const feishuDefaultUserId = assertOptionalNonEmptyString(
-        rawFeishu['defaultUserId'],
-        'feishu.defaultUserId',
-        configPath,
-    );
-    const feishuDefaultOpenId = assertOptionalNonEmptyString(
-        rawFeishu['defaultOpenId'],
-        'feishu.defaultOpenId',
-        configPath,
-    );
-    const feishuDefaultChatId = assertOptionalNonEmptyString(
+    const feishuDefaultChatId = assertNonEmptyString(
         rawFeishu['defaultChatId'],
         'feishu.defaultChatId',
+        configPath,
+    );
+    const allowedChatIds = assertOptionalNonEmptyStringArray(
+        rawFeishu['allowedChatIds'],
+        'feishu.allowedChatIds',
+        configPath,
+    );
+    if (allowedChatIds !== undefined && allowedChatIds.length === 0) {
+        throw new ConfigError(
+            'feishu.allowedChatIds must contain at least one chatId when provided',
+            configPath,
+        );
+    }
+    const botOpenId = assertOptionalNonEmptyString(
+        rawFeishu['botOpenId'],
+        'feishu.botOpenId',
+        configPath,
+    );
+    const reconnectDelayMs = assertOptionalPositiveNumber(
+        rawFeishu['reconnectDelayMs'],
+        'feishu.reconnectDelayMs',
+        configPath,
+    );
+    const maxReconnectDelayMs = assertOptionalPositiveNumber(
+        rawFeishu['maxReconnectDelayMs'],
+        'feishu.maxReconnectDelayMs',
+        configPath,
+    );
+    const heartbeatIntervalMs = assertOptionalPositiveNumber(
+        rawFeishu['heartbeatIntervalMs'],
+        'feishu.heartbeatIntervalMs',
+        configPath,
+    );
+    const heartbeatTimeoutMs = assertOptionalPositiveNumber(
+        rawFeishu['heartbeatTimeoutMs'],
+        'feishu.heartbeatTimeoutMs',
         configPath,
     );
     const maxCardMarkdownLength = assertOptionalPositiveNumber(
@@ -326,12 +374,16 @@ export function validateBugRcaConfig(
         ) ?? DEFAULT_POLLER_CONCURRENCY;
 
     const feishuConfig: ResolvedBugRcaConfig['feishu'] = {
-        ...(rawFeishu as unknown as BugRcaConfig['feishu']),
-        appId: feishuAppId,
-        appSecret: feishuAppSecret,
-        ...(feishuDefaultUserId !== undefined && { defaultUserId: feishuDefaultUserId }),
-        ...(feishuDefaultOpenId !== undefined && { defaultOpenId: feishuDefaultOpenId }),
-        ...(feishuDefaultChatId !== undefined && { defaultChatId: feishuDefaultChatId }),
+        gatewayUrl,
+        email: feishuEmail,
+        password: feishuPassword,
+        defaultChatId: feishuDefaultChatId,
+        ...(allowedChatIds !== undefined && { allowedChatIds }),
+        ...(botOpenId !== undefined && { botOpenId }),
+        ...(reconnectDelayMs !== undefined && { reconnectDelayMs }),
+        ...(maxReconnectDelayMs !== undefined && { maxReconnectDelayMs }),
+        ...(heartbeatIntervalMs !== undefined && { heartbeatIntervalMs }),
+        ...(heartbeatTimeoutMs !== undefined && { heartbeatTimeoutMs }),
         ...(maxCardMarkdownLength !== undefined && { maxCardMarkdownLength }),
         ...(allowedUserIds !== undefined && { allowedUserIds }),
         ...(allowedOpenIds !== undefined && { allowedOpenIds }),

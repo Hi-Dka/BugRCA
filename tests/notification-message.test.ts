@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import {
     CardBuilder,
     EventReceiver,
+    LarkManager,
     MessageApi,
     NotificationError,
     resolveDefaultReceiverTarget,
-    type LarkManager,
 } from '../src/notification';
-import { parseCardActionEvent, parseMessageEvent } from '../src/notification/event/parsers';
+import {
+    parseBotAddedEvent,
+    parseCardActionEvent,
+    parseMessageEvent,
+    parseP2pChatEnteredEvent,
+} from '../src/notification/event/parsers';
 
 test('MessageApi retries transient socket hang up with the same idempotency uuid', async () => {
     const seenUuids: Array<string | undefined> = [];
@@ -470,4 +475,213 @@ test('EventReceiver deduplicates redelivered im.message.receive_v1 events with b
     assert.equal(receivedCardActions.length, 2);
 
     await receiver.stop();
+});
+
+test('parseMessageEvent, parseBotAddedEvent, and parseP2pChatEnteredEvent extract mentions, tenant keys, and operators', () => {
+    const msg = parseMessageEvent({
+        tenant_key: 'tk_env',
+        message: {
+            message_id: 'om_group_1',
+            chat_id: 'oc_group_1',
+            chat_type: 'group',
+            message_type: 'text',
+            content: JSON.stringify({ text: '@_user_1 member add @_user_2' }),
+            mentions: [
+                {
+                    key: '@_user_1',
+                    name: 'BugRCA',
+                    id: { open_id: 'ou_bot' },
+                },
+                {
+                    key: '@_user_2',
+                    name: '张三',
+                    id: { open_id: 'ou_zs', user_id: 'u_zs', union_id: 'on_zs' },
+                    tenant_key: 'tk_partner',
+                },
+            ],
+        },
+        sender: {
+            sender_id: { open_id: 'ou_owner', user_id: 'u_owner' },
+            sender_type: 'user',
+            tenant_key: 'tk_owner',
+        },
+    });
+
+    assert.equal(msg.tenantKey, 'tk_owner');
+    assert.equal(msg.sender?.tenantKey, 'tk_owner');
+    assert.deepEqual(msg.mentions, [
+        { key: '@_user_1', name: 'BugRCA', openId: 'ou_bot' },
+        {
+            key: '@_user_2',
+            name: '张三',
+            openId: 'ou_zs',
+            userId: 'u_zs',
+            unionId: 'on_zs',
+            tenantKey: 'tk_partner',
+        },
+    ]);
+
+    const added = parseBotAddedEvent({
+        chat_id: 'oc_ext_1',
+        tenant_key: 'tk_bot',
+        operator_tenant_key: 'tk_ext',
+        external: true,
+        i18n_names: { zh_cn: '外部排查群' },
+        operator_id: { open_id: 'ou_ext_1', union_id: 'on_ext_1' },
+    });
+    assert.deepEqual(added, {
+        chatId: 'oc_ext_1',
+        chatName: '外部排查群',
+        external: true,
+        tenantKey: 'tk_bot',
+        operatorTenantKey: 'tk_ext',
+        operator: { openId: 'ou_ext_1', unionId: 'on_ext_1', tenantKey: 'tk_ext' },
+        raw: added.raw,
+    });
+
+    const entered = parseP2pChatEnteredEvent({
+        chat_id: 'oc_p2p_9',
+        tenant_key: 'tk_ext',
+        operator_id: { open_id: 'ou_ext_2', user_id: 'u_2' },
+        last_message_id: 'om_last_1',
+        last_message_create_time: '1700000001',
+    });
+    assert.equal(entered.chatId, 'oc_p2p_9');
+    assert.equal(entered.operator?.openId, 'ou_ext_2');
+    assert.equal(entered.operator?.userId, 'u_2');
+    assert.equal(entered.lastMessageId, 'om_last_1');
+});
+
+test('LarkManager resolves bot info with cache, leaves groups, and looks up openIds by email', async () => {
+    const manager = new LarkManager({ appId: 'cli_test_app', appSecret: 'sec_test' });
+    let infoCalls = 0;
+    let leftPayload: unknown;
+    let lookupPayload: unknown;
+
+    const fakeClient = {
+        request: async () => {
+            infoCalls += 1;
+            return { code: 0, bot: { open_id: 'ou_bot_self', app_name: 'BugRCA Bot' } };
+        },
+        im: {
+            v1: {
+                chatMembers: {
+                    delete: async (payload: unknown) => {
+                        leftPayload = payload;
+                        return { code: 0, data: {} };
+                    },
+                },
+            },
+        },
+        contact: {
+            v3: {
+                user: {
+                    batchGetId: async (payload: unknown) => {
+                        lookupPayload = payload;
+                        return {
+                            code: 0,
+                            data: {
+                                user_list: [
+                                    { email: 'alice@example.com', user_id: 'ou_alice' },
+                                    { email: 'missing@example.com' },
+                                ],
+                            },
+                        };
+                    },
+                },
+            },
+        },
+    };
+    (manager as unknown as { httpClient: unknown }).httpClient = fakeClient;
+
+    const info1 = await manager.resolveBotInfo();
+    const info2 = await manager.resolveBotInfo();
+    assert.equal(infoCalls, 1);
+    assert.deepEqual(info1, { openId: 'ou_bot_self', appName: 'BugRCA Bot' });
+    assert.deepEqual(info2, info1);
+
+    await manager.leaveGroup('oc_bad_group');
+    assert.deepEqual(leftPayload, {
+        path: { chat_id: 'oc_bad_group' },
+        params: { member_id_type: 'app_id' },
+        data: { id_list: ['cli_test_app'] },
+    });
+
+    const resolvedUsers = await manager.lookupUserIdsByEmails([
+        ' alice@example.com ',
+        'missing@example.com',
+    ]);
+    assert.deepEqual(lookupPayload, {
+        params: { user_id_type: 'open_id' },
+        data: { emails: ['alice@example.com', 'missing@example.com'] },
+    });
+    assert.deepEqual(resolvedUsers, [
+        { email: 'alice@example.com', openId: 'ou_alice' },
+        { email: 'missing@example.com' },
+    ]);
+});
+
+test('EventReceiver dispatches im.chat.member.bot.added_v1 and bot_p2p_chat_entered_v1 events', async () => {
+    let capturedDispatcher:
+        | { handles: Map<string, (data: unknown) => Promise<unknown>> }
+        | undefined;
+    const fakeManager = {
+        getWSClient: () => ({
+            start: async ({ eventDispatcher }: { eventDispatcher: typeof capturedDispatcher }) => {
+                capturedDispatcher = eventDispatcher;
+            },
+        }),
+        closeWSClient: async () => undefined,
+        getConnectionStatus: () => 'connected',
+    } as unknown as LarkManager;
+
+    const receiver = new EventReceiver(fakeManager);
+    const addedEvents: string[] = [];
+    const enteredEvents: string[] = [];
+    receiver.onBotAdded(async (event) => {
+        addedEvents.push(`${event.chatId}:${event.operator?.openId}`);
+    });
+    receiver.onP2pChatEntered(async (event) => {
+        enteredEvents.push(`${event.chatId}:${event.operator?.openId}`);
+    });
+
+    await receiver.start();
+    const onBotAdded = capturedDispatcher?.handles.get('im.chat.member.bot.added_v1');
+    const onEntered = capturedDispatcher?.handles.get('im.chat.access_event.bot_p2p_chat_entered_v1');
+    assert.ok(onBotAdded);
+    assert.ok(onEntered);
+
+    await onBotAdded({ chat_id: 'oc_g_1', operator_id: { open_id: 'ou_1' } });
+    await onEntered({ chat_id: 'oc_p_1', operator_id: { open_id: 'ou_2' } });
+
+    assert.deepEqual(addedEvents, ['oc_g_1:ou_1']);
+    assert.deepEqual(enteredEvents, ['oc_p_1:ou_2']);
+    await receiver.stop();
+});
+
+test('LarkManager maps "feishu" and "lark" string domains to SDK URLs for Client and WSClient', () => {
+    const feishuMgr = new LarkManager({
+        appId: 'cli_test_app',
+        appSecret: 'sec_test',
+        domain: 'feishu',
+    });
+    assert.equal(feishuMgr.getClient().domain, 'https://open.feishu.cn');
+    const feishuWsConfig = (
+        feishuMgr.getWSClient() as unknown as { wsConfig: { getClient: () => { domain: string } } }
+    ).wsConfig.getClient();
+    assert.equal(feishuWsConfig.domain, 'https://open.feishu.cn');
+
+    const larkMgr = new LarkManager({
+        appId: 'cli_test_app',
+        appSecret: 'sec_test',
+        domain: 'Lark',
+    });
+    assert.equal(larkMgr.getClient().domain, 'https://open.larksuite.com');
+
+    const customMgr = new LarkManager({
+        appId: 'cli_test_app',
+        appSecret: 'sec_test',
+        domain: ' https://open.internal.example/ ',
+    });
+    assert.equal(customMgr.getClient().domain, 'https://open.internal.example');
 });

@@ -233,7 +233,7 @@ export class FeishuStatusService {
                 fields: [{ label: '本地会话', value: '未创建' }],
                 detailLines: [
                     `未找到 Bug #${bugId} 的本地会话记录。`,
-                    `可发送 /${bugId} analysis 拉取禅道并开启分析，或 /${bugId} force 强制分析。`,
+                    `可发送 @机器人 ${bugId} analysis 拉取禅道并开启分析，或 @机器人 ${bugId} force 强制分析。`,
                 ],
             });
             return { card, hasSession: false };
@@ -255,7 +255,7 @@ export class FeishuStatusService {
         if (!session) {
             detailLines.push(
                 `当前仅在禅道中查到 Bug #${bugId}，本地尚未创建分析会话。`,
-                `可发送 /${bugId} analysis 开始分析（或 /${bugId} force 强制分析）。`,
+                `可发送 @机器人 ${bugId} analysis 开始分析（或 @机器人 ${bugId} force 强制分析）。`,
             );
         } else {
             if (session.branchName) {
@@ -288,10 +288,10 @@ export class FeishuStatusService {
 
         const footerNote =
             session?.status === 'active' || session?.status === 'force'
-                ? `可发送 /${bugId} 你的问题 追问，或 /${bugId} close 关闭会话`
+                ? `可发送 @机器人 ${bugId} 你的问题 追问，或 @机器人 ${bugId} close 关闭会话`
                 : session
-                  ? `可发送 /${bugId} analysis 重试，或 /${bugId} force 强制开启`
-                  : `可发送 /${bugId} analysis 开启分析，或 /status 查看全部状态`;
+                  ? `可发送 @机器人 ${bugId} analysis 重试，或 @机器人 ${bugId} force 强制开启`
+                  : `可发送 @机器人 ${bugId} analysis 开启分析，或 @机器人 status 查看全部状态`;
 
         const card = buildSingleBugStatusCard(this.config.createCard, {
             bugId,

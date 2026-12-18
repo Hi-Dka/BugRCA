@@ -13,7 +13,7 @@ import {
     splitReportForCollapsiblePanel,
 } from '../reportFormat';
 import { type BugSessionStatus, type SessionTriggerSource } from '../types/SessionTypes';
-import { type FeishuBugListFilter, type ParsedFeishuCommand } from './types';
+import { type FeishuBugListFilter, type GroupRole, type ParsedFeishuCommand } from './types';
 
 export {
     formatMarkdownForFeishuCardV2,
@@ -326,78 +326,96 @@ export function buildCardReportPresentation(text: string): CardReportPresentatio
 export interface HelpCardOptions {
     color?: CardColorTheme | undefined;
     notice?: string | undefined;
+    role?: GroupRole | undefined;
 }
 
 /**
- * Builds the unified Feishu Card JSON 2.0 `/help` card listing all supported global and bug-scoped commands.
+ * Builds the unified Feishu Card JSON 2.0 help card listing supported role-scoped group commands.
  */
 export function buildHelpCard(
     createCard: () => CardBuilder,
     options: HelpCardOptions = {},
 ): CardBuilder {
+    const isCollaborator = options.role === 'collaborator';
     const lines: string[] = [];
     if (options.notice && options.notice.trim().length > 0) {
         lines.push(stripPlainBackticks(options.notice.trim()), '');
     }
-    lines.push(
-        '### 全局查询与帮助',
-        '- /status 或 /list：实时合并禅道指派与本地会话状态',
-        '- /list active：筛选分析中 / 活跃 / 锁定中的 Bug',
-        '- /list failed：筛选上次分析失败的 Bug',
-        '- /list closed：筛选已关闭或强制关闭的历史记录',
-        '- /list all：查看全部合并列表',
-        '- /help：显示本帮助卡片',
-        '',
-        '### 单条 Bug 操作与追问',
-        '- /bugid status：查看单条 Bug 禅道最新状态与本地进度',
-        '- /bugid analysis：检查禅道状态并开始分析',
-        '- /bugid force：强制开启分析或锁定会话不被自动关闭',
-        '- /bugid close：强制中断任务并关闭会话',
-        '- /bugid 你的问题：在已有分析会话中继续向 Agent 追问',
-        '- 直接引用回复 Bug 卡片：无需重复输入 /bugid，可直接发送文字追问，或发送 /analysis、/force、/close',
-    );
+
+    if (isCollaborator) {
+        lines.push(
+            '### 群聊全局查询与帮助（协作者）',
+            '- @机器人 status 或 @机器人 list：实时合并禅道指派与本地会话状态',
+            '- @机器人 list active：筛选分析中 / 活跃 / 锁定中的 Bug',
+            '- @机器人 list failed：筛选上次分析失败的 Bug',
+            '- @机器人 list closed：筛选已关闭或强制关闭的历史记录',
+            '- @机器人 list all：查看全部合并列表',
+            '- @机器人 id：查看当前群 Chat ID',
+            '- @机器人 help：显示本帮助卡片',
+            '',
+            '### 单条 Bug 查询与追问（协作者）',
+            '- @机器人 bugid status：查看单条 Bug 禅道最新状态与本地进度',
+            '- @机器人 bugid 你的问题：对已分析的 Bug 继续追问',
+            '- 直接引用回复 Bug 卡片：直接发送文字追问（当前协作者角色不支持 analysis / force / close 或 member 管理）',
+        );
+    } else {
+        lines.push(
+            '### 群聊全局查询与群管',
+            '- @机器人 status 或 @机器人 list：实时合并禅道指派与本地会话状态',
+            '- @机器人 list active：筛选分析中 / 活跃 / 锁定中的 Bug',
+            '- @机器人 list failed：筛选上次分析失败的 Bug',
+            '- @机器人 list closed：筛选已关闭或强制关闭的历史记录',
+            '- @机器人 list all：查看全部合并列表',
+            '- @机器人 id：查看当前群 Chat ID',
+            '- @机器人 claim 口令：首次绑定或恢复当前群的本地 BugRCA 实例',
+            '- @机器人 member add @同事 / remove @同事 / list：管理本群协作者权限',
+            '- @机器人 help：显示本帮助卡片',
+            '',
+            '### 单条 Bug 操作与追问（无需 / 前缀）',
+            '- @机器人 bugid status：查看单条 Bug 禅道最新状态与本地进度',
+            '- @机器人 bugid analysis：检查禅道状态并开始分析',
+            '- @机器人 bugid force：强制开启分析或锁定会话不被自动关闭',
+            '- @机器人 bugid close：强制中断任务并关闭会话',
+            '- @机器人 bugid 你的问题：在已有分析会话中继续向 Agent 追问',
+            '- 直接引用回复 Bug 卡片：无需重复输入 bugid，可直接发送文字追问，或发送 analysis、force、close',
+        );
+    }
 
     return createCard()
-        .setTitle('BugRCA 指令说明', options.color ?? 'blue')
+        .setTitle(isCollaborator ? 'BugRCA 群聊指令说明（协作者）' : 'BugRCA 群聊指令说明', options.color ?? 'blue')
         .addMarkdown(lines.join('\n'));
 }
 
 /**
- * Builds guidance cards for unrecognized or malformed Feishu messages using the unified help layout.
+ * Builds guidance cards for unrecognized or malformed Feishu group messages using the unified help layout.
  */
 export function buildFormatErrorCard(
     createCard: () => CardBuilder,
     invalid: Extract<ParsedFeishuCommand, { kind: 'invalid' }>,
     bugUrl?: string,
+    options?: {
+        role?: GroupRole | undefined;
+    },
 ): CardBuilder {
-    if (invalid.reason === 'unknown_reply_command' && invalid.bugId !== undefined) {
-        return buildBugCard(createCard, {
-            bugId: invalid.bugId,
-            color: 'orange',
-            ...(bugUrl !== undefined && { bugUrl }),
-            markdown: [
-                '未识别的引用快捷指令。可直接发送纯文本继续追问，或使用以下指令：',
-                '- /analysis：检查状态并开始分析',
-                '- /force：强制开启或锁定会话',
-                '- /close：强制中断并关闭会话',
-                `- /${invalid.bugId} status：查看该 Bug 实时状态与目录信息`,
-            ].join('\n'),
-        });
-    }
-
+    const isCollaborator = options?.role === 'collaborator';
     if (invalid.reason === 'missing_action' && invalid.bugId !== undefined) {
+        const commands = isCollaborator
+            ? [
+                  `- @机器人 ${invalid.bugId} status：查看该 Bug 实时状态与目录信息`,
+                  `- @机器人 ${invalid.bugId} 你的问题：与 Agent 继续对话`,
+              ]
+            : [
+                  `- @机器人 ${invalid.bugId} status：查看该 Bug 实时状态与目录信息`,
+                  `- @机器人 ${invalid.bugId} analysis：检查状态并开始分析`,
+                  `- @机器人 ${invalid.bugId} force：强制开启或锁定会话`,
+                  `- @机器人 ${invalid.bugId} close：强制中断并关闭会话`,
+                  `- @机器人 ${invalid.bugId} 你的问题：与 Agent 继续对话`,
+              ];
         return buildBugCard(createCard, {
             bugId: invalid.bugId,
             color: 'orange',
             ...(bugUrl !== undefined && { bugUrl }),
-            markdown: [
-                '请在 Bug 编号后补充操作指令或对话内容：',
-                `- /${invalid.bugId} status：查看该 Bug 实时状态与目录信息`,
-                `- /${invalid.bugId} analysis：检查状态并开始分析`,
-                `- /${invalid.bugId} force：强制开启或锁定会话`,
-                `- /${invalid.bugId} close：强制中断并关闭会话`,
-                `- /${invalid.bugId} 你的问题：与 Agent 继续对话`,
-            ].join('\n'),
+            markdown: ['请在 Bug 编号后补充操作指令或对话内容：', ...commands].join('\n'),
         });
     }
 
@@ -405,6 +423,7 @@ export function buildFormatErrorCard(
         const badToken = invalid.invalidFilter ? stripPlainBackticks(invalid.invalidFilter) : '';
         return buildHelpCard(createCard, {
             color: 'orange',
+            role: options?.role,
             notice: badToken
                 ? `不支持的列表筛选参数：${badToken}`
                 : '不支持的列表筛选参数，请参考以下可用指令：',
@@ -414,18 +433,58 @@ export function buildFormatErrorCard(
     if (invalid.reason === 'non_text') {
         return buildHelpCard(createCard, {
             color: 'orange',
-            notice: '当前仅支持文本消息，请参考以下指令发送：',
+            role: options?.role,
+            notice: '当前仅支持文本消息，请参考以下群聊指令发送：',
         });
     }
 
     if (invalid.reason === 'invalid_bug_id') {
         return buildHelpCard(createCard, {
             color: 'orange',
-            notice: 'Bug 编号必须为正整数，请参考以下指令格式：',
+            role: options?.role,
+            notice: 'Bug 编号必须为正整数（例如 @机器人 59888 status），请参考以下指令格式：',
         });
     }
 
-    return buildHelpCard(createCard);
+    if (invalid.reason === 'slash_command_disallowed') {
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            role: options?.role,
+            notice: '群聊命令已取消 / 前缀，请直接 @机器人 后输入指令（例如 @机器人 status 或 @机器人 59888 analysis）：',
+        });
+    }
+
+    if (invalid.reason === 'missing_claim_token' || invalid.reason === 'invalid_claim_command') {
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            role: options?.role,
+            notice: 'claim 绑定指令格式：@机器人 claim 口令',
+        });
+    }
+
+    if (invalid.reason === 'invalid_member_command' || invalid.reason === 'missing_member_target') {
+        return buildHelpCard(createCard, {
+            color: 'orange',
+            role: options?.role,
+            notice: '成员管理指令格式：@机器人 member add @同事、@机器人 member remove @同事 或 @机器人 member list',
+        });
+    }
+
+    if (invalid.reason === 'unknown_command') {
+        return buildHelpCard(createCard, {
+            color: 'blue',
+            role: options?.role,
+            notice: '未匹配到明确指令，以下为当前群聊可用指令（无需 / 前缀）：',
+        });
+    }
+
+    return buildHelpCard(createCard, {
+        role: options?.role,
+        ...(invalid.reason === 'empty' && {
+            color: 'orange',
+            notice: '请输入具体的指令或追问内容：',
+        }),
+    });
 }
 
 export interface BugStatusCounts {
@@ -540,11 +599,11 @@ export function buildBugListCard(
         return createCard()
             .setTitle(title, color)
             .addMarkdown(stripPlainBackticks(emptyBody))
-            .addNote('可发送 /bugid status 查看单条详情，或发送 /help 查看全部指令');
+            .addNote('可发送 @机器人 bugid status 查看单条详情，或 @机器人 help 查看全部指令');
     }
 
     const headerText = `${headerLines.join('\n')}\n\n`;
-    const reserveSuffix = `\n\n已省略其余 ${totalEntries} 项，可发送 /list active、/list failed 或 /list closed 缩小范围。`;
+    const reserveSuffix = `\n\n已省略其余 ${totalEntries} 项，可发送 @机器人 list active、@机器人 list failed 或 @机器人 list closed 缩小范围。`;
     const bodyBudget = Math.max(headerText.length + 120, maxLen - reserveSuffix.length);
 
     const renderedParts: string[] = [headerText.trimEnd()];
@@ -584,7 +643,7 @@ export function buildBugListCard(
     if (truncated) {
         const omittedCount = Math.max(1, totalEntries - renderedCount);
         renderedParts.push(
-            `\n\n已省略其余 ${omittedCount} 项，可发送 /list active、/list failed 或 /list closed 缩小范围。`,
+            `\n\n已省略其余 ${omittedCount} 项，可发送 @机器人 list active、@机器人 list failed 或 @机器人 list closed 缩小范围。`,
         );
     }
 
@@ -592,7 +651,7 @@ export function buildBugListCard(
     return createCard()
         .setTitle(title, color)
         .addMarkdown(finalMarkdown)
-        .addNote('发送 /bugid status 查看详情 · /list all 查看全部 · /help 查看指令');
+        .addNote('发送 @机器人 bugid status 查看详情 · @机器人 list all 查看全部 · @机器人 help 查看指令');
 }
 
 export interface SingleBugStatusCardOptions {

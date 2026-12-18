@@ -2,8 +2,18 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { isRecord } from '../../utils';
 import { logger } from '../../utils/logger';
 import { type LarkManager } from '../client/LarkManager';
-import { parseCardActionEvent, parseMessageEvent } from './parsers';
-import { type CardActionHandler, type MessageHandler } from './types';
+import {
+    parseBotAddedEvent,
+    parseCardActionEvent,
+    parseMessageEvent,
+    parseP2pChatEnteredEvent,
+} from './parsers';
+import {
+    type BotAddedHandler,
+    type CardActionHandler,
+    type MessageHandler,
+    type P2pChatEnteredHandler,
+} from './types';
 
 const log = logger.tag('EventReceiver');
 
@@ -19,6 +29,8 @@ export interface EventReceiverOptions {
 export class EventReceiver {
     private readonly messageHandlers = new Set<MessageHandler>();
     private readonly cardActionHandlers = new Set<CardActionHandler>();
+    private readonly botAddedHandlers = new Set<BotAddedHandler>();
+    private readonly p2pChatEnteredHandlers = new Set<P2pChatEnteredHandler>();
     private readonly seenMessageIds = new Map<string, number>();
     private readonly dedupTtlMs: number;
     private readonly dedupMaxEntries: number;
@@ -46,6 +58,20 @@ export class EventReceiver {
         this.cardActionHandlers.add(handler);
         return () => {
             this.cardActionHandlers.delete(handler);
+        };
+    }
+
+    onBotAdded(handler: BotAddedHandler): () => void {
+        this.botAddedHandlers.add(handler);
+        return () => {
+            this.botAddedHandlers.delete(handler);
+        };
+    }
+
+    onP2pChatEntered(handler: P2pChatEnteredHandler): () => void {
+        this.p2pChatEnteredHandlers.add(handler);
+        return () => {
+            this.p2pChatEnteredHandlers.delete(handler);
         };
     }
 
@@ -113,6 +139,38 @@ export class EventReceiver {
                 } catch (err) {
                     log.error(`Failed to process card.action.trigger: ${String(err)}`);
                     return undefined;
+                }
+            },
+            'im.chat.member.bot.added_v1': async (data: unknown) => {
+                log.debug('Received im.chat.member.bot.added_v1 event');
+                try {
+                    const event = parseBotAddedEvent(data);
+                    for (const handler of this.botAddedHandlers) {
+                        try {
+                            await handler(event);
+                        } catch (handlerErr) {
+                            log.error(`Error in bot.added handler: ${String(handlerErr)}`);
+                        }
+                    }
+                } catch (err) {
+                    log.error(`Failed to process im.chat.member.bot.added_v1: ${String(err)}`);
+                }
+            },
+            'im.chat.access_event.bot_p2p_chat_entered_v1': async (data: unknown) => {
+                log.debug('Received im.chat.access_event.bot_p2p_chat_entered_v1 event');
+                try {
+                    const event = parseP2pChatEnteredEvent(data);
+                    for (const handler of this.p2pChatEnteredHandlers) {
+                        try {
+                            await handler(event);
+                        } catch (handlerErr) {
+                            log.error(`Error in bot_p2p_chat_entered handler: ${String(handlerErr)}`);
+                        }
+                    }
+                } catch (err) {
+                    log.error(
+                        `Failed to process im.chat.access_event.bot_p2p_chat_entered_v1: ${String(err)}`,
+                    );
                 }
             },
         });

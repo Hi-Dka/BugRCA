@@ -1,5 +1,4 @@
 import { type AgentConfig } from '../agent';
-import { type NotificationConfig } from '../notification';
 import { type SessionConfig } from '../session';
 import { type StorageConfig } from '../storage';
 
@@ -24,14 +23,30 @@ export interface FeishuPermissionApprovalConfig {
 }
 
 /**
- * Feishu bot transport and card rendering settings.
+ * Gateway-only Feishu proxy transport, routing, and card rendering settings for BugRCA clients.
  */
-export interface FeishuAppConfig extends NotificationConfig {
+export interface FeishuAppConfig {
+    /** WebSocket URL of the BugRCA Feishu proxy gateway (`ws://...` or `wss://...`). */
+    gatewayUrl: string;
+    /** Registered gateway account email. */
+    email: string;
+    /** Registered gateway account password. */
+    password: string;
+    /** Primary bound Feishu group `chat_id` (`oc_xxx`) for this BugRCA instance. */
+    defaultChatId: string;
+    /** Optional list of bound group `chat_id` values handled by this client (defaults to `[defaultChatId]`). */
+    allowedChatIds?: readonly string[] | undefined;
+    /** Optional bot `open_id` override (automatically populated by gateway `auth_ok`). */
+    botOpenId?: string | undefined;
+    reconnectDelayMs?: number | undefined;
+    maxReconnectDelayMs?: number | undefined;
+    heartbeatIntervalMs?: number | undefined;
+    heartbeatTimeoutMs?: number | undefined;
     maxCardMarkdownLength?: number | undefined;
     permissionApproval?: FeishuPermissionApprovalConfig | undefined;
-    /** Optional allowlist of Feishu `user_id` values permitted to invoke p2p commands and card actions. */
+    /** Optional allowlist of Feishu `user_id` values permitted to invoke commands and card actions. */
     allowedUserIds?: readonly string[] | undefined;
-    /** Optional allowlist of Feishu `open_id` values permitted to invoke p2p commands and card actions. */
+    /** Optional allowlist of Feishu `open_id` values permitted to invoke commands and card actions. */
     allowedOpenIds?: readonly string[] | undefined;
 }
 

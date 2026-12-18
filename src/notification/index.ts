@@ -1,5 +1,4 @@
-export * from './client/NotificationClient';
-export * from './client/LarkManager';
+export * from './client';
 export * from './message/CardBuilder';
 export * from './message/MessageApi';
 export * from './message/types';

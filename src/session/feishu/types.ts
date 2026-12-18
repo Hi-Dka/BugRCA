@@ -2,8 +2,10 @@ import {
     type CardActionHandler,
     type CardBuilder,
     type FeishuCardPayload,
+    type GroupRole,
     type MessageEvent,
     type MessageHandler,
+    type MessageMention,
     type ReceiverTarget,
     type ReplyOptions,
     type SendCardOptions,
@@ -95,33 +97,58 @@ export interface FeishuSessionManager {
 export type FeishuBugListFilter = 'active' | 'failed' | 'closed' | 'all';
 
 /**
- * Validation failure reason when parsing an inbound Feishu private message.
+ * Validation failure reason when parsing an inbound Feishu group message.
  */
 export type InvalidFeishuCommandReason =
     | 'non_text'
     | 'empty'
-    | 'missing_bug_id'
     | 'invalid_bug_id'
     | 'missing_action'
     | 'invalid_list_filter'
-    | 'unknown_reply_command';
+    | 'slash_command_disallowed'
+    | 'unknown_command'
+    | 'missing_claim_token'
+    | 'invalid_claim_command'
+    | 'invalid_member_command'
+    | 'missing_member_target';
+
+export type GroupMemberAction = 'add' | 'remove' | 'list';
+
+export type { GroupRole };
 
 /**
- * Discriminated union produced by `parseFeishuCommand`.
+ * Discriminated union produced by `parseGroupCommand`.
  */
 export type ParsedFeishuCommand =
     | {
           kind: 'ignored';
-          reason: 'non_p2p';
+          reason: 'non_group' | 'not_addressed';
       }
     | {
           kind: 'invalid';
           reason: InvalidFeishuCommandReason;
           bugId?: BugId;
           invalidFilter?: string;
+          rawText?: string;
       }
     | {
           kind: 'help';
+          rawText: string;
+      }
+    | {
+          kind: 'chat_id';
+          rawText: string;
+      }
+    | {
+          kind: 'claim';
+          token: string;
+          rawText: string;
+      }
+    | {
+          kind: 'member';
+          action: GroupMemberAction;
+          targetMentions: MessageMention[];
+          targetIdentifiers: string[];
           rawText: string;
       }
     | {
@@ -165,9 +192,10 @@ export interface FeishuRouterConfig {
     store: FeishuSessionStore;
     zentao?: FeishuZenTaoReader | undefined;
     zentaoBaseUrl?: string | undefined;
-    defaultUserId?: string | undefined;
-    defaultOpenId?: string | undefined;
     defaultChatId?: string | undefined;
+    allowedChatIds?: readonly string[] | undefined;
+    botOpenId?: string | undefined;
+    getBotOpenId?: (() => string | undefined) | undefined;
     allowedUserIds?: readonly string[] | undefined;
     allowedOpenIds?: readonly string[] | undefined;
     formatBugUrl?: ((bugId: BugId | number) => string) | undefined;

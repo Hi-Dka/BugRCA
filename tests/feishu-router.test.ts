@@ -41,16 +41,20 @@ import {
     buildZenTaoBugUrl,
     formatBugCardHeaderTitle,
     formatLocalTimestamp,
-    parseFeishuCommand,
+    hasBotMention,
+    parseGroupCommand,
+    stripBotMentions,
     truncateCardMarkdown,
     type FeishuNotificationAdapter,
 } from '../src/session/feishu';
 
+const TEST_BOT_OPEN_ID = 'ou_bot_test';
+
 function makeMessageEvent(overrides: Partial<MessageEvent> = {}): MessageEvent {
     const base: MessageEvent = {
         messageId: 'om_msg_1',
-        chatId: 'oc_p2p_1',
-        chatType: 'p2p',
+        chatId: 'oc_group_1',
+        chatType: 'group',
         messageType: 'text',
         content: JSON.stringify({ text: overrides.text ?? '' }),
         raw: {},
@@ -59,110 +63,217 @@ function makeMessageEvent(overrides: Partial<MessageEvent> = {}): MessageEvent {
     return base;
 }
 
-test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact command tokens', () => {
-    // Non-p2p group messages are ignored
-    const groupRes = parseFeishuCommand(
-        makeMessageEvent({ chatType: 'group', text: '/59888 analysis' }),
-    );
-    assert.deepEqual(groupRes, { kind: 'ignored', reason: 'non_p2p' });
+function makeBotMessage(overrides: Partial<MessageEvent> = {}): MessageEvent {
+    const cmdText = overrides.text ?? '';
+    const text = cmdText.length > 0 ? `@_user_1 ${cmdText}` : '@_user_1';
+    return makeMessageEvent({
+        botOpenId: TEST_BOT_OPEN_ID,
+        mentions: [{ key: '@_user_1', openId: TEST_BOT_OPEN_ID, name: 'BugRCA' }],
+        ...overrides,
+        text,
+        content: JSON.stringify({ text }),
+    });
+}
 
-    // Non-text and empty messages are rejected
+test('parseGroupCommand enforces group mention addressing, slash-free grammar, mention preservation, and reply routing', () => {
+    // 1. p2p messages are ignored by group router parser
+    const p2pRes = parseGroupCommand(
+        makeBotMessage({ chatType: 'p2p', text: '59888 analysis' }),
+    );
+    assert.deepEqual(p2pRes, { kind: 'ignored', reason: 'non_group' });
+
+    // 2. Unmentioned group chatter and colleague-only @mentions are ignored silently
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ messageType: 'image' })),
+        parseGroupCommand(makeMessageEvent({ text: '59888 analysis' }), { botOpenId: TEST_BOT_OPEN_ID }),
+        { kind: 'ignored', reason: 'not_addressed' },
+    );
+    assert.deepEqual(
+        parseGroupCommand(
+            makeMessageEvent({
+                text: '@_user_1 59888 analysis',
+                mentions: [{ key: '@_user_1', openId: 'ou_colleague', name: 'Alice' }],
+            }),
+            { botOpenId: TEST_BOT_OPEN_ID },
+        ),
+        { kind: 'ignored', reason: 'not_addressed' },
+    );
+    assert.deepEqual(
+        parseGroupCommand(
+            makeMessageEvent({
+                text: '@_user_1 help',
+                mentions: [{ key: '@_user_1', openId: 'ou_bot_like_name', name: 'BugRCA' }],
+            }),
+        ),
+        { kind: 'ignored', reason: 'not_addressed' },
+    );
+
+    // 3. stripBotMentions removes only bot placeholder and avoids @_user_1 vs @_user_10 prefix corruption
+    const strippedMixed = stripBotMentions(
+        makeMessageEvent({
+            text: '@_user_1 member add @_user_10 @_user_2',
+            mentions: [
+                { key: '@_user_1', openId: TEST_BOT_OPEN_ID, name: 'BugRCA' },
+                { key: '@_user_10', openId: 'ou_colleague_10', name: 'Bob' },
+                { key: '@_user_2', openId: 'ou_colleague_2', name: 'Carol' },
+            ],
+        }),
+        TEST_BOT_OPEN_ID,
+    );
+    assert.equal(strippedMixed.botMentioned, true);
+    assert.equal(strippedMixed.text, 'member add @_user_10 @_user_2');
+    assert.equal(strippedMixed.nonBotMentions.length, 2);
+    assert.equal(
+        hasBotMention(makeMessageEvent({ mentions: [{ key: '@_user_1', openId: TEST_BOT_OPEN_ID }] }), TEST_BOT_OPEN_ID),
+        true,
+    );
+
+    // 4. Non-text and empty @bot behavior
+    assert.deepEqual(
+        parseGroupCommand(makeBotMessage({ messageType: 'image', text: '' })),
         { kind: 'invalid', reason: 'non_text' },
     );
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '   ' })), {
-        kind: 'invalid',
-        reason: 'empty',
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '' })), {
+        kind: 'help',
+        rawText: '',
     });
 
-    // Missing or invalid bugId prefixes are rejected
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: 'analysis' })), {
+    // 5. Slash prefixes and unrecognized top-level @bot input yield help fallback reasons
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '/help' })), {
         kind: 'invalid',
-        reason: 'missing_bug_id',
+        reason: 'slash_command_disallowed',
+        rawText: '/help',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/analysis' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '/59888 analysis' })), {
         kind: 'invalid',
-        reason: 'missing_bug_id',
+        reason: 'slash_command_disallowed',
+        rawText: '/59888 analysis',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '59888 analysis' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'analysis' })), {
         kind: 'invalid',
-        reason: 'missing_bug_id',
+        reason: 'unknown_command',
+        rawText: 'analysis',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/59888abc' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '59888abc' })), {
         kind: 'invalid',
-        reason: 'missing_bug_id',
+        reason: 'unknown_command',
+        rawText: '59888abc',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/0 analysis' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '0 analysis' })), {
         kind: 'invalid',
         reason: 'invalid_bug_id',
+        rawText: '0 analysis',
     });
 
-    // Bare /<bugId> rejected with bugId context
-    const bare = parseFeishuCommand(makeMessageEvent({ text: '/59888   ' }));
+    // 6. Bare @bot <bugId> rejected with missing_action + bugId context
+    const bare = parseGroupCommand(makeBotMessage({ text: '59888   ' }));
     assert.equal(bare.kind, 'invalid');
     if (bare.kind !== 'invalid') throw new Error('expected invalid');
     assert.equal(bare.reason, 'missing_action');
     assert.equal(bare.bugId, 59888);
 
-    // Command aliases (case-insensitive exact match)
+    // 7. Slash-free bug action commands
     for (const alias of ['analysis', 'ANALYSE', 'Analyze']) {
-        const parsed = parseFeishuCommand(makeMessageEvent({ text: `/59888  ${alias} ` }));
+        const parsed = parseGroupCommand(makeBotMessage({ text: `59888  ${alias} ` }));
         assert.equal(parsed.kind, 'analysis');
         if (parsed.kind === 'analysis') {
             assert.equal(parsed.bugId, 59888);
         }
     }
-
-    assert.equal(parseFeishuCommand(makeMessageEvent({ text: '/59888 FORCE' })).kind, 'force');
-    assert.equal(parseFeishuCommand(makeMessageEvent({ text: '/59888 close' })).kind, 'close');
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/59888 STATUS ' })), {
+    assert.equal(parseGroupCommand(makeBotMessage({ text: '59888 FORCE' })).kind, 'force');
+    assert.equal(parseGroupCommand(makeBotMessage({ text: '59888 close' })).kind, 'close');
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: '59888 STATUS ' })), {
         kind: 'bug_status',
         bugId: toBugId(59888),
-        rawText: '/59888 STATUS',
+        rawText: '59888 STATUS',
     });
 
-    // Global /help, /status, and /list commands
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: ' /HELP ' })), {
+    // 8. Global help, status, list, id, claim, member
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: ' HELP ' })), {
         kind: 'help',
-        rawText: '/HELP',
+        rawText: 'HELP',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/status' })), {
-        kind: 'list',
-        rawText: '/status',
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: ' id ' })), {
+        kind: 'chat_id',
+        rawText: 'id',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/list' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'claim tok-2use' })), {
+        kind: 'claim',
+        token: 'tok-2use',
+        rawText: 'claim tok-2use',
+    });
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'claim' })), {
+        kind: 'invalid',
+        reason: 'missing_claim_token',
+        rawText: 'claim',
+    });
+    assert.deepEqual(
+        parseGroupCommand(
+            makeMessageEvent({
+                botOpenId: TEST_BOT_OPEN_ID,
+                mentions: [
+                    { key: '@_user_1', openId: TEST_BOT_OPEN_ID, name: 'BugRCA' },
+                    { key: '@_user_2', openId: 'ou_colleague_1', name: 'Alice' },
+                ],
+                text: '@_user_1 member add @_user_2',
+            }),
+        ),
+        {
+            kind: 'member',
+            action: 'add',
+            targetMentions: [{ key: '@_user_2', openId: 'ou_colleague_1', name: 'Alice' }],
+            targetIdentifiers: [],
+            rawText: 'member add @_user_2',
+        },
+    );
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'member list' })), {
+        kind: 'member',
+        action: 'list',
+        targetMentions: [],
+        targetIdentifiers: [],
+        rawText: 'member list',
+    });
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'member add' })), {
+        kind: 'invalid',
+        reason: 'missing_member_target',
+        rawText: 'member add',
+    });
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'status' })), {
         kind: 'list',
-        rawText: '/list',
+        rawText: 'status',
+    });
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'list' })), {
+        kind: 'list',
+        rawText: 'list',
     });
     for (const filter of ['active', 'FAILED', 'Closed', 'all'] as const) {
-        assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: `/list ${filter}` })), {
+        assert.deepEqual(parseGroupCommand(makeBotMessage({ text: `list ${filter}` })), {
             kind: 'list',
             filter: filter.toLowerCase() as 'active' | 'failed' | 'closed' | 'all',
-            rawText: `/list ${filter}`,
+            rawText: `list ${filter}`,
         });
     }
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/status active' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'status active' })), {
         kind: 'list',
         filter: 'active',
-        rawText: '/status active',
+        rawText: 'status active',
     });
-    assert.deepEqual(parseFeishuCommand(makeMessageEvent({ text: '/list unknown_filter' })), {
+    assert.deepEqual(parseGroupCommand(makeBotMessage({ text: 'list unknown_filter' })), {
         kind: 'invalid',
         reason: 'invalid_list_filter',
         invalidFilter: 'unknown_filter',
+        rawText: 'list unknown_filter',
     });
 
-    // Multi-word prompts starting with command words are routed as prompts, not commands
-    const multiWordStatusPrompt = parseFeishuCommand(
-        makeMessageEvent({ text: '/59888 status code is -1' }),
+    // 9. Multi-word prompts starting with command words route as prompts
+    const multiWordStatusPrompt = parseGroupCommand(
+        makeBotMessage({ text: '59888 status code is -1' }),
     );
     assert.equal(multiWordStatusPrompt.kind, 'prompt');
     if (multiWordStatusPrompt.kind === 'prompt') {
         assert.equal(multiWordStatusPrompt.prompt, 'status code is -1');
     }
-    const multiWord = parseFeishuCommand(
-        makeMessageEvent({ text: '/59888 close button fails to save\nLine 2' }),
+    const multiWord = parseGroupCommand(
+        makeBotMessage({ text: '59888 close button fails to save\nLine 2' }),
     );
     assert.equal(multiWord.kind, 'prompt');
     if (multiWord.kind === 'prompt') {
@@ -170,16 +281,34 @@ test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact c
         assert.equal(multiWord.prompt, 'close button fails to save\nLine 2');
     }
 
-    // Bound quote-reply context: non-slash text routes as prompt (even "status"/"close"),
-    // slash shortcuts (/analysis, /force, /close) execute actions, global & explicit /<id> keep priority,
-    // and unknown /foo yields unknown_reply_command
+    // 10. Bound quote-reply context (without and with @bot):
+    // Plain text (including `/var/log/...` or `status` or `500 error`) routes as prompt,
+    // bare `analysis`/`force`/`close` execute actions, and explicit `@bot <cmd>` keeps priority.
     const boundBugId = toBugId(59888);
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: 'status' }), { boundBugId }),
+        parseGroupCommand(makeMessageEvent({ text: 'status' }), { boundBugId }),
         { kind: 'prompt', bugId: boundBugId, prompt: 'status', rawText: 'status' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: 'close 为什么没生效？' }), { boundBugId }),
+        parseGroupCommand(makeMessageEvent({ text: '/var/log/app.log stacktrace' }), { boundBugId }),
+        {
+            kind: 'prompt',
+            bugId: boundBugId,
+            prompt: '/var/log/app.log stacktrace',
+            rawText: '/var/log/app.log stacktrace',
+        },
+    );
+    assert.deepEqual(
+        parseGroupCommand(makeMessageEvent({ text: '500 Internal Server Error' }), { boundBugId }),
+        {
+            kind: 'prompt',
+            bugId: boundBugId,
+            prompt: '500 Internal Server Error',
+            rawText: '500 Internal Server Error',
+        },
+    );
+    assert.deepEqual(
+        parseGroupCommand(makeMessageEvent({ text: 'close 为什么没生效？' }), { boundBugId }),
         {
             kind: 'prompt',
             bugId: boundBugId,
@@ -188,37 +317,42 @@ test('parseFeishuCommand enforces p2p, text, strict /<bugId> prefix, and exact c
         },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/close' }), { boundBugId }),
-        { kind: 'close', bugId: boundBugId, rawText: '/close' },
+        parseGroupCommand(makeMessageEvent({ text: 'close' }), { boundBugId }),
+        { kind: 'close', bugId: boundBugId, rawText: 'close' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/force' }), { boundBugId }),
-        { kind: 'force', bugId: boundBugId, rawText: '/force' },
+        parseGroupCommand(makeMessageEvent({ text: 'FORCE' }), { boundBugId }),
+        { kind: 'force', bugId: boundBugId, rawText: 'FORCE' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/analysis' }), { boundBugId }),
-        { kind: 'analysis', bugId: boundBugId, rawText: '/analysis' },
+        parseGroupCommand(makeMessageEvent({ text: 'analysis' }), { boundBugId }),
+        { kind: 'analysis', bugId: boundBugId, rawText: 'analysis' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/status' }), { boundBugId }),
-        { kind: 'list', rawText: '/status' },
+        parseGroupCommand(makeBotMessage({ text: 'status' }), { boundBugId }),
+        { kind: 'list', rawText: 'status' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/help' }), { boundBugId }),
-        { kind: 'help', rawText: '/help' },
+        parseGroupCommand(makeBotMessage({ text: 'help' }), { boundBugId }),
+        { kind: 'help', rawText: 'help' },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/12345 查另一个单' }), { boundBugId }),
+        parseGroupCommand(makeBotMessage({ text: '12345 查另一个单' }), { boundBugId }),
         {
             kind: 'prompt',
             bugId: toBugId(12345),
             prompt: '查另一个单',
-            rawText: '/12345 查另一个单',
+            rawText: '12345 查另一个单',
         },
     );
     assert.deepEqual(
-        parseFeishuCommand(makeMessageEvent({ text: '/foo' }), { boundBugId }),
-        { kind: 'invalid', reason: 'unknown_reply_command', bugId: boundBugId },
+        parseGroupCommand(makeBotMessage({ text: '/var/log/err.log' }), { boundBugId }),
+        {
+            kind: 'prompt',
+            bugId: boundBugId,
+            prompt: '/var/log/err.log',
+            rawText: '/var/log/err.log',
+        },
     );
 });
 
@@ -287,34 +421,42 @@ test('cardFormatter builds Card JSON 2.0 Bug cards, truncates oversized bodies, 
     assert.equal(missingActionCard.header?.title.content, 'Bug #59888');
     assert.equal(missingActionCard.header?.template, 'orange');
 
-    const missingPrefixCard = buildFormatErrorCard(() => new CardBuilder(), {
+    const unknownCmdCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
-        reason: 'missing_bug_id',
+        reason: 'unknown_command',
     }).build();
-    assert.equal(missingPrefixCard.header?.title.content, 'BugRCA 指令说明');
-    assert.equal(missingPrefixCard.header?.template, 'blue');
-    assert.match(JSON.stringify(missingPrefixCard.body.elements), /\/status/);
-    assert.match(JSON.stringify(missingPrefixCard.body.elements), /\/bugid status/);
-    assert.doesNotMatch(JSON.stringify(missingPrefixCard), /<bugId>|<问题>|<你的问题>/);
+    assert.equal(unknownCmdCard.header?.title.content, 'BugRCA 群聊指令说明');
+    assert.equal(unknownCmdCard.header?.template, 'blue');
+    assert.match(JSON.stringify(unknownCmdCard.body.elements), /@机器人 status/);
+    assert.match(JSON.stringify(unknownCmdCard.body.elements), /@机器人 bugid status/);
+    assert.doesNotMatch(JSON.stringify(unknownCmdCard), /<bugId>|<问题>|<你的问题>|\/bugid|`/);
 
     const badFilterCard = buildFormatErrorCard(() => new CardBuilder(), {
         kind: 'invalid',
         reason: 'invalid_list_filter',
         invalidFilter: '`bad`',
     }).build();
-    assert.equal(badFilterCard.header?.title.content, 'BugRCA 指令说明');
+    assert.equal(badFilterCard.header?.title.content, 'BugRCA 群聊指令说明');
     assert.equal(badFilterCard.header?.template, 'orange');
     assert.match(JSON.stringify(badFilterCard.body.elements), /不支持的列表筛选参数：bad/);
-    assert.match(JSON.stringify(badFilterCard.body.elements), /\/bugid status/);
+    assert.match(JSON.stringify(badFilterCard.body.elements), /@机器人 bugid status/);
     assert.doesNotMatch(JSON.stringify(badFilterCard), /`/);
 
-    const helpCard = buildHelpCard(() => new CardBuilder()).build();
-    assert.equal(helpCard.header?.title.content, 'BugRCA 指令说明');
-    const helpJson = JSON.stringify(helpCard);
-    assert.match(helpJson, /\/status 或 \/list/);
-    assert.match(helpJson, /\/bugid status/);
-    assert.match(helpJson, /\/bugid 你的问题/);
-    assert.doesNotMatch(helpJson, /<bugId>|<你的问题>|`/);
+    const ownerHelpCard = buildHelpCard(() => new CardBuilder(), { role: 'owner' }).build();
+    assert.equal(ownerHelpCard.header?.title.content, 'BugRCA 群聊指令说明');
+    const ownerHelpJson = JSON.stringify(ownerHelpCard);
+    assert.match(ownerHelpJson, /@机器人 status 或 @机器人 list/);
+    assert.match(ownerHelpJson, /@机器人 bugid analysis/);
+    assert.match(ownerHelpJson, /@机器人 member add/);
+    assert.doesNotMatch(ownerHelpJson, /<bugId>|<你的问题>|\/bugid|`/);
+
+    const collabHelpCard = buildHelpCard(() => new CardBuilder(), { role: 'collaborator' }).build();
+    assert.equal(collabHelpCard.header?.title.content, 'BugRCA 群聊指令说明（协作者）');
+    const collabHelpJson = JSON.stringify(collabHelpCard);
+    assert.match(collabHelpJson, /@机器人 status 或 @机器人 list/);
+    assert.match(collabHelpJson, /@机器人 bugid status/);
+    assert.match(collabHelpJson, /@机器人 bugid 你的问题/);
+    assert.doesNotMatch(collabHelpJson, /@机器人 bugid analysis|@机器人 bugid force|@机器人 bugid close|@机器人 member|`/);
 
     const listCard = buildBugListCard(() => new CardBuilder(), {
         zenTaoTotalCount: 25,
@@ -616,28 +758,43 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
         router.start();
 
         try {
-            // 1. Non-p2p ignored; invalid message receives format card
+            // 1. p2p and unmentioned/colleague-only group messages are ignored; unknown @bot message receives help card
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_grp', chatType: 'group', text: '/59002 analysis' }),
+                makeBotMessage({ messageId: 'm_p2p', chatType: 'p2p', text: '59002 analysis' }),
             );
-            assert.equal(notification.repliesFor('m_grp').length, 0);
+            assert.equal(notification.repliesFor('m_p2p').length, 0);
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_bad', text: 'hello without prefix' }),
+                makeMessageEvent({ messageId: 'm_chatter', text: '59002 analysis' }),
+            );
+            assert.equal(notification.repliesFor('m_chatter').length, 0);
+
+            await notification.emit(
+                makeMessageEvent({
+                    messageId: 'm_colleague_only',
+                    botOpenId: TEST_BOT_OPEN_ID,
+                    mentions: [{ key: '@_user_1', openId: 'ou_colleague', name: 'Bob' }],
+                    text: '@_user_1 59002 analysis',
+                }),
+            );
+            assert.equal(notification.repliesFor('m_colleague_only').length, 0);
+
+            await notification.emit(
+                makeBotMessage({ messageId: 'm_bad', text: 'hello without bugid' }),
             );
             assert.equal(notification.repliesFor('m_bad').length, 1);
             assert.equal(
                 notification.repliesFor('m_bad')[0]?.payload.header?.title.content,
-                'BugRCA 指令说明',
+                'BugRCA 群聊指令说明',
             );
             assert.match(
                 cardText(notification.repliesFor('m_bad')[0]!.payload),
-                /\/bugid status/,
+                /@机器人 bugid status/,
             );
 
             // 2. Cold terminal ZenTao bug (59001 resolved) -> grey skipped card, no DB row
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59001_ana', text: '/59001 analysis' }),
+                makeBotMessage({ messageId: 'm_59001_ana', text: '59001 analysis' }),
             );
             await router.waitForIdle();
             const r59001 = notification.repliesFor('m_59001_ana');
@@ -652,7 +809,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 3. Cold active bug (59002) -> immediate progress card + clean Card 2.0 completion card
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_ana', text: '/59002 analysis' }),
+                makeBotMessage({ messageId: 'm_59002_ana', text: '59002 analysis' }),
             );
             assert.equal(notification.repliesFor('m_59002_ana')[0]?.payload.header?.template, 'blue');
             await router.waitForIdle();
@@ -670,17 +827,17 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 4. Repeat analysis on active -> green already-analyzed card
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_ana2', text: '/59002 analyse' }),
+                makeBotMessage({ messageId: 'm_59002_ana2', text: '59002 analyse' }),
             );
             assert.equal(notification.repliesFor('m_59002_ana2')[0]?.payload.header?.template, 'green');
             assert.match(cardText(notification.repliesFor('m_59002_ana2')[0]!.payload), /已完成分析/);
 
             // 5. Chat prompt (normal follow-up Q&A omits footer tutorial, long output collapses cleanly)
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_chat', text: '/59002 close button fails' }),
+                makeBotMessage({ messageId: 'm_59002_chat', text: '59002 close button fails' }),
             );
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_long', text: '/59002 LONG_OUTPUT' }),
+                makeBotMessage({ messageId: 'm_59002_long', text: '59002 LONG_OUTPUT' }),
             );
             await router.waitForIdle();
             const chatPayload = notification.repliesFor('m_59002_chat')[0]!.payload;
@@ -695,7 +852,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 6. Promote active -> force in-place; poller preserves force even when ZenTao is closed
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_force', text: '/59002 force' }),
+                makeBotMessage({ messageId: 'm_59002_force', text: '59002 force' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59002)?.status, 'force');
@@ -713,7 +870,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 7. Close -> force_closed; poller skips assigntome; analysis/chat refused
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_close', text: '/59002 close' }),
+                makeBotMessage({ messageId: 'm_59002_close', text: '59002 close' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59002)?.status, 'force_closed');
@@ -726,7 +883,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
             assert.equal(store.getSession(59002)?.status, 'force_closed');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_ana_closed', text: '/59002 analysis' }),
+                makeBotMessage({ messageId: 'm_59002_ana_closed', text: '59002 analysis' }),
             );
             assert.equal(
                 notification.repliesFor('m_59002_ana_closed')[0]?.payload.header?.template,
@@ -742,7 +899,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
                 assertCollapsiblePanelsValid(reply.payload);
             }
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_chat_closed', text: '/59002 hello?' }),
+                makeBotMessage({ messageId: 'm_59002_chat_closed', text: '59002 hello?' }),
             );
             assert.equal(
                 notification.repliesFor('m_59002_chat_closed')[0]?.payload.header?.template,
@@ -751,7 +908,7 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 8. Force reopen force_closed bug even while ZenTao is closed -> status becomes force
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59002_force_reopen', text: '/59002 force' }),
+                makeBotMessage({ messageId: 'm_59002_force_reopen', text: '59002 force' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59002)?.status, 'force');
@@ -762,27 +919,27 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 9. Analyzing state: analysis warns, force rejects red, prompt waits, close aborts cleanly without failure card
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59003_ana', text: '/59003 analysis' }),
+                makeBotMessage({ messageId: 'm_59003_ana', text: '59003 analysis' }),
             );
             await bug59003Started;
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59003_ana2', text: '/59003 analysis' }),
+                makeBotMessage({ messageId: 'm_59003_ana2', text: '59003 analysis' }),
             );
             assert.equal(notification.repliesFor('m_59003_ana2')[0]?.payload.header?.template, 'blue');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59003_force', text: '/59003 force' }),
+                makeBotMessage({ messageId: 'm_59003_force', text: '59003 force' }),
             );
             assert.equal(notification.repliesFor('m_59003_force')[0]?.payload.header?.template, 'red');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59003_chat', text: '/59003 what now?' }),
+                makeBotMessage({ messageId: 'm_59003_chat', text: '59003 what now?' }),
             );
             assert.equal(notification.repliesFor('m_59003_chat')[0]?.payload.header?.template, 'blue');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59003_close', text: '/59003 close' }),
+                makeBotMessage({ messageId: 'm_59003_close', text: '59003 close' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59003)?.status, 'force_closed');
@@ -793,10 +950,10 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 10. Unknown bug close & chat without DB mutation
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59999_close', text: '/59999 close' }),
+                makeBotMessage({ messageId: 'm_59999_close', text: '59999 close' }),
             );
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59999_chat', text: '/59999 why?' }),
+                makeBotMessage({ messageId: 'm_59999_chat', text: '59999 why?' }),
             );
             await router.waitForIdle();
             assert.equal(notification.repliesFor('m_59999_close')[0]?.payload.header?.template, 'grey');
@@ -805,19 +962,19 @@ test('FeishuRouter routes analysis, force, close, chat, terminal pre-checks, and
 
             // 11. Failed session guidance + retry via analysis
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59004_fail', text: '/59004 analysis' }),
+                makeBotMessage({ messageId: 'm_59004_fail', text: '59004 analysis' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59004)?.status, 'failed');
             assert.equal(notification.repliesFor('m_59004_fail')[1]?.payload.header?.template, 'red');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59004_chat', text: '/59004 retry?' }),
+                makeBotMessage({ messageId: 'm_59004_chat', text: '59004 retry?' }),
             );
             assert.equal(notification.repliesFor('m_59004_chat')[0]?.payload.header?.template, 'orange');
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59004_retry', text: '/59004 analysis' }),
+                makeBotMessage({ messageId: 'm_59004_retry', text: '59004 analysis' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59004)?.status, 'active');
@@ -898,7 +1055,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
         const origReplyCard = notification.replyCard.bind(notification);
         notification.replyCard = async (messageId, card) => {
             if (
-                (messageId === 'm_59102_ana' || messageId === 'chat_id:oc_p2p_1') &&
+                (messageId === 'm_59102_ana' || messageId === 'chat_id:oc_group_1') &&
                 remaining59102CardFailures > 0
             ) {
                 const serialized = JSON.stringify(
@@ -926,7 +1083,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
         try {
             // 1. Cancelled stopReason renders orange note + continue button on initial open and follow-up chat
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59101_ana', text: '/59101 analysis' }),
+                makeBotMessage({ messageId: 'm_59101_ana', text: '59101 analysis' }),
             );
             await router.waitForIdle();
             const r59101 = notification.repliesFor('m_59101_ana');
@@ -940,7 +1097,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
             assert.doesNotMatch(cardText(r59101[1]!.payload), /stopReason=cancelled/);
 
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59101_chat', text: '/59101 continue' }),
+                makeBotMessage({ messageId: 'm_59101_chat', text: '59101 continue' }),
             );
             await router.waitForIdle();
             const chat59101 = notification.repliesFor('m_59101_chat');
@@ -953,7 +1110,7 @@ test('FeishuRouter surfaces cancelled stopReason warnings and isolates card deli
 
             // 2. Reply failure after openSession succeeds does NOT trigger a bogus red "分析失败" card
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59102_ana', text: '/59102 analysis' }),
+                makeBotMessage({ messageId: 'm_59102_ana', text: '59102 analysis' }),
             );
             await router.waitForIdle();
             assert.equal(store.getSession(59102)?.status, 'active');
@@ -1083,7 +1240,7 @@ test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details
         try {
             // 1. Open interrupted session -> card includes "继续分析" button
             await notification.emit(
-                makeMessageEvent({ messageId: 'm_59201_ana', text: '/59201 analysis' }),
+                makeBotMessage({ messageId: 'm_59201_ana', text: '59201 analysis' }),
             );
             await router.waitForIdle();
 
@@ -1098,7 +1255,7 @@ test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details
             // 2. Click "继续分析" -> updates card & runs follow-up turn producing Card 2.0 native collapsible_panel
             const continueResp = await notification.emitCardAction({
                 messageId: 'om_reply_open_2',
-                chatId: 'oc_p2p_1',
+                chatId: 'oc_group_1',
                 actionTag: 'button',
                 actionValue: continueBtn.value,
                 raw: {},
@@ -1157,7 +1314,7 @@ test('FeishuRouter persists report.md, embeds Card 2.0 collapsible_panel details
             // 4. Legacy 1.0 report toggle callback degrades gracefully with informational toast
             const legacyToggleResp = await notification.emitCardAction({
                 messageId: 'om_reply_legacy',
-                chatId: 'oc_p2p_1',
+                chatId: 'oc_group_1',
                 actionTag: 'button',
                 actionValue: { kind: 'bugrca_report_toggle', bugId: 59201, expanded: true },
                 raw: {},
@@ -1256,7 +1413,7 @@ test('structured report normalization, Feishu lark_md formatting, smart collapse
     }
 });
 
-test('FeishuRouter learns p2p userId target and proactively delivers expandable poller cards via user_id', async () => {
+test('FeishuRouter ignores p2p targets and proactively delivers expandable poller cards to configured defaultChatId', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-poller-feishu-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
@@ -1322,11 +1479,12 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
             sessionManager: manager,
             store,
             zentaoBaseUrl: 'https://zd.example.com',
+            defaultChatId: 'oc_group_poller',
         });
         router.start();
 
         try {
-            // 1. User once sent an unrelated p2p message -> router persists user_id target automatically
+            // 1. Router ignores p2p messages completely and NEVER learns p2p default targets
             await notification.emit(
                 makeMessageEvent({
                     messageId: 'm_dm_seed',
@@ -1336,9 +1494,9 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
                     sender: { userId: 'u_yxx', openId: 'ou_yxx' },
                 }),
             );
-            assert.deepEqual(store.getDefaultFeishuTarget(), { type: 'user_id', id: 'u_yxx' });
+            assert.equal(store.getDefaultFeishuTarget(), undefined);
 
-            // 2. Background poller finishes openSession and notifies FeishuRouter
+            // 2. Background poller finishes openSession and notifies FeishuRouter -> pushes to group chatId and binds chatType='group'
             const syncRes = await manager.syncWithZenTao({
                 onOpenResult: (outcome) => router.notifyPollerOpenResult(outcome),
                 onOpenError: (info) => router.notifyPollerOpenError(info),
@@ -1346,8 +1504,10 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
             });
             assert.deepEqual(syncRes.opened, [toBugId(480101)]);
 
-            const sentProactive = notification.repliesFor('user_id:u_yxx');
+            const sentProactive = notification.repliesFor('chat_id:oc_group_poller');
             assert.equal(sentProactive.length, 1);
+            const pollerMsgId = sentProactive[0]!.assignedMessageId;
+            assert.equal(store.findFeishuBinding({ messageId: pollerMsgId })?.chatType, 'group');
             const pollerCard = sentProactive[0]!.payload;
             assert.equal(pollerCard.schema, '2.0');
             assert.equal(pollerCard.header?.title.content, '#480101 Poller Push Bug');
@@ -1367,7 +1527,7 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
             assert.equal(extractCardButtons(pollerCard).length, 0);
             assertCollapsiblePanelsValid(pollerCard);
 
-            // 3. Error & closed notifications also route to user_id:u_yxx with concise header tags
+            // 3. Error & closed notifications also route to chat_id:oc_group_poller with concise header tags
             await router.notifyPollerOpenError({
                 bugId: toBugId(480102),
                 title: 'Error Bug',
@@ -1379,7 +1539,7 @@ test('FeishuRouter learns p2p userId target and proactively delivers expandable 
                 zentaoStatus: 'resolved',
                 assignedTo: 'bob',
             });
-            const replies = notification.repliesFor('user_id:u_yxx');
+            const replies = notification.repliesFor('chat_id:oc_group_poller');
             assert.equal(replies.length, 3);
             assert.equal(replies[1]!.payload.header?.text_tag_list?.[0]?.text.content, '失败');
             assert.match(cardText(replies[1]!.payload), /后台自动分析失败/);
@@ -1615,7 +1775,7 @@ test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs br
         router.start();
 
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_nobt_ana', text: '/59301 analysis' }),
+            makeBotMessage({ messageId: 'm_nobt_ana', text: '59301 analysis' }),
         );
         await router.waitForIdle();
 
@@ -1626,7 +1786,7 @@ test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs br
         assert.match(openText, /`digital_module\.cpp:169` 未检查 `open\(\)` 返回值导致 `EBADF`。/);
 
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_nobt_q', text: '/59301 open 做了什么？' }),
+            makeBotMessage({ messageId: 'm_nobt_q', text: '59301 open 做了什么？' }),
         );
         await router.waitForIdle();
 
@@ -1636,7 +1796,7 @@ test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs br
         assert.match(qaText, /```cpp\\nclose\(mFd\);\\n```/);
 
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_nobt_close', text: '/59301 close' }),
+            makeBotMessage({ messageId: 'm_nobt_close', text: '59301 close' }),
         );
         await router.waitForIdle();
         const closeText = cardText(notification.repliesFor('m_nobt_close')[0]!.payload);
@@ -1647,7 +1807,7 @@ test('Feishu Card 2.0 preserves paired inline code and fenced blocks, repairs br
     }
 });
 
-test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status with live ZenTao merge and fallback', async () => {
+test('FeishuRouter handles @bot help, status, list [filter], and <bugId> status with live ZenTao merge and fallback', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-status-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
@@ -1775,14 +1935,14 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
         });
         router.start();
 
-        // 1. /help
-        await notification.emit(makeMessageEvent({ messageId: 'm_help', text: '/help' }));
+        // 1. @bot help
+        await notification.emit(makeBotMessage({ messageId: 'm_help', text: 'help' }));
         const helpCard = notification.repliesFor('m_help')[0]!.payload;
-        assert.equal(helpCard.header?.title.content, 'BugRCA 指令说明');
+        assert.equal(helpCard.header?.title.content, 'BugRCA 群聊指令说明');
         assert.doesNotMatch(JSON.stringify(helpCard), /`/);
 
-        // 2. /status merges live ZenTao + local sessions
-        await notification.emit(makeMessageEvent({ messageId: 'm_status', text: '/status' }));
+        // 2. @bot status merges live ZenTao + local sessions
+        await notification.emit(makeBotMessage({ messageId: 'm_status', text: 'status' }));
         await router.waitForIdle();
         const statusCard = notification.repliesFor('m_status')[0]!.payload;
         const statusText = cardText(statusCard);
@@ -1793,16 +1953,16 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
         assert.doesNotMatch(statusText, /#61003/);
         assert.doesNotMatch(JSON.stringify(statusCard), /`/);
 
-        // 3. /list closed & /list failed filters
-        await notification.emit(makeMessageEvent({ messageId: 'm_list_closed', text: '/list closed' }));
-        await notification.emit(makeMessageEvent({ messageId: 'm_list_bad', text: '/list bogus' }));
+        // 3. @bot list closed & @bot list bad filter
+        await notification.emit(makeBotMessage({ messageId: 'm_list_closed', text: 'list closed' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_list_bad', text: 'list bogus' }));
         await router.waitForIdle();
         const closedText = cardText(notification.repliesFor('m_list_closed')[0]!.payload);
         assert.match(closedText, /#61003/);
         assert.doesNotMatch(closedText, /#61001/);
         assert.equal(
             notification.repliesFor('m_list_bad')[0]!.payload.header?.title.content,
-            'BugRCA 指令说明',
+            'BugRCA 群聊指令说明',
         );
         assert.match(
             cardText(notification.repliesFor('m_list_bad')[0]!.payload),
@@ -1810,9 +1970,9 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
         );
 
         // 4. Single bug status: merged existing + report.md readiness, tracker-only bug, missing bug
-        await notification.emit(makeMessageEvent({ messageId: 'm_61001', text: '/61001 status' }));
-        await notification.emit(makeMessageEvent({ messageId: 'm_61004', text: '/61004 status' }));
-        await notification.emit(makeMessageEvent({ messageId: 'm_999999', text: '/999999 status' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_61001', text: '61001 status' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_61004', text: '61004 status' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_999999', text: '999999 status' }));
         await router.waitForIdle();
 
         const card61001 = notification.repliesFor('m_61001')[0]!.payload;
@@ -1830,7 +1990,7 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
 
         const text61004 = cardText(notification.repliesFor('m_61004')[0]!.payload);
         assert.match(text61004, /本地尚未创建分析会话/);
-        assert.match(text61004, /\/61004 analysis/);
+        assert.match(text61004, /@机器人 61004 analysis/);
 
         const text999999 = cardText(notification.repliesFor('m_999999')[0]!.payload);
         assert.match(text999999, /未找到 Bug #999999/);
@@ -1838,8 +1998,8 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
 
         // 5. Graceful degradation when ZenTao fails
         failZenTao = true;
-        await notification.emit(makeMessageEvent({ messageId: 'm_degrade_list', text: '/list' }));
-        await notification.emit(makeMessageEvent({ messageId: 'm_degrade_bug', text: '/61001 status' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_degrade_list', text: 'list' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_degrade_bug', text: '61001 status' }));
         await router.waitForIdle();
 
         const degradeListCard = notification.repliesFor('m_degrade_list')[0]!.payload;
@@ -1860,7 +2020,7 @@ test('FeishuRouter handles /help, /status, /list [filter], and /<bugId> status w
     }
 });
 
-test('FeishuRouter routes quote-replies via bound context without repeating /<bugId>', async () => {
+test('FeishuRouter routes group quote-replies via bound context without repeating bugId or slash', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-quote-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
@@ -1924,20 +2084,20 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
 
         // Start session 62001 normally
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_62001_ana', text: '/62001 analysis' }),
+            makeBotMessage({ messageId: 'm_62001_ana', text: '62001 analysis' }),
         );
         await router.waitForIdle();
 
-        // Send /status (global card) -> must not be bound
-        await notification.emit(makeMessageEvent({ messageId: 'm_global_status', text: '/status' }));
+        // Send @bot status (global card) -> must not be bound
+        await notification.emit(makeBotMessage({ messageId: 'm_global_status', text: 'status' }));
         await router.waitForIdle();
         assert.equal(store.findFeishuBinding({ messageId: 'm_global_status' }), undefined);
 
         // 1. Plain quote-reply targeting the BOT's outbound report card (not only user's inbound msg)
         const outboundCompletionCardId = notification.repliesFor('m_62001_ana')[1]!.assignedMessageId;
         const outboundProgressCardId = notification.repliesFor('m_62001_ana')[0]!.assignedMessageId;
-        assert.ok(store.findByFeishuMessageId(outboundCompletionCardId));
-        assert.ok(store.findByFeishuMessageId(outboundProgressCardId));
+        assert.equal(store.findByFeishuMessageId(outboundCompletionCardId)?.chatType, 'group');
+        assert.equal(store.findByFeishuMessageId(outboundProgressCardId)?.chatType, 'group');
         assert.equal(notification.patchedCards.length, 1);
         assert.equal(notification.patchedCards[0]?.messageId, outboundProgressCardId);
         assert.equal(notification.patchedCards[0]?.payload.header?.template, 'green');
@@ -1956,9 +2116,9 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
         assert.equal(seenPrompts[0]?.prompt, 'status');
         assert.match(cardText(notification.repliesFor('m_q1')[0]!.payload), /追问答复: status/);
 
-        // 1b. Single-bug /<id> status card is also bound so replying to it works; patchCard error degrades gracefully
+        // 1b. Single-bug <id> status card is also bound so replying to it works; patchCard error degrades gracefully
         notification.failPatch = true;
-        await notification.emit(makeMessageEvent({ messageId: 'm_62001_status', text: '/62001 status' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_62001_status', text: '62001 status' }));
         await router.waitForIdle();
         const statusCardMsgId = notification.repliesFor('m_62001_status')[0]!.assignedMessageId;
         assert.equal(store.findByFeishuMessageId(statusCardMsgId)?.bugId, 62001);
@@ -1975,31 +2135,30 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
         assert.equal(seenPrompts[1]?.prompt, '再查一下日志');
 
         // 1c. Cold analysis with failing patchCard still delivers final report card
-        await notification.emit(makeMessageEvent({ messageId: 'm_62002_ana', text: '/62002 analysis' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_62002_ana', text: '62002 analysis' }));
         await router.waitForIdle();
         assert.equal(notification.repliesFor('m_62002_ana').length, 2);
         assert.equal(notification.repliesFor('m_62002_ana')[1]?.payload.header?.template, 'green');
         notification.failPatch = false;
 
-        // 2. Unrecognized slash shortcut in bound reply returns guidance without hitting agent
+        // 2. Leading slash path in bound reply (e.g. /var/log/app.log) routes cleanly as follow-up prompt
         await notification.emit(
             makeMessageEvent({
-                messageId: 'm_q_bad_cmd',
+                messageId: 'm_q_path_prompt',
                 parentId: 'm_62001_ana',
-                text: '/unknown',
+                text: '/var/log/app.log stacktrace',
             }),
         );
         await router.waitForIdle();
-        assert.equal(seenPrompts.length, 2);
-        assert.equal(notification.repliesFor('m_q_bad_cmd')[0]?.payload.header?.template, 'orange');
-        assert.match(cardText(notification.repliesFor('m_q_bad_cmd')[0]!.payload), /未识别的引用快捷指令/);
+        assert.equal(seenPrompts.length, 3);
+        assert.equal(seenPrompts[2]?.prompt, '/var/log/app.log stacktrace');
 
-        // 3. Global /status inside a bound reply executes global list instead of prompt
+        // 3. Global @bot status inside a bound reply executes global list instead of prompt
         await notification.emit(
-            makeMessageEvent({
+            makeBotMessage({
                 messageId: 'm_q_global',
                 parentId: 'm_62001_ana',
-                text: '/status',
+                text: 'status',
             }),
         );
         await router.waitForIdle();
@@ -2008,9 +2167,17 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
             'Bug 状态列表',
         );
 
-        // 4. Reply to unbound /status message falls back to help card safely
+        // 4. Reply to unbound message without @bot is ignored silently; with @bot falls back to help card safely
         await notification.emit(
             makeMessageEvent({
+                messageId: 'm_q_unbound_silent',
+                parentId: 'm_global_status',
+                text: '为什么报错？',
+            }),
+        );
+        assert.equal(notification.repliesFor('m_q_unbound_silent').length, 0);
+        await notification.emit(
+            makeBotMessage({
                 messageId: 'm_q_unbound',
                 parentId: 'm_global_status',
                 text: '为什么报错？',
@@ -2018,15 +2185,15 @@ test('FeishuRouter routes quote-replies via bound context without repeating /<bu
         );
         assert.equal(
             notification.repliesFor('m_q_unbound')[0]?.payload.header?.title.content,
-            'BugRCA 指令说明',
+            'BugRCA 群聊指令说明',
         );
 
-        // 5. Slash shortcut /close in bound reply closes 62001
+        // 5. Bare `close` in bound reply closes 62001
         await notification.emit(
             makeMessageEvent({
                 messageId: 'm_q_close',
                 parentId: 'm_62001_ana',
-                text: '/close',
+                text: 'close',
             }),
         );
         await router.waitForIdle();
@@ -2112,7 +2279,7 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
             sessionManager: manager,
             store,
             zentao,
-            defaultUserId: 'u_owner',
+            defaultChatId: 'oc_group_1',
             allowedUserIds: ['u_owner'],
             allowedOpenIds: ['ou_trusted'],
         });
@@ -2120,16 +2287,16 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
 
         // 1. Unauthorized sender cannot trigger commands, card actions, or overwrite default target
         await notification.emit(
-            makeMessageEvent({
+            makeBotMessage({
                 messageId: 'm_unauth_help',
-                text: '/help',
+                text: 'help',
                 sender: { userId: 'u_stranger', openId: 'ou_stranger' },
             }),
         );
         await notification.emit(
-            makeMessageEvent({
+            makeBotMessage({
                 messageId: 'm_unauth_ana',
-                text: '/63001 analysis',
+                text: '63001 analysis',
                 sender: { userId: 'u_stranger', openId: 'ou_stranger' },
             }),
         );
@@ -2146,24 +2313,24 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
         });
         assert.match(String((deniedCardAction?.['toast'] as { content?: string })?.content), /无权限/);
 
-        // 2. Authorized sender works, and static defaultUserId protects store default target from overwrite
+        // 2. Authorized sender works, and static defaultChatId protects store default target from overwrite
         await notification.emit(
-            makeMessageEvent({
+            makeBotMessage({
                 messageId: 'm_auth_ana',
-                text: '/63001 analysis',
+                text: '63001 analysis',
                 sender: { openId: 'ou_trusted' },
             }),
         );
         await analysisStarted;
         assert.equal(store.getDefaultFeishuTarget(), undefined);
 
-        // 3. /close returns without awaiting slow agent teardown (non-blocking)
+        // 3. `close` returns without awaiting slow agent teardown (non-blocking)
         let closeEmittedReturned = false;
         const closeEmitPromise = notification
             .emit(
-                makeMessageEvent({
+                makeBotMessage({
                     messageId: 'm_auth_close',
-                    text: '/63001 close',
+                    text: '63001 close',
                     sender: { userId: 'u_owner' },
                 }),
             )
@@ -2184,7 +2351,7 @@ test('FeishuRouter handles close/force non-blockingly, enforces allowlist, and p
     }
 });
 
-test('FeishuRouter in-flight progress card supports quote-reply /close and terminal skip cleans memory without DB residue', async () => {
+test('FeishuRouter in-flight progress card supports quote-reply close and terminal skip cleans memory without DB residue', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-inflight-close-'));
     const store = new BugSessionStore({ dbPath: ':memory:' });
     try {
@@ -2255,9 +2422,9 @@ test('FeishuRouter in-flight progress card supports quote-reply /close and termi
         });
         router.start();
 
-        // 1. Trigger analysis (stalls in getBugDetail before claimForOpen) -> immediately quote progress card with /close
+        // 1. Trigger analysis (stalls in getBugDetail before claimForOpen) -> immediately quote progress card with close
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_inflight_ana', text: '/64001 analysis' }),
+            makeBotMessage({ messageId: 'm_inflight_ana', text: '64001 analysis' }),
         );
         const progressReply = notification.repliesFor('m_inflight_ana')[0];
         assert.ok(progressReply);
@@ -2267,7 +2434,7 @@ test('FeishuRouter in-flight progress card supports quote-reply /close and termi
                 messageId: 'm_quote_close',
                 parentId: progressReply.assignedMessageId,
                 rootId: 'm_inflight_ana',
-                text: '/close',
+                text: 'close',
             }),
         );
         await router.waitForIdle();
@@ -2280,7 +2447,7 @@ test('FeishuRouter in-flight progress card supports quote-reply /close and termi
 
         // 2. Terminal skip leaves zero DB bindings and cleans pending in-memory map
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_term_ana', text: '/64002 analysis' }),
+            makeBotMessage({ messageId: 'm_term_ana', text: '64002 analysis' }),
         );
         await router.waitForIdle();
         const termProgress = notification.repliesFor('m_term_ana')[0];
@@ -2289,18 +2456,18 @@ test('FeishuRouter in-flight progress card supports quote-reply /close and termi
         assert.deepEqual(store.listFeishuBindingsByBugId(64002), []);
 
         await notification.emit(
-            makeMessageEvent({
+            makeBotMessage({
                 messageId: 'm_quote_after_term',
                 parentId: termProgress.assignedMessageId,
                 rootId: 'm_term_ana',
-                text: '/close',
+                text: 'close',
             }),
         );
         await router.waitForIdle();
         const afterTermReply = notification.repliesFor('m_quote_after_term')[0];
         assert.ok(afterTermReply);
-        assert.equal(afterTermReply.payload.header?.title.content, 'BugRCA 指令说明');
-        assert.match(cardText(afterTermReply.payload), /全局查询与帮助/);
+        assert.equal(afterTermReply.payload.header?.title.content, 'BugRCA 群聊指令说明');
+        assert.match(cardText(afterTermReply.payload), /群聊全局查询与群管/);
         assert.doesNotMatch(cardText(afterTermReply.payload), /64002/);
     } finally {
         store.close();
@@ -2398,7 +2565,7 @@ test('FeishuRouter separates interrupted follow-up Q&A resume from initial RCA r
         });
         router.start();
 
-        await notification.emit(makeMessageEvent({ messageId: 'm_fup_open', text: '/64101 analysis' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_fup_open', text: '64101 analysis' }));
         await router.waitForIdle();
         const openedSession = store.getSession(64101);
         assert.ok(openedSession?.bugLogDir);
@@ -2408,7 +2575,7 @@ test('FeishuRouter separates interrupted follow-up Q&A resume from initial RCA r
 
         // Interrupt a follow-up question
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_fup_ask', text: '/64101 为什么锁没有正确释放？' }),
+            makeBotMessage({ messageId: 'm_fup_ask', text: '64101 为什么锁没有正确释放？' }),
         );
         await router.waitForIdle();
         const fupReply = notification.repliesFor('m_fup_ask')[0]?.payload;
@@ -2422,7 +2589,7 @@ test('FeishuRouter separates interrupted follow-up Q&A resume from initial RCA r
         // Click "继续回答"
         const contActionResp = await notification.emitCardAction({
             messageId: 'om_fup_card_1',
-            chatId: 'oc_p2p_1',
+            chatId: 'oc_group_1',
             actionTag: 'button',
             actionValue: buttons[0]!.value,
             raw: {},
@@ -2527,15 +2694,15 @@ test('FeishuRouter falls back via sendCard on replyCard failure and sends error 
         await manager.openSession(64201);
         // 1. handlePromptCommand falls back to sendCard when replyCard fails
         await notification.emit(
-            makeMessageEvent({ messageId: 'm_fb_prompt', text: '/64201 请说明详情' }),
+            makeBotMessage({ messageId: 'm_fb_prompt', text: '64201 请说明详情' }),
         );
         await router.waitForIdle();
-        const fallbackSent = notification.repliesFor('chat_id:oc_p2p_1');
+        const fallbackSent = notification.repliesFor('chat_id:oc_group_1');
         assert.equal(fallbackSent.length, 1);
         assert.match(cardText(fallbackSent[0]!.payload), /直接回答结果/);
 
         // 2. handleListCommand catches store error and replies with error card
-        await notification.emit(makeMessageEvent({ messageId: 'm_fb_list', text: '/list' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_fb_list', text: 'list' }));
         await router.waitForIdle();
         const listErrCard = notification.repliesFor('m_fb_list')[0]?.payload;
         assert.ok(listErrCard);
@@ -2543,7 +2710,7 @@ test('FeishuRouter falls back via sendCard on replyCard failure and sends error 
         assert.match(cardText(listErrCard), /list boom/);
 
         // 3. handleCloseCommand catches forceCloseSession error and replies with error card
-        await notification.emit(makeMessageEvent({ messageId: 'm_fb_close', text: '/64201 close' }));
+        await notification.emit(makeBotMessage({ messageId: 'm_fb_close', text: '64201 close' }));
         await router.waitForIdle();
         const closeErrCard = notification.repliesFor('m_fb_close')[0]?.payload;
         assert.ok(closeErrCard);
@@ -2640,4 +2807,218 @@ test('extractFinalResponseFromPromptResult preserves structured reports and subs
         ],
     });
     assert.equal(extractedFollowUp, longFollowUpAnswer);
+});
+
+test('FeishuRouter enforces group owner vs collaborator roles, allowedChatIds, and slash-free help fallback', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'bugrca-feishu-roles-'));
+    const store = new BugSessionStore({ dbPath: ':memory:' });
+    try {
+        const repoDir = await initTempRepo(tmpRoot);
+        const zentao: SessionZenTaoClient = {
+            getAllBugs: async () => [{ id: toBugId(65001), title: 'Role bug', status: 'active' }],
+            getBugDetail: async (bugId) => ({
+                bug: {
+                    id: bugId,
+                    title: 'Role bug',
+                    status: 'active',
+                    steps: 'Steps',
+                    files: {},
+                },
+                actions: [],
+            }),
+            downloadFile: async (_url, destPath) => ({ path: destPath, bytesWritten: 0 }),
+        };
+
+        const seenPrompts: string[] = [];
+        let turn = 0;
+        const manager = new SessionManager({
+            repoPath: repoDir,
+            worktreeRootDir: path.join(tmpRoot, 'worktrees'),
+            workspaceFilePath: path.join(tmpRoot, 'bugs.code-workspace'),
+            promptTimeoutMs: 60_000,
+            agent: { provider: 'opencode', timeoutMs: 30_000 },
+            zentao,
+            store,
+            agentClientFactory: (): SessionAgentClient => ({
+                connect: async () => makeFakeInitializeResponse({ loadSession: true }),
+                getCapabilities: () => ({ loadSession: true }),
+                newSession: async () => ({
+                    sessionId: 'acp-role-1',
+                    prompt: async () => {
+                        turn += 1;
+                        return {
+                            sessionId: 'acp-role-1',
+                            stopReason: 'cancelled',
+                            text: 'Partial owner analysis',
+                            thoughts: '',
+                            updates: [],
+                            response: { stopReason: 'cancelled' },
+                        };
+                    },
+                }),
+                loadSession: async ({ sessionId }) => ({
+                    sessionId,
+                    prompt: async (input) => {
+                        turn += 1;
+                        seenPrompts.push(String(input));
+                        return makePromptResult(sessionId, `collab-reply-${turn}`);
+                    },
+                }),
+                close: async () => undefined,
+            }),
+        });
+
+        const notification = new FakeNotificationAdapter();
+        const router = new FeishuRouter({
+            notification,
+            sessionManager: manager,
+            store,
+            zentao,
+            allowedChatIds: ['oc_group_1'],
+            botOpenId: TEST_BOT_OPEN_ID,
+        });
+        router.start();
+
+        try {
+            // 1. Wrong chatId in allowedChatIds is rejected silently
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_wrong_chat',
+                    chatId: 'oc_other_group',
+                    text: 'help',
+                    senderRole: 'owner',
+                }),
+            );
+            assert.equal(notification.repliesFor('m_wrong_chat').length, 0);
+
+            // 2. Top-level @bot /... yields slash-disallowed notice inside help card
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_slash_top',
+                    text: '/65001 analysis',
+                    senderRole: 'owner',
+                }),
+            );
+            const slashCard = notification.repliesFor('m_slash_top')[0]!.payload;
+            assert.match(cardText(slashCard), /取消 \/ 前缀/);
+            assert.doesNotMatch(JSON.stringify(slashCard), /`/);
+
+            // 3. Collaborator gets collaborator-scoped help card and is denied lifecycle ops before opening
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_collab_help',
+                    text: 'help',
+                    senderRole: 'collaborator',
+                }),
+            );
+            const collabHelp = notification.repliesFor('m_collab_help')[0]!.payload;
+            assert.equal(collabHelp.header?.title.content, 'BugRCA 群聊指令说明（协作者）');
+            assert.doesNotMatch(cardText(collabHelp), /@机器人 bugid analysis|@机器人 member add|`/);
+
+            for (const [idx, cmd] of ['65001 analysis', '65001 force', '65001 close'].entries()) {
+                const msgId = `m_collab_deny_${idx}`;
+                await notification.emit(
+                    makeBotMessage({
+                        messageId: msgId,
+                        text: cmd,
+                        senderRole: 'collaborator',
+                    }),
+                );
+                const reply = notification.repliesFor(msgId)[0]!.payload;
+                assert.equal(reply.header?.title.content, '权限不足（仅群项目管理员可执行）');
+            }
+            assert.equal(store.getSession(65001), undefined);
+
+            // 4. Owner starts analysis cleanly
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_owner_open',
+                    text: '65001 analysis',
+                    senderRole: 'owner',
+                }),
+            );
+            await router.waitForIdle();
+            assert.equal(store.getSession(65001)?.status, 'active');
+
+            const ownerCardMsgId = notification.repliesFor('m_owner_open')[1]!.assignedMessageId;
+            assert.equal(store.findByFeishuMessageId(ownerCardMsgId)?.chatType, 'group');
+
+            // 5. Collaborator CAN run read-only status/list and follow-ups (both explicit and quote-reply)
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_collab_status',
+                    text: '65001 status',
+                    senderRole: 'collaborator',
+                }),
+            );
+            await notification.emit(
+                makeBotMessage({
+                    messageId: 'm_collab_list',
+                    text: 'list',
+                    senderRole: 'collaborator',
+                }),
+            );
+            await notification.emit(
+                makeMessageEvent({
+                    messageId: 'm_collab_reply_q',
+                    parentId: ownerCardMsgId,
+                    text: '/var/log/boot.log why failing?',
+                    senderRole: 'collaborator',
+                }),
+            );
+            await router.waitForIdle();
+            assert.equal(
+                notification.repliesFor('m_collab_status')[0]!.payload.header?.title.content,
+                '#65001 Role bug',
+            );
+            assert.match(cardText(notification.repliesFor('m_collab_list')[0]!.payload), /#65001/);
+            assert.equal(seenPrompts[0], '/var/log/boot.log why failing?');
+
+            // 6. Collaborator is STILL denied bare `close`/`force`/`analysis` quote-replies and `bugrca_continue` card clicks
+            await notification.emit(
+                makeMessageEvent({
+                    messageId: 'm_collab_reply_close',
+                    parentId: ownerCardMsgId,
+                    text: 'close',
+                    senderRole: 'collaborator',
+                }),
+            );
+            assert.equal(
+                notification.repliesFor('m_collab_reply_close')[0]!.payload.header?.title.content,
+                '权限不足（仅群项目管理员可执行）',
+            );
+            assert.match(
+                cardText(notification.repliesFor('m_collab_reply_close')[0]!.payload),
+                /不能执行 close 操作/,
+            );
+            assert.equal(store.getSession(65001)?.status, 'active');
+
+            const collabBtnResp = await notification.emitCardAction({
+                messageId: ownerCardMsgId,
+                chatId: 'oc_group_1',
+                senderRole: 'collaborator',
+                actionTag: 'button',
+                actionValue: { kind: 'bugrca_continue', bugId: 65001 },
+                raw: {},
+            });
+            assert.match(String((collabBtnResp?.['toast'] as { content?: string })?.content), /仅群项目管理员/);
+
+            // 7. Owner bare `force` quote-reply succeeds
+            await notification.emit(
+                makeMessageEvent({
+                    messageId: 'm_owner_reply_force',
+                    parentId: ownerCardMsgId,
+                    text: 'force',
+                    senderRole: 'owner',
+                }),
+            );
+            await router.waitForIdle();
+            assert.equal(store.getSession(65001)?.status, 'force');
+        } finally {
+            router.stop();
+        }
+    } finally {
+        store.close();
+        await rm(tmpRoot, { recursive: true, force: true });
+    }
 });
