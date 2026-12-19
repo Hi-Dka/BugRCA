@@ -413,3 +413,96 @@ const response = await fetch(url, {
 
 1. **`setTimeout(fn, ms)` 的执行时机**：调用 `setTimeout` 本身是**同步**的（立刻登记闹钟并返回 `timer` ID，不会阻塞后续 `fetch`）；传入的回调 `fn` 是**异步**的（至少等待 `ms` 后在主线程空闲时执行；若中途调用 `clearTimeout(timer)` 则永远不会执行）。
 2. **`AbortSignal.any([...])`**：用于把多个取消源合并成一个 `AbortSignal`（类似 `Promise.race` 的“逻辑或”合并）。例如同时需要“内部超时 `timeoutController.signal`”和“外部手动取消 `options.signal`”时，只要其中任意一个触发 `abort`，合成后的信号就会立即中断请求或流。
+
+## 函数重载（编译期多签名 vs 运行时单实现）
+
+和 C++ 不同（C++ 编译器会根据不同参数类型生成多个真实符号），JavaScript 运行时根本没有函数重载，同一个名字只能对应**一个**真实函数体。
+
+所以在 TypeScript 里写重载分两段：
+1. **重载签名（上面无 `{}` 的几行）**：只活在类型世界，给外部调用方看，用来精确规定“传哪种参数组合 -> 返回哪种具体类型”。
+2. **实现签名（最后带 `{}` 的一行）**：真正干活的 JS 函数体，它的参数和返回值类型必须宽泛到能兼容上面所有重载签名（且外部调用方看不到这一行签名）。
+
+```TypeScript
+// 1. 编译期重载契约（无函数体）
+function openSession(id: number, opts?: { skipTerminal?: false }): Promise<ActiveResult>;
+function openSession(id: number, opts: { skipTerminal?: boolean }): Promise<ActiveResult | SkippedResult>;
+
+// 2. 运行时唯一实现体（带 {}，内部统一按最宽泛情况分支处理）
+async function openSession(
+    id: number,
+    opts: { skipTerminal?: boolean } = {},
+): Promise<ActiveResult | SkippedResult> {
+    // ...
+}
+```
+
+## 类型查表 `T[K]` 与 `ConstructorParameters` / `ReturnType`
+
+1. **类型字典查表 `MapType[Key]`**（相当于 C++ 模板里的 `Traits<Method>::Params`）：
+   把“方法名 -> 参数/返回值类型”定义成一张 `interface` 映射表，配合泛型约束 `M extends keyof RequestMap`，就能在调用 `request(method, params)` 时根据传入的字符串字面量自动锁死对应的参数和返回值类型：
+   ```TypeScript
+   interface RpcParamsMap {
+       login: { email: string; password: string };
+       ping: { timestamp: number };
+   }
+   function send<M extends keyof RpcParamsMap>(method: M, params: RpcParamsMap[M]): void {}
+   // send('login', { timestamp: 1 }) -> 直接编译报错！
+   ```
+
+2. **从现有函数或类上“反抠”类型**：
+   - `ReturnType<typeof setTimeout>`：提取 `setTimeout` 返回值的类型（跨 Node / 浏览器环境写定时器句柄最稳妥）。
+   - `ConstructorParameters<typeof SessionManager>[0]`：提取 `SessionManager` 构造函数参数元组的第 `0` 个参数类型（不用额外导出内部 Config 接口也能保持类型同步）。
+
+## 自引用泛型约束 `T extends Valid<T>` 与 `string extends K`
+
+在 `StorageClient` 的 `insert<T extends ValidSqlRecord<T>>(table: string, data: T)` 中出现了两个进阶技巧：
+
+1. **为什么 `IsOptionalProperty` 要在前面多加一句 `string extends K ? false : ...`？**
+   - 当传入普通接口 `{ id: number; note?: string }` 时，`K` 是具体字面量 `'id'` 或 `'note'`，`string` 全集不可能赋值给单个字面量（`string extends 'id'` 为 `false`），走后面的 `Record<never, never> extends Pick<T, K>` 正常识别可选键。
+   - 但如果有人传入宽泛字典 `Record<string, unknown>`，此时 `K` 本身就是 `string`（`string extends string` 为 `true`）！由于 `{}` 可以赋值给 `Record<string, unknown>`，如果不提前拦截，后面的 `Pick` 判空会把宽泛索引签名误判成“可选属性”。
+
+2. **自引用约束 `T extends ValidSqlRecord<T>`**（类似 C++ 的 CRTP 奇异递归模板模式）：
+   拿调用方传入的对象 `T` 自身的键名集合（`keyof T`）映射出一张“每个属性都必须是合法 `SqlValue`”的对照表，再反过来约束 `T` 自己，从而在编译期精准揪出哪个字段塞了不支持存入 SQLite 的嵌套对象。
+
+## Promise 链式互斥锁与确定赋值断言 `!:`
+
+1. **为什么单线程 JS 也需要互斥锁？**
+   JS 主线程虽然同一时刻只跑一行同步代码，但一旦遇到 `await`（网络请求、磁盘/Git 子进程），当前协程就会挂起让出主线程。如果两个请求同时处理同一个 `bugId`，就会在 `await` 空隙交叉重入导致状态错乱。
+   JS 没有阻塞线程的 `std::mutex`，标准做法是用 `Map<string, Promise<void>>` 把同一个 key 的异步任务串成一条“排队等前一个人解锁”的 Promise 链：
+
+```TypeScript
+private readonly locks = new Map<string, Promise<void>>();
+
+private async withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(key) ?? Promise.resolve();
+    let release!: () => void; // !: 确定赋值断言
+    const current = new Promise<void>((resolve) => {
+        release = resolve;    // new Promise 的回调是同步立刻执行的！
+    });
+    this.locks.set(key, current);
+
+    await previous;           // 排队等待上一个持有者调 release()
+    try {
+        return await task();
+    } finally {
+        if (this.locks.get(key) === current) {
+            this.locks.delete(key);
+        }
+        release();            // 放行队列里的下一个等待者
+    }
+}
+```
+
+2. **`let release!: () => void` 里的 `!:` 是什么？**
+   叫**确定赋值断言（Definite Assignment Assertion）**。TS 编译器的静态流分析看不出 `new Promise((resolve) => ...)` 传入的回调会在构造瞬间同步执行，不加 `!` 会报错“使用前可能未赋值”；加上 `!:` 就是由开发者向编译器担保它在使用前一定已经初始化。
+
+## 异步协作三件套：`pendingRpcs` 配对表、`async function*` 流拼接、`void` 后台调用
+
+1. **单向通道变 RPC（`pendingRpcs` 挂起表）**：
+   WebSocket 原生只有单向 `send()`，没法直接 `await` 对端回包。通用模式是生成唯一 `requestId`，把 `new Promise` 掏出来的 `{ resolve, reject, timer }` 存进 `Map<requestId, Entry>`；等 `onmessage` 收到带相同 `requestId` 的响应帧时，从 `Map` 取出并调用 `resolve(payload)`（断线或超时则统一 `reject`）。
+
+2. **异步生成器无缝拼流（`async function*`）**：
+   网络流（Stream）只能单向消费一次、不能倒带。当需要先“偷读”前 64KB 字节（`prefix`）检查是不是报错 JSON/HTML、确认正常后再把完整文件流落盘时，可以用 `Readable.from((async function* () { yield prefix; while (...) yield chunk; })())` 把已读出的头部内存块和剩余未读流重新缝合成一条完整的 `Readable` 流。
+
+3. **`void asyncFn()` 显式后台脱钩**：
+   在表达式前加 `void` 会执行该表达式并强行把返回值丢弃为 `undefined`。对返回 `Promise` 的异步函数写 `void runPollCycle()`（配合内部自带 `try/catch`），专门用来向阅读者和 ESLint（`no-floating-promises`）表明：“这里是有意在后台触发异步任务，不是漏写了 `await`”。
