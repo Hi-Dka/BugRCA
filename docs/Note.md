@@ -506,3 +506,64 @@ private async withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
 
 3. **`void asyncFn()` 显式后台脱钩**：
    在表达式前加 `void` 会执行该表达式并强行把返回值丢弃为 `undefined`。对返回 `Promise` 的异步函数写 `void runPollCycle()`（配合内部自带 `try/catch`），专门用来向阅读者和 ESLint（`no-floating-promises`）表明：“这里是有意在后台触发异步任务，不是漏写了 `await`”。
+
+## infer：条件类型里的“捕获”
+
+`infer` 只能出现在条件类型 `extends` 的右边，意思是：如果能匹配这个形状，就把这个位置的类型取出来并起个名字。可以看成**类型层面的模式匹配**（类似 C++ 模板偏特化）。
+
+```TypeScript
+type MyReturnType<F> = F extends (...args: any[]) => infer R ? R : never;
+type A = MyReturnType<() => Promise<string>>; // Promise<string>
+
+// 配合递归：一直拆到不是 Promise 为止（就是 Awaited 的原理）
+type MyAwaited<T> = T extends Promise<infer U> ? MyAwaited<U> : T;
+type B = MyAwaited<Promise<Promise<number>>>; // number
+```
+
+## 模板字面量类型
+
+和值世界的模板字符串 `` `${a}-${b}` `` 一样，只是作用在类型上。联合类型会自动做笛卡尔积；也可以配合 `infer` 拆字符串。
+
+```TypeScript
+type Event = 'click' | 'hover';
+type Handler = `on${Capitalize<Event>}`; // 'onClick' | 'onHover'
+
+type Pos = `${'top' | 'left'}-${'x' | 'y'}`; // 'top-x' | 'top-y' | 'left-x' | 'left-y'
+
+type Prefix<S> = S extends `${infer P}_${string}` ? P : never;
+type C = Prefix<'user_id'>; // 'user'
+```
+
+## 从一个类型推导出另一个类型
+
+| 目标 | 工具 | 例子 |
+| --- | --- | --- |
+| 改每个属性 | 映射类型 | `{ [K in keyof T]?: T[K] }` 就是 `Partial` |
+| 筛选属性 | 映射 + `as` 重映射 | 去掉所有函数属性 |
+| 按条件选类型 | 条件类型 | `T extends string ? A : B` |
+| 取出内部类型 | `infer` | 取函数返回值、数组元素 |
+| 改属性名 | 映射 + 模板字面量 | `{ [K in keyof T as `get${Capitalize<K & string>}`]: T[K] }` |
+
+`parse.ts` 里的 `ShapeOf<T>` 就是这一类：从数据类型 `T` 推出 parser 的形状。
+
+## 递归条件类型
+
+条件类型里引用自己，用来处理嵌套结构。匹配到就继续拆，匹配不到就返回（类比 C++ 的模板递归）。
+
+```TypeScript
+type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
+```
+
+## 可辨识联合与函数重载（补充）
+
+- 可辨识联合的核心是“共同的字面量字段 + 联合”；`switch` 里 `never` 兜底只是用法之一，作用是新增成员时编译器报错。
+- 函数重载：对外可见的是多个声明，实现签名对外不可见；很多时候可用泛型 + 条件类型替代，不要滥用。
+
+## 练习：从 parser 推回数据类型
+
+`ShapeOf<T>` 是“数据类型 → parser”，反过来“parser → 数据类型”就是 zod 里 `z.infer<>` 的原理：
+
+```TypeScript
+type UnwrapParser<P> = P extends Parser<infer T> ? T : never;
+// 进阶：给一个 shape 对象，推出解析后的对象类型 ShapeResult<S>
+```
