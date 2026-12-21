@@ -18,6 +18,8 @@
   - 2.3 条件展开 `...(cond ? { key } : {})` 与可选属性陷阱
   - 2.4 遍历对象与数组：`for...of`、`for...in` 与 `Object.entries()`
   - 2.5 `Number.isFinite` 与全局 `isFinite`
+  - 2.6 闭包（Closure）与 `this` 绑定规则
+  - 2.7 `using` 与 `Symbol.dispose`：TS 版的 C++ RAII
 - [3. TypeScript 类型系统基础](#3-typescript-类型系统基础)
   - 3.1 字面量类型、`as const` 与 `T[number]`
   - 3.2 `(string & {})`：保留字面量自动补全的黑魔法
@@ -26,6 +28,7 @@
   - 3.5 结构化类型的注意点
   - 3.6 “泛型函数”和“泛型类型里的函数”
   - 3.7 函数重载（编译期多签名 vs 运行时单实现）
+  - 3.8 `satisfies` 运算符：校验类型但不丢失精确推导
 - [4. 类型推导与类型体操](#4-类型推导与类型体操)
   - 4.1 总览：从一个类型推导出另一个类型
   - 4.2 `extends`（约束与判断）与 `keyof`
@@ -37,10 +40,18 @@
   - 4.8 递归条件类型
   - 4.9 自引用泛型约束 `T extends Valid<T>` 与 `string extends K`
   - 4.10 练习：从 parser 推回数据类型
+  - 4.11 分布式条件类型与 `[T] extends [U]`
+  - 4.12 协变与逆变：为什么回调函数参数经常报错
 - [5. 异步并发与项目实战模式](#5-异步并发与项目实战模式)
   - 5.1 `setTimeout` 与 `AbortSignal.any`
   - 5.2 Promise 链式互斥锁与确定赋值断言 `!:`
   - 5.3 异步协作三件套：`pendingRpcs` 配对表、`async function*` 流拼接、`void` 后台调用
+  - 5.4 Event Loop：微任务、宏任务与主线程阻塞
+  - 5.5 异步编排原语与异常安全（`Promise.all*`、`unhandledRejection`、`catch (err: unknown)`）
+- [6. 模块系统与工程化](#6-模块系统与工程化)
+  - 6.1 ESM 与 CommonJS 核心差异
+  - 6.2 `tsconfig` 模块解析与 `verbatimModuleSyntax`
+  - 6.3 `package.json` 的 `exports` 与 `.d.ts` 分发
 
 ---
 
@@ -201,6 +212,74 @@ const response = await fetch(url, {
 
 - `Number.isFinite(x)`：**不做隐式类型转换**，只有实实在在的有限数字返回 `true`，遇到 `NaN`、`Infinity`、`-Infinity` 或非数字（如 `'123'`）一律返回 `false`。
 - 全局 `isFinite('123')`：会先把字符串转成数字再判断并返回 `true`，不如 `Number.isFinite` 严格安全。
+
+### 2.6 闭包（Closure）与 `this` 绑定规则
+
+#### 闭包：按词法引用捕获，靠 GC 保活
+
+在 JS 里，内部函数只要引用了外层函数的局部变量，就会把这些变量的引用打包带走，形成**闭包**。
+
+- **类比 C++**：类似 lambda 的引用捕获 `[&]`，但因为 JS 有垃圾回收（GC），被闭包捕获的变量会自动提升到堆上存活，外层函数返回后也**不会悬空引用**。
+- **反面陷阱（内存驻留）**：如果一个长期存活的监听器 / 定时器闭包无意中捕获了外层作用域里的大对象（如 50MB 的 `Buffer`），只要监听器不解绑，这个大对象就永远无法被 GC 回收。
+
+#### `this` 的 4 条决定规则（与 C++ 最大差异之一）
+
+C++ 成员函数里的 `this` 在编译期就绑定死了；JS 普通函数的 `this` 却是**在调用那一刻由“怎么调它”动态决定的**：
+
+| 调用方式 | 示例 | `this` 指向 |
+| :--- | :--- | :--- |
+| 1. 方法调用（隐式绑定） | `client.send()` | 点号 `.` 前面的对象（`client`） |
+| 2. 脱离对象裸调（最常见坑） | `const fn = client.send; fn()` | 严格模式下为 `undefined`（直接 `TypeError`） |
+| 3. 显式绑定 | `fn.call(client, a)` / `fn.apply(client, [a])` / `fn.bind(client)` | 手动指定的第一个参数 `client` |
+| 4. 箭头函数（词法 `this`） | `() => client.send()` | **没有自己的 `this`**，永远沿用定义时外层的 `this` |
+
+```ts
+class Timer {
+    private count = 0;
+
+    tick(): void {
+        this.count += 1;
+    }
+
+    start(): void {
+        // ❌ 直接传方法引用会丢失 this（调用时变成裸调，this === undefined）
+        // setTimeout(this.tick, 100);
+
+        // ✅ 用箭头函数包一层，或提前 bind
+        setTimeout(() => this.tick(), 100);
+    }
+}
+```
+
+### 2.7 `using` 与 `Symbol.dispose`：TS 版的 C++ RAII
+
+C++ 靠局部对象析构函数实现 RAII（出作用域自动解锁、关文件）；传统 JS 只能手写冗长的 `try { ... } finally { ... }`。
+
+TypeScript 5.2+（对应 TC39 Explicit Resource Management 提案）引入了 `using` 和 `await using`：
+
+- `using x = ...`：要求对象实现 `[Symbol.dispose](): void`，离开当前代码块（无论正常 `return` 还是抛异常）自动同步调用释放。
+- `await using x = ...`：要求对象实现 `[Symbol.asyncDispose](): Promise<void>`，离开作用域时自动 `await` 异步释放（如关闭网络连接、刷盘）。
+- 同一作用域声明多个 `using` 时，与 C++ 析构顺序一致，按**后进先出（LIFO）**依次清理。
+
+```ts
+function acquireFile(path: string): { path: string; [Symbol.dispose](): void } {
+    console.log(`open ${path}`);
+    return {
+        path,
+        [Symbol.dispose]() {
+            console.log(`close ${path}`);
+        },
+    };
+}
+
+function work(): void {
+    using file = acquireFile('/tmp/a.log');
+    // 无论这里正常 return 还是 throw Error，退出 work() 前必然执行 close
+    console.log(`use ${file.path}`);
+}
+```
+
+> 运行时提示：Node 24+ 已原生支持 `Symbol.dispose`；如果在更旧的 Node 版本或需要降级编译的环境下使用，需在 `tsconfig.json` 的 `lib` 中包含 `esnext.disposable` 并确保目标运行环境具备 polyfill。
 
 ---
 
@@ -395,6 +474,44 @@ async function openSession(
 
 > 补充：函数重载对外可见的是多个声明，实现签名对外不可见；很多时候可用泛型 + 条件类型替代，不要滥用。
 
+### 3.8 `satisfies` 运算符：校验类型但不丢失精确推导
+
+以前给配置对象做类型约束时，总有一个两难选择：
+- **写类型标注 `: Type`**：能检查字段有没有写错，但会把值的类型**拓宽**成 `Type`，丢失具体字段名和具体字面量类型。
+- **不写标注 / 写 `as const`**：保留了精确类型，但拼错字段名时编译器不会提前提醒。
+
+TS 4.9 引入的 `satisfies` 完美兼顾两者——**“帮我校验它满足某个约束，但不要改变它原本推导出的精确类型”**，且纯编译期零运行时开销：
+
+```ts
+type RouteConfig = Record<string, string | { path: string; auth: boolean }>;
+
+// 1. 类型标注：校验了结构，但 routes.home 退化成 string | { ... }，不能直接调 .toUpperCase()
+const r1: RouteConfig = {
+    home: '/',
+    admin: { path: '/admin', auth: true },
+};
+// r1.home.toUpperCase(); // ❌ 报错：可能是对象
+
+// 2. satisfies：既校验所有项都符合 RouteConfig，又保留精确推导！
+const r2 = {
+    home: '/',
+    admin: { path: '/admin', auth: true },
+} satisfies RouteConfig;
+
+r2.home.toUpperCase(); // ✅ TS 明确知道 r2.home 是 string
+r2.admin.auth;         // ✅ TS 明确知道 r2.admin 是 { path: string; auth: boolean }
+// r2.unknownKey;      // ❌ 报错：不存在该属性（键名集合也没丢）
+```
+
+对比常见关键字的选择：
+
+| 写法 | 是否做编译期校验 | 是否保留精确类型 | 适用场景 |
+| :--- | :---: | :---: | :--- |
+| `const x: T = val` | 是 | 否（拓宽为 `T`） | 需要刻意向上转型为抽象接口 |
+| `val as T` | **否**（强制断言，绕过检查） | 否（强行变成 `T`） | 万不得已时手动兜底（尽量少用） |
+| `val satisfies T` | 是 | **是** | 配置表、映射字典、既要防拼错又要精确推导 |
+| `val as const satisfies T` | 是 | **是（锁定只读字面量）** | 常量枚举表 + 协议校验（如路由表、错误码表） |
+
 ---
 
 ## 4. 类型推导与类型体操
@@ -575,6 +692,91 @@ type UnwrapParser<P> = P extends Parser<infer T> ? T : never;
 // 进阶：给一个 shape 对象，推出解析后的对象类型 ShapeResult<S>
 ```
 
+### 4.11 分布式条件类型与 `[T] extends [U]`
+
+写类型体操最容易踩的“隐形规则”之一：**分布式条件类型（Distributive Conditional Types）**。
+
+当**同时满足**以下两个条件时：
+1. 条件类型 `extends` 左边是一个**裸类型参数**（直接写 `T`，没有包在数组、元组或泛型里）；
+2. 传入的 `T` 是一个**联合类型**（如 `string | number`）；
+
+TypeScript 会自动把联合类型**拆成单个成员分别计算**，再把结果重新联合成一个新的联合类型：
+
+```ts
+type ToArray<T> = T extends unknown ? T[] : never;
+
+// 因为 T 是裸类型参数，传入 string | number 会被拆开分发：
+// ToArray<string> | ToArray<number>  ===>  string[] | number[]
+type A = ToArray<string | number>; // string[] | number[]
+```
+
+内置工具类型 `Exclude<T, U>` 正是利用了这个机制：
+
+```ts
+type MyExclude<T, U> = T extends U ? never : T;
+// MyExclude<'a' | 'b' | 'c', 'a'>
+// 展开为：('a' extends 'a' ? never : 'a') | ('b' extends 'a' ? never : 'b') | ('c' extends 'a' ? never : 'c')
+// 结果：never | 'b' | 'c' === 'b' | 'c'
+```
+
+#### 如何关闭分发？两边套 `[...]`
+
+如果你希望把 `string | number` 当成一个整体判断，而不是拆开处理，只要把 `T` 包进单元素元组里（让它不再是“裸类型参数”）：
+
+```ts
+type ToArrayNonDist<T> = [T] extends [unknown] ? T[] : never;
+type B = ToArrayNonDist<string | number>; // (string | number)[]
+```
+
+#### 经典坑：`never` 在分布式条件类型里会直接消失
+
+在类型集合里，`never` 是**零个成员的空联合类型**。分发时遍历 0 次，整个条件类型连分支都不进，直接返回 `never`：
+
+```ts
+type IsNeverBad<T> = T extends never ? true : false;
+type X = IsNeverBad<never>;  // ❌ 结果是 never，不是 true！
+
+type IsNeverGood<T> = [T] extends [never] ? true : false;
+type Y = IsNeverGood<never>; // ✅ 结果是 true
+```
+
+### 4.12 协变与逆变：为什么回调函数参数经常报错
+
+在开启 `strict: true`（包含 `strictFunctionTypes: true`）后，写事件总线、回调注册表时经常遇到“明明子类型兼容，为什么赋值报错？”——核心原因在于**返回值协变、参数逆变**。
+
+假设 `Dog` 是 `Animal` 的子类型（`Dog extends Animal`，即每条狗都是动物，且多一个 `bark()` 方法）：
+
+1. **返回值 / 只读属性是协变（Covariant，方向相同）**：
+   - `() => Dog` 可以赋值给 `() => Animal`。
+   - 直觉：调用方期待拿到一只 `Animal`，你返回一只 `Dog`，完全安全。
+
+2. **函数参数是逆变（Contravariant，方向相反）**：
+   - `(a: Animal) => void` 可以赋值给 `(d: Dog) => void`（能处理任何动物的函数，自然能处理狗）。
+   - **反过来不行**：`(d: Dog) => void` **不能**赋值给 `(a: Animal) => void`！
+   - 直觉：如果注册表承诺传给回调一只 `Animal`，运行时真塞进一只 `Cat`，只懂处理 `Dog` 的回调一调 `d.bark()` 就会当场崩溃。
+
+```ts
+interface Animal { name: string }
+interface Dog extends Animal { bark(): void }
+
+type AnimalHandler = (a: Animal) => void;
+type DogHandler = (d: Dog) => void;
+
+const handleAnimal: AnimalHandler = (a) => console.log(a.name);
+const handleDog: DogHandler = (d) => d.bark();
+
+const h1: DogHandler = handleAnimal;    // ✅ 逆变安全：能处理所有 Animal，就能处理 Dog
+// const h2: AnimalHandler = handleDog; // ❌ 报错：如果运行时传了 Cat，d.bark() 会炸
+```
+
+#### 工程里的两大高频撞墙现场
+
+1. **统一回调容器**：
+   想把 `(e: BugEvent) => void` 放进 `Map<string, (e: unknown) => void>` 会触发逆变报错（因为 `unknown` 是最宽的父类型，按逆变要求，放进去的回调必须能接受任意 `unknown`）。
+   - **规范解法**：对外暴露泛型注册方法 `on<K extends keyof EventMap>(event: K, fn: (e: EventMap[K]) => void)` 保证调用方 100% 类型安全，只在容器内部做一次局部受控擦除，并在派发前按事件名收窄。
+2. **联合函数调用参数坍缩为 `never`**：
+   如果有两个函数组成的联合类型 `((x: string) => void) | ((x: number) => void)`，直接调用它时，TS 要求入参必须**同时满足**所有可能函数的参数类型——`string & number` 的交集直接坍缩为 `never`，导致传什么都报错。这也是写事件派发器时必须用泛型索引 `EventMap[K]`（见 4.5）而不是宽联合类型的根本原因。
+
 ---
 
 ## 5. 异步并发与项目实战模式
@@ -626,3 +828,150 @@ type UnwrapParser<P> = P extends Parser<infer T> ? T : never;
 
 3. **`void asyncFn()` 显式后台脱钩**：
    在表达式前加 `void` 会执行该表达式并强行把返回值丢弃为 `undefined`。对返回 `Promise` 的异步函数写 `void runPollCycle()`（配合内部自带 `try/catch`），专门用来向阅读者和 ESLint（`no-floating-promises`）表明：“这里是有意在后台触发异步任务，不是漏写了 `await`”。
+
+### 5.4 Event Loop：微任务、宏任务与主线程阻塞
+
+对有 C++ 多线程背景的开发者来说，Node.js 的并发模型可以类比为：**单线程 `Boost.Asio io_context` + 协作式协程（`async/await`）**。底层 I/O（网络、文件、定时器）由 libuv / OS 异步等待，但你的所有 JS/TS 业务代码都在**同一条主线程**上串行执行。
+
+#### 一轮 Tick 的调度顺序
+
+```text
+  +--------------------+
+  |  当前同步调用栈清空  |
+  +---------+----------+
+            |
+            v
+  +--------------------------------------------------+
+  |  清空【全部】微任务队列 (Microtask Queue)          |
+  |  - Promise.then / catch / finally                |
+  |  - await 后面的续体代码                           |
+  |  - queueMicrotask()                              |
+  |  (注意：执行微任务期间新产生的微任务也会当场清完！)  |
+  +---------+----------------------------------------+
+            |
+            v
+  +--------------------------------------------------+
+  |  取【一个】到期的宏任务 (Macrotask / I/O 阶段)     |
+  |  - setTimeout / setInterval                      |
+  |  - Socket / HTTP / 文件 I/O 回调                 |
+  +---------+----------------------------------------+
+            |
+            +---------> 回到顶部，再次清空全部微任务
+```
+
+经典面试 / 排查验证题：
+
+```ts
+console.log('1: sync');
+setTimeout(() => console.log('4: macrotask (timer)'), 0);
+Promise.resolve().then(() => console.log('3: microtask (promise)'));
+console.log('2: sync');
+// 输出顺序永远是：1 -> 2 -> 3 -> 4
+```
+
+#### C++ 开发者最容易踩的两条并发铁律
+
+1. **主线程没有时间片抢占，CPU 密集循环会冻结整个服务**：
+   写一个耗时 2 秒的同步大循环、巨型正则回溯或大体积同步加密，期间所有 HTTP 请求、WebSocket 心跳、定时超时全部卡死。
+   - 解决路径：轻量计算可分片 `await new Promise((r) => setImmediate(r))` 让出事件循环；真正的 CPU 密集型工作交给 `worker_threads`（Node 多线程）或下沉到 C++ 服务 / N-API 原生插件。
+2. **微任务饥饿（Microtask Starvation）**：
+   因为每轮必须把微任务队列**彻底清空**才去处理 I/O 和定时器，如果写出无限递归 `Promise.resolve().then(loop)`，事件循环就会永远卡在微任务阶段，连 `setTimeout` 和网络收包都进不来。
+
+### 5.5 异步编排原语与异常安全（`Promise.all*`、`unhandledRejection`、`catch (err: unknown)`）
+
+#### 1. 四大并发组合器对比
+
+| API | 行为特点 | 典型适用场景 |
+| :--- | :--- | :--- |
+| `Promise.all(list)` | 全部成功才返回结果数组；**任一失败立即 reject**（短路） | 强依赖的并行查询（缺一个就无法继续） |
+| `Promise.allSettled(list)` | 永远等待全部结束，返回每项 `{ status: 'fulfilled' \| 'rejected', ... }` | 批量通知、多路清理、允许部分失败的聚合任务 |
+| `Promise.race(list)` | 谁最先落地（无论成功或失败）就取谁的结果 | 超时竞争、多源竞速 |
+| `Promise.any(list)` | 谁最先**成功**就取谁；全部失败才抛 `AggregateError` | 多备用节点容灾请求 |
+
+> 注意：`Promise.race` 或 `Promise.all` 提前返回后，**其他还在跑的异步任务并不会自动取消**！真正需要中断底层请求或子进程，必须配合 5.1 的 `AbortController` / `AbortSignal` 传递取消信号。
+
+#### 2. `unhandledRejection`：没接住的异步异常会直接杀进程
+
+在现代 Node.js（v15+ 默认行为）中，如果一个 Promise 变成 rejected 状态，但在当前事件循环结束前没有任何 `.catch()` 或 `try { await ... } catch` 接住它，Node 会触发 `unhandledRejection` 并**直接崩溃退出整个进程**。
+
+这也是为什么：
+- 像 5.3 里用 `void runPollCycle()` 脱离调用链后台运行时，函数内部**必须自带顶层 `try / catch`**；
+- 不要先创建 Promise 晾在一边、隔了几个 `await` 之后再去 `await` 它（如果它提前 reject 了，在挂上 `await` 之前就会先触发 `unhandledRejection`）。
+
+#### 3. `catch (err: unknown)` 与错误链 `cause`
+
+JS 允许 `throw` 任何值（比如 `throw 'failed'` 或 `throw 404`，不一定是 `Error` 实例）。在 `strict` 模式下（`useUnknownInCatchVariables: true`），`catch (err)` 捕获到的默认类型是 `unknown` 而非 `any`：
+
+```ts
+try {
+    await doSomething();
+} catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    // 推荐通过 ES2022 的 { cause: err } 保留底层原始堆栈，方便排查根因
+    throw new Error(`执行失败: ${message}`, { cause: err });
+}
+```
+
+---
+
+## 6. 模块系统与工程化
+
+写完单文件语法只是第一步，独立起一个 Node.js / TS 项目时，80% 的配置报错都来自“模块系统 + `tsconfig` + `package.json`”三者没对齐。
+
+### 6.1 ESM 与 CommonJS 核心差异
+
+JavaScript 历史上存在两套模块标准：
+
+| 维度 | ESM（ECMAScript Modules，现代标准） | CommonJS（CJS，早期 Node 默认） |
+| :--- | :--- | :--- |
+| 语法 | `import x from './a'` / `export const ...` | `const x = require('./a')` / `module.exports = ...` |
+| 加载时机 | **编译期静态解析**（支持 Tree-shaking、顶层 `await`） | **运行时动态执行**（同步读取，可写在 `if` 里） |
+| 开启方式 | `package.json` 设置 `"type": "module"`，或文件用 `.mjs` | 默认（无 `"type"`）或 `"type": "commonjs"` / `.cjs` |
+| 路径变量 | 无 `__dirname`，用 `import.meta.dirname`（Node 20.11+）或 `fileURLToPath(import.meta.url)` | 原生提供 `__dirname`、`__filename` |
+
+- **互操作规律**：ESM 可以直接 `import` CJS 模块；反过来，CJS 传统上只能用异步 `await import('esm-pkg')` 加载 ESM（Node 22+ 才逐步支持同步 `require()` 无顶层 `await` 的 ESM）。
+- **新项目建议**：统一使用 ESM（就像本仓库 `package.json` 里的 `"type": "module"`）。
+
+### 6.2 `tsconfig` 模块解析与 `verbatimModuleSyntax`
+
+可以用 C++ 的构建概念来类比 TypeScript 产物：
+- `.ts`：带类型的源码；
+- `.js`：擦除类型后真正交给 Node / 浏览器运行的产物；
+- `.d.ts`：**类型声明文件（等价于 C++ 的 `.h` 头文件）**，供下游 TS 项目做编译期类型检查和 IDE 补全，运行时完全不需要。
+
+几个最容易踩坑的 `tsconfig.json` 核心开关：
+
+1. **`moduleResolution`（编译器如何找模块）**：
+   - `"bundler"`（本仓库使用）：面向现代打包器或直接执行器（`tsx`、esbuild、Vite），允许写 `import { foo } from './foo'`，不需要手写 `.js` 后缀。
+   - `"nodenext"`：严格模拟 Node.js 原生 ESM 解析规则——即使源文件是 `foo.ts`，相对导入也**必须写成 `import { foo } from './foo.js'`**（因为 `tsc` 编译后不会帮你改写导入路径里的后缀）。
+2. **`verbatimModuleSyntax: true`（本仓库已开启）**：
+   - 强制规定：**只用于类型标注的符号，必须写成 `import type { User } from './types'`**（或行内 `import { type User, createUser }`）。
+   - 原因：像 `tsx` / esbuild 这类单文件转译器不做跨文件类型分析，如果不显式标 `type`，它们分不清某个导入是“纯类型（应删除）”还是“带副作用的值（需保留）”，很容易在运行时引发循环依赖或模块找不到报错。
+3. **`noEmit: true` vs 生成产物**：
+   - 用 `tsx` / Vite 运行时，`tsc --noEmit` 只负责纯类型检查；如果发布给别的项目直接用 `node` 跑，则需要关闭 `noEmit` 并开启 `declaration: true` 同时输出 `.js` + `.d.ts`。
+
+### 6.3 `package.json` 的 `exports` 与 `.d.ts` 分发
+
+当你把一套 TS 代码封装成内部 SDK、公共工具包或 CLI 分发给其他项目时，现代标准是用 `package.json` 的 `exports` 字段精确声明对外边界（取代老旧的 `main` 字段）：
+
+```json
+{
+  "name": "@myorg/rpc-sdk",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js"
+    }
+  }
+}
+```
+
+这样做有三个工程好处：
+1. **封装内部实现**：未列入 `exports` 的 `./dist/internal/*` 文件外部无法直接 `import`，相当于 C++ 库只对外暴露公开头文件。
+2. **类型与实现精确绑定**：`types` 条件必须放在最前面，确保 TS 编译器能为每个子路径准确匹配对应的 `.d.ts`。
+3. **支持多入口与双模块格式**：必要时可以在同一条规则下同时提供 `"import"`（ESM）和 `"require"`（CJS）产物路径，让消费方无感接入。
