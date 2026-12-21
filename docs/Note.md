@@ -78,28 +78,31 @@ function good({ a }: { a: number }) {}
 
 跟 `...`（展开 vs 剩余）一样，花括号 `{ key: x }` 也要先分清**类型世界还是值世界**，再分清**给出数据还是接收数据**：
 
-| 写法示例 | 所在世界 / 位置 | 本质 | 含义与数据流向 |
-| :--- | :--- | :--- | :--- |
-| `function fn(): { siteBaseUrl: URL }` | 类型世界（函数签名、变量声明、`interface`） | TS 类型标注 | `URL` 是**类型**，约束对象必须有 `siteBaseUrl` 属性 |
-| `return { normalized, siteBaseUrl: parsed }` | 值世界 · 给出端（`=` 右边、`return` 后面） | 构造新对象 | **从右往左装**：把已有变量 `parsed` 的值，放进新对象的 `siteBaseUrl` 属性 |
-| `const { siteBaseUrl: parsed } = obj` | 值世界 · 接收端（`=` 左边、函数形参） | 解构重命名 | **从左往右拆**：取出 `obj.siteBaseUrl`，存进新建的局部变量 `parsed` |
+| 写法示例                                       | 所在世界 / 位置                                 | 本质        | 含义与数据流向                                                                      |
+| :--------------------------------------------- | :---------------------------------------------- | :---------- | :---------------------------------------------------------------------------------- |
+| `function fn(): { siteBaseUrl: URL }`        | 类型世界（函数签名、变量声明、`interface`）   | TS 类型标注 | `URL` 是**类型**，约束对象必须有 `siteBaseUrl` 属性                       |
+| `return { normalized, siteBaseUrl: parsed }` | 值世界 · 给出端（`=` 右边、`return` 后面） | 构造新对象  | **从右往左装**：把已有变量 `parsed` 的值，放进新对象的 `siteBaseUrl` 属性 |
+| `const { siteBaseUrl: parsed } = obj`        | 值世界 · 接收端（`=` 左边、函数形参）        | 解构重命名  | **从左往右拆**：取出 `obj.siteBaseUrl`，存进新建的局部变量 `parsed`       |
 
 一句记忆：在 `return { ... }` 或 `const obj = { ... }` 里创建对象时，里面永远是 JS 值世界（只能写 `属性名: 值`）；如果把变量本身直接改名成 `siteBaseUrl`，就可以和 `normalized` 一样简写成 `return { normalized, siteBaseUrl }`。
 
 ### 1.3 `=>` 在值世界和类型世界的区别
 
 1. **值世界：箭头函数（Lambda 函数）**
+
    - **表达式体（无 `{}`）**：`() => timeoutController.abort()` 自带隐式 `return`，执行 `abort()` 并返回它的返回值（`undefined`）；**注意带括号 `()` 才会调用，不带括号只是返回方法本身**。
    - **代码块体（有 `{}`）**：`(): void => { clearTimeout(timer); }` 不自动 `return`，只执行语句，适合返回 `void` 的纯副作用操作。
    - 传给 `setTimeout(() => timeoutController.abort(), ms)` 时不能省略外层箭头函数：加括号直接传会立刻执行，不加括号直接传 `timeoutController.abort` 会丢失 `this` 指向。
-
 2. **类型世界：函数类型签名**
+
    ```ts
    private readonly getToken: (() => string | undefined) | undefined;
    ```
+
    - 冒号 `:` 右边全是 TS 类型：`() => string | undefined` 表示“无参且返回 `string | undefined` 的函数类型”；
    - 外层括号 `(...) | undefined` 表示 `getToken` 这个字段**本身**也可能是 `undefined`（如果不加外层括号，会变成“一定是函数，返回值多了一个 `| undefined`”）；
-   - 所以使用时要用可选链调用：`this.getToken?.()`。
+   - 之所以要这样写，是因为开启了 `strict`（含 `strictNullChecks`）：字段未初始化时类型不会自动带 `undefined`，必须显式声明 `| undefined`；如果关闭严格空值检查，就既不需要外层括号，也不需要多写一个 `| undefined`；
+   - 所以在严格模式下使用时要用可选链调用：`this.getToken?.()`。
 
 ### 1.4 运算符重载般的视觉错觉（`|`、`&`、`in`）
 
@@ -226,12 +229,12 @@ const response = await fetch(url, {
 
 C++ 成员函数里的 `this` 在编译期就绑定死了；JS 普通函数的 `this` 却是**在调用那一刻由“怎么调它”动态决定的**：
 
-| 调用方式 | 示例 | `this` 指向 |
-| :--- | :--- | :--- |
-| 1. 方法调用（隐式绑定） | `client.send()` | 点号 `.` 前面的对象（`client`） |
-| 2. 脱离对象裸调（最常见坑） | `const fn = client.send; fn()` | 严格模式下为 `undefined`（直接 `TypeError`） |
-| 3. 显式绑定 | `fn.call(client, a)` / `fn.apply(client, [a])` / `fn.bind(client)` | 手动指定的第一个参数 `client` |
-| 4. 箭头函数（词法 `this`） | `() => client.send()` | **没有自己的 `this`**，永远沿用定义时外层的 `this` |
+| 调用方式                     | 示例                                                                     | `this` 指向                                                |
+| :--------------------------- | :----------------------------------------------------------------------- | :----------------------------------------------------------- |
+| 1. 方法调用（隐式绑定）      | `client.send()`                                                        | 点号 `.` 前面的对象（`client`）                          |
+| 2. 脱离对象裸调（最常见坑）  | `const fn = client.send; fn()`                                         | 严格模式下为 `undefined`（直接 `TypeError`）             |
+| 3. 显式绑定                  | `fn.call(client, a)` / `fn.apply(client, [a])` / `fn.bind(client)` | 手动指定的第一个参数 `client`                              |
+| 4. 箭头函数（词法 `this`） | `() => client.send()`                                                  | **没有自己的 `this`**，永远沿用定义时外层的 `this` |
 
 ```ts
 class Timer {
@@ -322,19 +325,22 @@ const A = ['active', 'resolved', 'closed'];
 
 1. **如果不写 `(string & {})`，直接写 `'p2p' | 'group' | string` 会怎样？**
    在 TypeScript 的类型集合运算中，`string` 是所有字符串的全集，而 `'p2p'` 和 `'group'` 只是它的两个子集。当你写 `'p2p' | 'group' | string` 时，TS 编译器在内部优化类型时，会直接触发**类型吸收（Type Absorption）**：
+
    ```ts
    type ChatType = 'p2p' | 'group' | string;
    // 编译器化简后的实际类型：string （'p2p' 和 'group' 被完全吞掉了！）
    ```
-   结果就是：虽然代码编译都能通过，但你在写 `chatType: "` 时，IDE 不会给你任何关于 `'p2p'` 或 `'group'` 的智能提示，因为编译器认为它就是一个普通的 `string`。
 
+   结果就是：虽然代码编译都能通过，但你在写 `chatType: "` 时，IDE 不会给你任何关于 `'p2p'` 或 `'group'` 的智能提示，因为编译器认为它就是一个普通的 `string`。
 2. **加上 `(string & {})` 后发生了什么？**
    这利用了 TypeScript 编译器的两个微妙机制：
+
    - `{}` 的含义：在 TS 类型系统中，`{}` 并不代表“空对象”，而是代表“除了 `null` 和 `undefined` 之外的所有非空值”。
    - `string & {}` 的效果：从数学集合上看，所有字符串本来就不是 `null` 或 `undefined`，所以 `string` 和 `{}` 取交集，在类型约束上完全等价于 `string`（任意字符串都能传进去，不会报错）。
    - 骗过编译器化简：因为 `string & {}` 披了一层交叉类型的“外衣”，TS 编译器在计算联合类型时不会立即把它和前面的 `'p2p' | 'group'` 合并吸收！
 
 最终在 IDE 里的体验就变成了：
+
 - **有智能提示**：打字时，IDE 的自动补全列表里会清晰地弹出 `'p2p'` 和 `'group'` 供你选择。
 - **高度可扩展**：如果你业务里遇到飞书 / 钉钉新增的 `'topic_group'` 或自定义类型，直接传 `'custom_type'` 过去，TypeScript 也不会报错。
 
@@ -424,9 +430,9 @@ parseShape<User>(shape);
    ```
 
    在你的代码里使用的是写法 A：
+
    - `<T>` 只是用来规定返回值的类型，它甚至没出现在参数 `(value: unknown, path: string)` 里。
    - 当有人写下 `parseString` 时，`T` 就已经被锁定为 `string` 了，这个函数实际上已经变成了：`(value: unknown, path: string) => string`（它本身就是一个普通的两参数函数，根本不接收 `<T>`）。
-
 2. **在 `parseShape` 里为什么变成了 `unknown`？**
 
    再看 `parseShape` 内部这几行：
@@ -445,6 +451,7 @@ parseShape<User>(shape);
    ```
 
    这里发生了两件事：
+
    - **类型被统一擦除为 `unknown`**：在 `for` 循环里，对象有十几个字段（有的返回 `number`，有的返回 `string`，有的返回 `boolean`），为了能在同一个循环里统一处理，作者用 `as Array<[string, Parser<unknown> | OptionalParser<unknown>]>` 把所有字段的 `<T>` 统一视作 `<unknown>`。
    - **直接传两个普通参数即可**：既然 `spec.parse` 的类型已经是 `Parser<unknown>`（也就是 `(value: unknown, path: string) => unknown`），调用它时只需要按照它的签名传入 `rawField` 和 `fieldPath` 这两个值就行，返回值会作为 `unknown` 存进 `result[key]`（因为 `result` 的类型本来就是 `Record<string, unknown>`，正好严丝合缝）。
 
@@ -455,6 +462,7 @@ parseShape<User>(shape);
 和 C++ 不同（C++ 编译器会根据不同参数类型生成多个真实符号），JavaScript 运行时根本没有函数重载，同一个名字只能对应**一个**真实函数体。
 
 所以在 TypeScript 里写重载分两段：
+
 1. **重载签名（上面无 `{}` 的几行）**：只活在类型世界，给外部调用方看，用来精确规定“传哪种参数组合 -> 返回哪种具体类型”。
 2. **实现签名（最后带 `{}` 的一行）**：真正干活的 JS 函数体，它的参数和返回值类型必须宽泛到能兼容上面所有重载签名（且外部调用方看不到这一行签名）。
 
@@ -477,6 +485,7 @@ async function openSession(
 ### 3.8 `satisfies` 运算符：校验类型但不丢失精确推导
 
 以前给配置对象做类型约束时，总有一个两难选择：
+
 - **写类型标注 `: Type`**：能检查字段有没有写错，但会把值的类型**拓宽**成 `Type`，丢失具体字段名和具体字面量类型。
 - **不写标注 / 写 `as const`**：保留了精确类型，但拼错字段名时编译器不会提前提醒。
 
@@ -505,12 +514,12 @@ r2.admin.auth;         // ✅ TS 明确知道 r2.admin 是 { path: string; auth:
 
 对比常见关键字的选择：
 
-| 写法 | 是否做编译期校验 | 是否保留精确类型 | 适用场景 |
-| :--- | :---: | :---: | :--- |
-| `const x: T = val` | 是 | 否（拓宽为 `T`） | 需要刻意向上转型为抽象接口 |
-| `val as T` | **否**（强制断言，绕过检查） | 否（强行变成 `T`） | 万不得已时手动兜底（尽量少用） |
-| `val satisfies T` | 是 | **是** | 配置表、映射字典、既要防拼错又要精确推导 |
-| `val as const satisfies T` | 是 | **是（锁定只读字面量）** | 常量枚举表 + 协议校验（如路由表、错误码表） |
+| 写法                         |          是否做编译期校验          |        是否保留精确类型        | 适用场景                                    |
+| :--------------------------- | :--------------------------------: | :----------------------------: | :------------------------------------------ |
+| `const x: T = val`         |                 是                 |       否（拓宽为 `T`）       | 需要刻意向上转型为抽象接口                  |
+| `val as T`                 | **否**（强制断言，绕过检查） |      否（强行变成 `T`）      | 万不得已时手动兜底（尽量少用）              |
+| `val satisfies T`          |                 是                 |          **是**          | 配置表、映射字典、既要防拼错又要精确推导    |
+| `val as const satisfies T` |                 是                 | **是（锁定只读字面量）** | 常量枚举表 + 协议校验（如路由表、错误码表） |
 
 ---
 
@@ -518,13 +527,13 @@ r2.admin.auth;         // ✅ TS 明确知道 r2.admin 是 { path: string; auth:
 
 ### 4.1 总览：从一个类型推导出另一个类型
 
-| 目标 | 工具 | 例子 |
-| :--- | :--- | :--- |
-| 改每个属性 | 映射类型 | `{ [K in keyof T]?: T[K] }` 就是 `Partial` |
-| 筛选属性 | 映射 + `as` 重映射 | 去掉所有函数属性 |
-| 按条件选类型 | 条件类型 | `T extends string ? A : B` |
-| 取出内部类型 | `infer` | 取函数返回值、数组元素 |
-| 改属性名 | 映射 + 模板字面量 | `` { [K in keyof T as `get${Capitalize<K & string>}`]: T[K] } `` |
+| 目标         | 工具                 | 例子                                                           |
+| :----------- | :------------------- | :------------------------------------------------------------- |
+| 改每个属性   | 映射类型             | `{ [K in keyof T]?: T[K] }` 就是 `Partial`                 |
+| 筛选属性     | 映射 + `as` 重映射 | 去掉所有函数属性                                               |
+| 按条件选类型 | 条件类型             | `T extends string ? A : B`                                   |
+| 取出内部类型 | `infer`            | 取函数返回值、数组元素                                         |
+| 改属性名     | 映射 + 模板字面量    | ``{ [K in keyof T as `get${Capitalize<K & string>}`]: T[K] }`` |
 
 `parse.ts` 里的 `ShapeOf<T>` 就是这一类：从数据类型 `T` 推出 parser 的形状。
 
@@ -624,6 +633,7 @@ type CleanType = Exclude<string | undefined, undefined>;
 
 1. **类型字典查表 `MapType[Key]`**（相当于 C++ 模板里的 `Traits<Method>::Params`）：
    把“方法名 -> 参数 / 返回值类型”定义成一张 `interface` 映射表，配合泛型约束 `M extends keyof RequestMap`，就能在调用 `request(method, params)` 时根据传入的字符串字面量自动锁死对应的参数和返回值类型：
+
    ```ts
    interface RpcParamsMap {
        login: { email: string; password: string };
@@ -632,8 +642,8 @@ type CleanType = Exclude<string | undefined, undefined>;
    function send<M extends keyof RpcParamsMap>(method: M, params: RpcParamsMap[M]): void {}
    // send('login', { timestamp: 1 }) -> 直接编译报错！
    ```
-
 2. **从现有函数或类上“反抠”类型**：
+
    - `ReturnType<typeof setTimeout>`：提取 `setTimeout` 返回值的类型（跨 Node / 浏览器环境写定时器句柄最稳妥）。
    - `ConstructorParameters<typeof SessionManager>[0]`：提取 `SessionManager` 构造函数参数元组的第 `0` 个参数类型（不用额外导出内部 Config 接口也能保持类型同步）。
 
@@ -677,9 +687,9 @@ type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonl
 在 `StorageClient` 的 `insert<T extends ValidSqlRecord<T>>(table: string, data: T)` 中出现了两个进阶技巧：
 
 1. **为什么 `IsOptionalProperty` 要在前面多加一句 `string extends K ? false : ...`？**
+
    - 当传入普通接口 `{ id: number; note?: string }` 时，`K` 是具体字面量 `'id'` 或 `'note'`，`string` 全集不可能赋值给单个字面量（`string extends 'id'` 为 `false`），走后面的 `Record<never, never> extends Pick<T, K>` 正常识别可选键。
    - 但如果有人传入宽泛字典 `Record<string, unknown>`，此时 `K` 本身就是 `string`（`string extends string` 为 `true`）！由于 `{}` 可以赋值给 `Record<string, unknown>`，如果不提前拦截，后面的 `Pick` 判空会把宽泛索引签名误判成“可选属性”。
-
 2. **自引用约束 `T extends ValidSqlRecord<T>`**（类似 C++ 的 CRTP 奇异递归模板模式）：
    拿调用方传入的对象 `T` 自身的键名集合（`keyof T`）映射出一张“每个属性都必须是合法 `SqlValue`”的对照表，再反过来约束 `T` 自己，从而在编译期精准揪出哪个字段塞了不支持存入 SQLite 的嵌套对象。
 
@@ -697,6 +707,7 @@ type UnwrapParser<P> = P extends Parser<infer T> ? T : never;
 写类型体操最容易踩的“隐形规则”之一：**分布式条件类型（Distributive Conditional Types）**。
 
 当**同时满足**以下两个条件时：
+
 1. 条件类型 `extends` 左边是一个**裸类型参数**（直接写 `T`，没有包在数组、元组或泛型里）；
 2. 传入的 `T` 是一个**联合类型**（如 `string | number`）；
 
@@ -747,10 +758,11 @@ type Y = IsNeverGood<never>; // ✅ 结果是 true
 假设 `Dog` 是 `Animal` 的子类型（`Dog extends Animal`，即每条狗都是动物，且多一个 `bark()` 方法）：
 
 1. **返回值 / 只读属性是协变（Covariant，方向相同）**：
+
    - `() => Dog` 可以赋值给 `() => Animal`。
    - 直觉：调用方期待拿到一只 `Animal`，你返回一只 `Dog`，完全安全。
-
 2. **函数参数是逆变（Contravariant，方向相反）**：
+
    - `(a: Animal) => void` 可以赋值给 `(d: Dog) => void`（能处理任何动物的函数，自然能处理狗）。
    - **反过来不行**：`(d: Dog) => void` **不能**赋值给 `(a: Animal) => void`！
    - 直觉：如果注册表承诺传给回调一只 `Animal`，运行时真塞进一只 `Cat`，只懂处理 `Dog` 的回调一调 `d.bark()` 就会当场崩溃。
@@ -814,7 +826,6 @@ const h1: DogHandler = handleAnimal;    // ✅ 逆变安全：能处理所有 An
        }
    }
    ```
-
 2. **`let release!: () => void` 里的 `!:` 是什么？**
    叫**确定赋值断言（Definite Assignment Assertion）**。TS 编译器的静态流分析看不出 `new Promise((resolve) => ...)` 传入的回调会在构造瞬间同步执行，不加 `!` 会报错“使用前可能未赋值”；加上 `!:` 就是由开发者向编译器担保它在使用前一定已经初始化。
 
@@ -822,10 +833,8 @@ const h1: DogHandler = handleAnimal;    // ✅ 逆变安全：能处理所有 An
 
 1. **单向通道变 RPC（`pendingRpcs` 挂起表）**：
    WebSocket 原生只有单向 `send()`，没法直接 `await` 对端回包。通用模式是生成唯一 `requestId`，把 `new Promise` 掏出来的 `{ resolve, reject, timer }` 存进 `Map<requestId, Entry>`；等 `onmessage` 收到带相同 `requestId` 的响应帧时，从 `Map` 取出并调用 `resolve(payload)`（断线或超时则统一 `reject`）。
-
 2. **异步生成器无缝拼流（`async function*`）**：
    网络流（Stream）只能单向消费一次、不能倒带。当需要先“偷读”前 64KB 字节（`prefix`）检查是不是报错 JSON / HTML、确认正常后再把完整文件流落盘时，可以用 `Readable.from((async function* () { yield prefix; while (...) yield chunk; })())` 把已读出的头部内存块和剩余未读流重新缝合成一条完整的 `Readable` 流。
-
 3. **`void asyncFn()` 显式后台脱钩**：
    在表达式前加 `void` 会执行该表达式并强行把返回值丢弃为 `undefined`。对返回 `Promise` 的异步函数写 `void runPollCycle()`（配合内部自带 `try/catch`），专门用来向阅读者和 ESLint（`no-floating-promises`）表明：“这里是有意在后台触发异步任务，不是漏写了 `await`”。
 
@@ -881,12 +890,12 @@ console.log('2: sync');
 
 #### 1. 四大并发组合器对比
 
-| API | 行为特点 | 典型适用场景 |
-| :--- | :--- | :--- |
-| `Promise.all(list)` | 全部成功才返回结果数组；**任一失败立即 reject**（短路） | 强依赖的并行查询（缺一个就无法继续） |
+| API                          | 行为特点                                                                 | 典型适用场景                               |
+| :--------------------------- | :----------------------------------------------------------------------- | :----------------------------------------- |
+| `Promise.all(list)`        | 全部成功才返回结果数组；**任一失败立即 reject**（短路）            | 强依赖的并行查询（缺一个就无法继续）       |
 | `Promise.allSettled(list)` | 永远等待全部结束，返回每项 `{ status: 'fulfilled' \| 'rejected', ... }` | 批量通知、多路清理、允许部分失败的聚合任务 |
-| `Promise.race(list)` | 谁最先落地（无论成功或失败）就取谁的结果 | 超时竞争、多源竞速 |
-| `Promise.any(list)` | 谁最先**成功**就取谁；全部失败才抛 `AggregateError` | 多备用节点容灾请求 |
+| `Promise.race(list)`       | 谁最先落地（无论成功或失败）就取谁的结果                                 | 超时竞争、多源竞速                         |
+| `Promise.any(list)`        | 谁最先**成功**就取谁；全部失败才抛 `AggregateError`              | 多备用节点容灾请求                         |
 
 > 注意：`Promise.race` 或 `Promise.all` 提前返回后，**其他还在跑的异步任务并不会自动取消**！真正需要中断底层请求或子进程，必须配合 5.1 的 `AbortController` / `AbortSignal` 传递取消信号。
 
@@ -895,6 +904,7 @@ console.log('2: sync');
 在现代 Node.js（v15+ 默认行为）中，如果一个 Promise 变成 rejected 状态，但在当前事件循环结束前没有任何 `.catch()` 或 `try { await ... } catch` 接住它，Node 会触发 `unhandledRejection` 并**直接崩溃退出整个进程**。
 
 这也是为什么：
+
 - 像 5.3 里用 `void runPollCycle()` 脱离调用链后台运行时，函数内部**必须自带顶层 `try / catch`**；
 - 不要先创建 Promise 晾在一边、隔了几个 `await` 之后再去 `await` 它（如果它提前 reject 了，在挂上 `await` 之前就会先触发 `unhandledRejection`）。
 
@@ -922,12 +932,12 @@ try {
 
 JavaScript 历史上存在两套模块标准：
 
-| 维度 | ESM（ECMAScript Modules，现代标准） | CommonJS（CJS，早期 Node 默认） |
-| :--- | :--- | :--- |
-| 语法 | `import x from './a'` / `export const ...` | `const x = require('./a')` / `module.exports = ...` |
-| 加载时机 | **编译期静态解析**（支持 Tree-shaking、顶层 `await`） | **运行时动态执行**（同步读取，可写在 `if` 里） |
-| 开启方式 | `package.json` 设置 `"type": "module"`，或文件用 `.mjs` | 默认（无 `"type"`）或 `"type": "commonjs"` / `.cjs` |
-| 路径变量 | 无 `__dirname`，用 `import.meta.dirname`（Node 20.11+）或 `fileURLToPath(import.meta.url)` | 原生提供 `__dirname`、`__filename` |
+| 维度     | ESM（ECMAScript Modules，现代标准）                                                              | CommonJS（CJS，早期 Node 默认）                           |
+| :------- | :----------------------------------------------------------------------------------------------- | :-------------------------------------------------------- |
+| 语法     | `import x from './a'` / `export const ...`                                                   | `const x = require('./a')` / `module.exports = ...`   |
+| 加载时机 | **编译期静态解析**（支持 Tree-shaking、顶层 `await`）                                    | **运行时动态执行**（同步读取，可写在 `if` 里）    |
+| 开启方式 | `package.json` 设置 `"type": "module"`，或文件用 `.mjs`                                    | 默认（无 `"type"`）或 `"type": "commonjs"` / `.cjs` |
+| 路径变量 | 无 `__dirname`，用 `import.meta.dirname`（Node 20.11+）或 `fileURLToPath(import.meta.url)` | 原生提供 `__dirname`、`__filename`                    |
 
 - **互操作规律**：ESM 可以直接 `import` CJS 模块；反过来，CJS 传统上只能用异步 `await import('esm-pkg')` 加载 ESM（Node 22+ 才逐步支持同步 `require()` 无顶层 `await` 的 ESM）。
 - **新项目建议**：统一使用 ESM（就像本仓库 `package.json` 里的 `"type": "module"`）。
@@ -935,6 +945,7 @@ JavaScript 历史上存在两套模块标准：
 ### 6.2 `tsconfig` 模块解析与 `verbatimModuleSyntax`
 
 可以用 C++ 的构建概念来类比 TypeScript 产物：
+
 - `.ts`：带类型的源码；
 - `.js`：擦除类型后真正交给 Node / 浏览器运行的产物；
 - `.d.ts`：**类型声明文件（等价于 C++ 的 `.h` 头文件）**，供下游 TS 项目做编译期类型检查和 IDE 补全，运行时完全不需要。
@@ -972,6 +983,7 @@ JavaScript 历史上存在两套模块标准：
 ```
 
 这样做有三个工程好处：
+
 1. **封装内部实现**：未列入 `exports` 的 `./dist/internal/*` 文件外部无法直接 `import`，相当于 C++ 库只对外暴露公开头文件。
 2. **类型与实现精确绑定**：`types` 条件必须放在最前面，确保 TS 编译器能为每个子路径准确匹配对应的 `.d.ts`。
 3. **支持多入口与双模块格式**：必要时可以在同一条规则下同时提供 `"import"`（ESM）和 `"require"`（CJS）产物路径，让消费方无感接入。
