@@ -52,6 +52,28 @@
   - 6.1 ESM 与 CommonJS 核心差异
   - 6.2 `tsconfig` 模块解析与 `verbatimModuleSyntax`
   - 6.3 `package.json` 的 `exports` 与 `.d.ts` 分发
+- [7. 类型体操进阶](#7-类型体操进阶)
+  - 7.1 `never` 与穷尽检查
+  - 7.2 联合类型操作：`UnionToIntersection`、`LastOf` 与联合转元组
+  - 7.3 变型标注 `in` / `out`
+  - 7.4 `NoInfer<T>`：禁止某个位置参与推断
+  - 7.5 模板字面量递归实战
+  - 7.6 `const` 类型参数与推导式类型谓词
+  - 7.7 `asserts` 断言函数
+  - 7.8 类型编程的边界：什么时候该停手
+- [8. 声明文件与工程化进阶](#8-声明文件与工程化进阶)
+  - 8.1 `namespace`、声明合并与模块增强
+  - 8.2 手写 `.d.ts`：ambient 声明、`declare global` 与 `typeof import`
+  - 8.3 `tsc --build` 与 project references
+  - 8.4 `isolatedDeclarations`、`erasableSyntaxOnly` 与 Node 原生类型擦除
+  - 8.5 类型测试：`@ts-expect-error` 与 `expectTypeOf`
+  - 8.6 typescript-eslint 类型感知规则
+- [9. 运行时与元编程进阶](#9-运行时与元编程进阶)
+  - 9.1 `Proxy` 与 `Reflect`
+  - 9.2 `WeakMap` / `WeakSet`：弱引用关联数据
+  - 9.3 同步 Generator 与 Iterator 协议
+  - 9.4 `Error` 子类化与 `AggregateError`
+  - 9.5 动态 `import()` 与按需加载
 
 ---
 
@@ -987,3 +1009,600 @@ JavaScript 历史上存在两套模块标准：
 1. **封装内部实现**：未列入 `exports` 的 `./dist/internal/*` 文件外部无法直接 `import`，相当于 C++ 库只对外暴露公开头文件。
 2. **类型与实现精确绑定**：`types` 条件必须放在最前面，确保 TS 编译器能为每个子路径准确匹配对应的 `.d.ts`。
 3. **支持多入口与双模块格式**：必要时可以在同一条规则下同时提供 `"import"`（ESM）和 `"require"`（CJS）产物路径，让消费方无感接入。
+
+---
+
+## 7. 类型体操进阶
+
+第 4 章掌握了类型体操的常用零件，这一章是把零件组合起来解决“真正难写”的类型题，同时讲清楚哪里该刹车。
+
+### 7.1 `never` 与穷尽检查
+
+`never` 是零成员的空联合类型，也是做**编译期穷尽检查（exhaustiveness check）**的关键。配合 `switch` 时，只要新增一个联合成员忘了处理，编译器就会当场报错：
+
+```ts
+type Shape =
+    | { kind: 'circle'; radius: number }
+    | { kind: 'square'; side: number };
+
+// 这个函数本身永远不可能正常返回（入参为 never），只能 throw
+function assertNever(value: never): never {
+    throw new Error(`unexpected shape: ${JSON.stringify(value)}`);
+}
+
+function area(shape: Shape): number {
+    switch (shape.kind) {
+        case 'circle':
+            return Math.PI * shape.radius ** 2;
+        case 'square':
+            return shape.side ** 2;
+        default:
+            // 一旦给 Shape 新增 'triangle'，shape 在 default 里不再是 never，
+            // 这一行会立刻编译报错，强迫你补 case
+            return assertNever(shape);
+    }
+}
+```
+
+- **为什么要 `assertNever` 而不是 `throw`**：`assertNever` 的参数是 `never`，编译器会检查“走到 default 时 `shape` 是否已经收窄为空集合”；函数返回类型是 `never`，也告诉调用方这里必然中断控制流。
+- 一句话记忆：**`switch` 穷尽检查 = 可辨识联合 + `default: assertNever(x)`**，它把“漏写分支”从运行时 bug 提前成编译期错误。
+
+### 7.2 联合类型操作：`UnionToIntersection`、`LastOf` 与联合转元组
+
+这几个是类型体操里的“高等数学”：它们靠**逆变位 `infer`**（4.12 逆变 + 4.6 `infer` 的组合）实现联合与交叉之间的转换。
+
+#### `UnionToIntersection`：联合转交叉
+
+```ts
+type UnionToIntersection<U> =
+    (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void
+        ? I
+        : never;
+
+type A = UnionToIntersection<{ a: 1 } | { b: 2 }>;
+// 结果：{ a: 1 } & { b: 2 }
+```
+
+原理解释：
+
+1. `U extends unknown ? (x: U) => void : never` 是分布式条件类型（4.11），把 `A | B` 拆成 `((x: A) => void) | ((x: B) => void)`；
+2. 再用 `extends (x: infer I) => void` 去匹配这个“函数联合”。因为 `x` 处在**参数位置（逆变位）**，TS 必须找一个能同时满足两个函数签名的 `I`，于是自动推出 `A & B`；
+3. 这就是“**联合从返回值位置进，交叉从参数位置出**”。
+
+#### `LastOf`：取联合的最后一个成员
+
+```ts
+type LastOf<T> =
+    UnionToIntersection<T extends unknown ? () => T : never> extends () => infer R
+        ? R
+        : never;
+
+type Last = LastOf<'a' | 'b' | 'c'>; // 'c'
+```
+
+- 这里把联合成员放进**函数返回值位置**做成 `(() => A) | (() => B) | (() => C)`，先用 `UnionToIntersection` 变成重载函数交叉 `(() => A) & (() => B) & (() => C)`；
+- 对重载函数做 `infer R` 时，TS 会取**最后一个重载签名**的返回值。
+- 注意：这依赖编译器的重载推断顺序，联合成员的顺序本身不保证，只适合作为理解变型的练习，不要在业务里依赖具体顺序。
+
+#### `UnionToTuple`：联合转元组
+
+```ts
+type UnionToTuple<T, Last = LastOf<T>> =
+    [T] extends [never]
+        ? []
+        : [...UnionToTuple<Exclude<T, Last>>, Last];
+
+type T = UnionToTuple<'a' | 'b' | 'c'>; // ['a', 'b', 'c']（顺序不保证）
+```
+
+- 每一步用 `LastOf` 揪出最后一个成员放到元组末尾，再用 `Exclude` 丢掉它，递归直到空联合 `never`；
+- `[T] extends [never]` 的写法正是 4.11 里“关闭分布式 + 判断 never”的组合。
+
+### 7.3 变型标注 `in` / `out`
+
+TS 4.7 起可以在类型参数上显式标注变型（variance）：
+
+```ts
+// out：T 只出现在输出位置（返回值 / 只读属性）→ 协变
+interface Producer<out T> {
+    get(): T;
+}
+
+// in：T 只出现在输入位置（参数位置）→ 逆变
+interface Consumer<in T> {
+    accept(value: T): void;
+}
+
+// in out：T 同时出现在输入和输出位置 → 不变
+interface Box<in out T> {
+    get(): T;
+    set(value: T): void;
+}
+```
+
+- `out` 对应协变、`in` 对应逆变、`in out` 对应不变；写错位置（比如给 `Consumer` 标 `out`）编译器直接报错，相当于把 4.12 的规则固化到声明里。
+- **编译器本来就会自动推断方差**，显式标注的收益有两个：一是大型类型库（如 React 类型、zustand）里能减少类型兼容性比较开销；二是文档化意图，防止后续改动悄悄破坏变型。
+- 坑：接口里**方法简写**（`accept(value: T): void`）的参数即便在 `strictFunctionTypes` 下也是**双变**的（历史兼容），只有写成函数属性 `accept: (value: T) => void` 才走严格逆变。所以标了 `in`/`out` 时，编译器会更严格地按标注校验。
+
+### 7.4 `NoInfer<T>`：禁止某个位置参与推断
+
+TS 5.4 内置了 `NoInfer<T>`。它告诉编译器：**这个位置只用来看类型是否匹配，不要拿它来推断泛型参数**。
+
+```ts
+// 没有 NoInfer：'blue' 会把 C 拓宽成 'red' | 'yellow' | 'green' | 'blue'，导致拼错的颜色也能通过
+declare function createStreetLight<C extends string>(
+    colors: C[],
+    defaultColor?: NoInfer<C>,
+): void;
+
+createStreetLight(['red', 'yellow', 'green'], 'red');  // ✅
+createStreetLight(['red', 'yellow', 'green'], 'blue'); // ❌ 报错：'blue' 不在 colors 里
+```
+
+- **对比 C++**：类似“非推导上下文”（non-deduced context，比如 `typename identity<T>::type`），模板参数只从 `colors` 推，`defaultColor` 只做匹配校验。
+- 常见场景：`defaultColor`、`initialValue` 这类“必须是指定集合之一”的默认值参数；也能用来给某个推断源降权。
+
+### 7.5 模板字面量递归实战
+
+4.7 讲了模板字面量基础，这里给三个真正会写到的递归案例：
+
+#### 1) snake_case → camelCase
+
+```ts
+type CamelCase<S extends string> =
+    S extends `${infer Head}_${infer Tail}`
+        ? `${Head}${Capitalize<CamelCase<Tail>>}`
+        : S;
+
+type A = CamelCase<'user_name_id'>; // 'userNameId'
+```
+
+#### 2) 路由路径 → 参数对象类型
+
+```ts
+type RouteParams<Path extends string> =
+    Path extends `${string}:${infer Param}/${infer Rest}`
+        ? { [K in Param | keyof RouteParams<`/${Rest}`>]: string }
+        : Path extends `${string}:${infer Param}`
+          ? { [K in Param]: string }
+          : {};
+
+type P = RouteParams<'/users/:id/posts/:postId'>;
+// { id: string; postId: string }
+```
+
+#### 3) 字符串拆分联合
+
+```ts
+type Split<S extends string, Sep extends string> =
+    S extends `${infer Head}${Sep}${infer Tail}`
+        ? [Head, ...Split<Tail, Sep>]
+        : [S];
+
+type Parts = Split<'a/b/c', '/'>; // ['a', 'b', 'c']
+```
+
+> 注意递归深度有上限（TS 默认约 1000 层，5.x 有调整），处理超长字符串或超大联合时会触发 “Type instantiation is excessively deep” 报错。
+
+### 7.6 `const` 类型参数与推导式类型谓词
+
+#### `const` 类型参数（TS 5.0）
+
+以前想让函数调用处自动保留字面量，得让调用方自己写 `as const`；现在可以在**类型参数声明**里写 `const`（`const T`），由函数作者替调用方加：
+
+```ts
+declare function defineRoutes<const T extends readonly string[]>(routes: T): T;
+
+const routes = defineRoutes(['/home', '/about']);
+// routes 的类型是 readonly ['/home', '/about']，而不是 string[]
+```
+
+- 只对数组、对象、字面量表达式生效，等同于在调用点注入 `as const`；
+- 和 3.1 的 `as const` 是同一套机理，只是把决定权从调用方挪到了函数签名。
+
+#### 推导式类型谓词（TS 5.5）
+
+函数体足够简单、返回值用于收窄参数时，TS 5.5 能**自动把返回类型推断成类型谓词**，不用手写 `x is T`：
+
+```ts
+const raw: (string | null)[] = ['a', null, 'b'];
+const clean = raw.filter((s) => s !== null);
+// TS 5.5 自动推断回调为 (s: string | null) => s is string，clean 是 string[]
+```
+
+- 5.5 之前必须写成 `raw.filter((s): s is string => s !== null)`，或者写 `filter(Boolean)`——但 `Boolean` 不会收窄类型，出来还是 `(string | null)[]`；
+- 限制：只有函数体是简单布尔表达式（`!==`、`!= null`、`typeof`、`instanceof` 等）才会推断；逻辑复杂或用间接函数时需要回到手写谓词。
+
+### 7.7 `asserts` 断言函数
+
+类型谓词 `x is T` 返回 `boolean`，只能在 `if` 分支里收窄；而 `asserts x is T` 声明“**如果这个函数没抛异常，那 x 一定就是 T**”，调用之后**后面整个作用域**都会被收窄：
+
+```ts
+function assertIsString(value: unknown): asserts value is string {
+    if (typeof value !== 'string') {
+        throw new TypeError(`expected string, got ${typeof value}`);
+    }
+}
+
+function upper(value: unknown): string {
+    assertIsString(value);
+    return value.toUpperCase(); // ✅ 这里 value 已被收窄为 string
+}
+```
+
+三种签名写法对比：
+
+| 写法 | 返回值 | 调用后收窄范围 |
+| :--- | :--- | :--- |
+| `(x: unknown): x is T` | `boolean` | 仅在 `if` / 三目 / `&&` 分支 |
+| `(x: unknown): asserts x is T` | `void`（失败抛异常） | 调用点之后的整个作用域 |
+| `(x: unknown): asserts x` | `void`（失败抛异常） | 断言为真值（排除 `null` / `undefined` / `0` / `''`） |
+
+- 必须写成带显式类型标注的 `function` 声明或已标注类型的变量，不能让编译器自动推断，否则调用点无法收窄；
+- 只在直接调用时生效，`arr.forEach(assertIsString)` 这类传引用的场景不会收窄 `arr` 元素类型。
+
+### 7.8 类型编程的边界：什么时候该停手
+
+类型体操很爽，但它在支付**真实的编译成本**，写之前先问三个问题：
+
+1. **编译器和 IDE 会不会变慢**：递归类型处理大联合、深嵌套对象时，会拖慢 `tsc` 和编辑器补全，严重时触发 `TS2589`（类型实例化过深）。对策：优先用 `interface` 声明对象形状（错误信息更短、比较更快）、用 7.3 的变型标注、限制递归输入规模、能用枚举/常量映射就别用递归条件类型。
+2. **报错信息还看不看得懂**：层层嵌套的条件类型报错会指向类型内部，而不是调用处。给复杂类型留一个“简单名字”（`type Foo = ...`）能让报错指向 `Foo`。
+3. **该不该把校验搬到运行时**：外部输入（JSON、表单、接口参数）在编译期只是 `unknown`，类型体操算不出真实数据。运行时校验请用 zod / valibot 这类 schema 库，再从 schema 反推类型（`z.infer`）；类型系统只做“推导 + 编译期约束”。
+4. **类比 C++**：这和模板元编程的“编译期爆炸”是同一类工程问题——能力很强，但要在可读性、编译时间、维护成本之间权衡。大多数业务代码只需要第 3、4 章的常用工具类型就够了。
+
+---
+
+## 8. 声明文件与工程化进阶
+
+### 8.1 `namespace`、声明合并与模块增强
+
+#### `namespace` 与声明合并
+
+`namespace` 是早期（ESM 之前）用来组织代码的方式，现在新代码基本不用，但读老代码、`.d.ts` 和 UMD 库时一定会遇到。它和 `interface` 都支持**同名声明自动合并**：
+
+```ts
+// 1) 同名 interface 自动合并
+interface Config {
+    baseUrl: string;
+}
+interface Config {
+    timeout?: number;
+}
+// 合并结果：{ baseUrl: string; timeout?: number }
+
+// 2) 函数 + namespace 合并（经典的 jQuery / 工具库风格）
+function createClient(url: string): void {
+    /* ... */
+}
+namespace createClient {
+    export interface Options {
+        timeout?: number;
+    }
+}
+// 外部可以写成 createClient.Options
+```
+
+#### 模块增强（Module Augmentation）
+
+给第三方库的现有接口打补丁（比如给 Express 的 `Request` 挂登录用户）：
+
+```ts
+import 'express';
+
+declare module 'express-serve-static-core' {
+    interface Request {
+        userId?: string;
+    }
+}
+```
+
+- 只能增强**已导出的 `interface`**，不能改动函数、常量或未导出的内部结构；
+- 文件里必须有 `import` / `export`（是模块），`declare module` 才是增强而不是“新建外部模块声明”；
+- 常见其他场景：给 `vue-router` 的 `RouteMeta` 加字段、给 `next-auth` 的 `Session` 加自定义字段。
+
+### 8.2 手写 `.d.ts`：ambient 声明、`declare global` 与 `typeof import`
+
+`.d.ts` 相当于 C++ 的 `.h`：只放**声明**不放实现，运行时会被完全擦除。里面所有顶层声明默认带 `declare`。
+
+```ts
+// 1) 给静态资源声明类型（Vite 项目里常见）
+declare module '*.svg' {
+    const content: string;
+    export default content;
+}
+
+// 2) 给全局变量 / Window 补类型
+// 注意：需要用 export {} 把文件变成模块，declare global 才合法
+export {};
+
+declare global {
+    interface Window {
+        __APP_VERSION__: string;
+    }
+}
+
+// 3) 复用另一个模块的完整类型
+type ConfigModule = typeof import('./config');
+
+// 4) 纯类型再导出（配合 verbatimModuleSyntax，确保运行时零残留）
+export type * from './types';
+```
+
+- `declare const` / `declare function` / `declare class`：只声明存在，不生成代码；
+- `tsconfig` 的 `skipLibCheck: true` 会跳过所有 `.d.ts` 内部的类型检查，能显著提速，自己手写的 `.d.ts` 仍要单独验证；
+- 只有导入了某个 `.d.ts`（或放在 `include` 里）它才生效，忘记引入是“声明不生效”的首要原因。
+
+### 8.3 `tsc --build` 与 project references
+
+monorepo 里每个包独立配置 `tsconfig`，用 project references 告诉 `tsc` 包之间的依赖关系：
+
+```json
+// packages/shared/tsconfig.json
+{
+  "compilerOptions": {
+    "composite": true,
+    "declaration": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"]
+}
+
+// packages/app/tsconfig.json
+{
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "dist"
+  },
+  "references": [{ "path": "../shared" }]
+}
+```
+
+- 在仓库根目录执行 `tsc -b`（build）：按依赖图拓扑顺序编译，未改动的项目直接跳过，增量信息存在 `.tsbuildinfo`；`tsc -b --clean` 清掉产物；
+- 被引用的项目必须开 `composite: true`，并且会强制生成 `.d.ts`；
+- 加上 `declarationMap: true` 后，在 `app` 里 Ctrl+点击 `shared` 的类型能跳回 `shared/src` 的源码，而不是停在 `.d.ts`；
+- **类比 C++**：每个 project reference 就是 CMake 里的一个 target，`tsc -b` 相当于 ninja 的增量构建图。
+
+### 8.4 `isolatedDeclarations`、`erasableSyntaxOnly` 与 Node 原生类型擦除
+
+新工具链（esbuild、swc、oxc、Node 内置类型擦除）按**单文件**转译，不做跨文件类型分析，因此社区出现了两个新开关来约束代码写法：
+
+#### `isolatedDeclarations: true`（TS 5.5）
+
+要求所有导出符号都有**显式类型标注**，这样单文件转译器不用分析函数体就能直接生成 `.d.ts`：
+
+```ts
+// ❌ 返回类型依赖函数体推断，单个文件无法独立生成声明
+export function add(a: number, b: number) {
+    return a + b;
+}
+
+// ✅ 显式标注后 esbuild / swc 都能直接产出 .d.ts
+export function add(a: number, b: number): number {
+    return a + b;
+}
+```
+
+#### `erasableSyntaxOnly: true`（TS 5.8）
+
+禁止**会生成运行时代码**的 TS 语法，只允许“纯类型擦除”：
+
+```ts
+enum Status { Active, Closed }         // ❌ 会生成运行时对象
+namespace Legacy { export const x = 1; } // ❌ 会生成 IIFE
+class Foo {
+    constructor(private id: number) {}  // ❌ 参数属性会生成 this.id = id
+}
+import x = require('fs');               // ❌ CJS 写法
+```
+
+- 背景：Node 22.18+ / 23.6+ 默认开启类型擦除，直接 `node src/index.ts` 就能运行；它只会**把类型标注当文本删掉**，不会把 `enum`、`namespace`、参数属性翻译成 JS，所以这些语法会直接报错；
+- 替代方案：`enum` → `as const` 对象 + 联合类型（3.1）；参数属性 → 显式字段声明 + 构造函数赋值；`import =` → 标准 ESM `import`；
+- 配合 6.2 的 `verbatimModuleSyntax`，一套“可直接被 Node / 打包器执行”的现代 TS 写法就齐了。
+
+### 8.5 类型测试：`@ts-expect-error` 与 `expectTypeOf`
+
+类型代码也要有测试，否则重构后类型悄悄退化成 `any` 也没人发现。
+
+```ts
+// 1) 否定测试：这一行必须编译报错；如果不报错，@ts-expect-error 自己会报错
+// @ts-expect-error 数字不能传给字符串参数
+add(1, '2');
+
+// 2) 断言精确类型（vitest 内置，也提供 assertType）
+import { expectTypeOf } from 'vitest';
+
+expectTypeOf(parseUser(raw)).toEqualTypeOf<{ id: number; name: string }>();
+```
+
+还可以用纯类型层断言（不依赖测试框架）：
+
+```ts
+type Equal<A, B> =
+    (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2)
+        ? true
+        : false;
+type Expect<T extends true> = T;
+
+type _ = Expect<Equal<CamelCase<'user_id'>, 'userId'>>; // 不等时这一行直接编译报错
+```
+
+- `@ts-expect-error` 比 `@ts-ignore` 安全：前者要求“下一行确实有错误”，没有反而报错，防止修复后残留无效注释；
+- `Equal` 为什么不用 `A extends B ? (B extends A ? true : false) : false`：互相 `extends` 会放过 `any`、`unknown` 的差异以及可选/只读修饰符差异；上面那套函数签名相等技巧能精确区分；
+- 运行方式：把类型测试文件纳入 `tsc --noEmit`，或者 `vitest --typecheck`。
+
+### 8.6 typescript-eslint 类型感知规则
+
+普通 ESLint 只做语法检查；**类型感知规则（type-aware linting）** 会加载 TS 类型信息，能抓住一整类异步 / 空值 bug。开启方式：
+
+```json
+// eslint 配置里的 parserOptions
+{
+  "parserOptions": { "projectService": true }
+}
+```
+
+常用规则：
+
+```ts
+// @typescript-eslint/no-floating-promises
+void runPollCycle(); // ✅ 显式声明“故意不等待”
+sendEmail();         // ❌ 报错：忘了 await 或 void
+
+// @typescript-eslint/no-misused-promises
+setTimeout(async () => { // ❌ 把返回 Promise 的回调传给了忽略返回值的 API
+    await flush();
+}, 100);
+
+// @typescript-eslint/switch-exhaustiveness-check
+switch (shape.kind) { /* 漏 case 直接报错，与 7.1 的 never 兜底双保险 */ }
+
+// @typescript-eslint/no-unnecessary-condition
+const debug = false;
+if (debug) { /* ❌ 这个条件永远为 false；依赖 strictNullChecks 的类型信息 */ }
+
+// @typescript-eslint/consistent-type-imports
+import { type User, createUser } from './user'; // 强制类型导入写法，配合 6.2 verbatimModuleSyntax
+```
+
+- 类型感知规则更慢（需要启动 TS 程序），但能捕获 `no-floating-promises`（5.3 / 5.5 的未处理拒绝）、`no-misused-promises`（异步异常吞进定时器）、`no-unnecessary-condition`（收窄后的死分支）这类纯语法规则看不到的问题；
+- 通常与 `no-explicit-any`、`no-unsafe-*` 系列一起用，配合 8.5 的 `@ts-expect-error` 把 `any` 挡在边界之外。
+
+---
+
+## 9. 运行时与元编程进阶
+
+### 9.1 `Proxy` 与 `Reflect`
+
+`Proxy` 可以拦截对象上的属性读取、赋值、删除、遍历等操作，用于实现默认值兜底、访问日志、响应式系统：
+
+```ts
+const defaults = { timeout: 3000, retries: 2 };
+
+function withDefaults<T extends object>(target: T): T {
+    return new Proxy(target, {
+        get(obj, key, receiver) {
+            if (Reflect.has(obj, key)) {
+                return Reflect.get(obj, key, receiver);
+            }
+            return defaults[key as keyof typeof defaults];
+        },
+    });
+}
+
+const cfg = withDefaults({ timeout: 1000 } as { timeout: number; retries: number });
+cfg.timeout; // 1000
+cfg.retries; // 2（来自默认值）
+```
+
+- `Reflect` 是 `Proxy` trap 的“原生默认实现”：`Reflect.get(obj, key, receiver)` 正确传递 `receiver`（涉及继承访问器时很重要），`Reflect.has` / `Reflect.set` 返回布尔值，与 Proxy 的返回值约定一致；
+- **Proxy invariant**：如果 target 上有不可配置的自有属性，trap 必须返回一致的结果，否则运行时会抛 `TypeError`；
+- 坑：`Proxy` 有性能开销且调试时对象打印不直观；**TS 的静态类型不会感知 trap 的额外行为**（上面 `cfg.retries` 静态上仍是必填字段，默认值只在运行时生效），所以类型声明要和实际行为对齐；
+- 典型使用者：Vue 3 响应式系统、Immer、MobX。C++ 没有等价的运行时属性拦截机制，最接近的是运算符重载 + 虚拟函数表，但那是编译期静态绑定的。
+
+### 9.2 `WeakMap` / `WeakSet`：弱引用关联数据
+
+`WeakMap` 的 key 必须是对象，且 key 被垃圾回收后条目自动消失，非常适合“给外部对象挂内部状态 / 缓存”而不阻止其回收：
+
+```ts
+interface SessionData {
+    lastSeen: number;
+}
+
+const sessions = new WeakMap<object, SessionData>();
+
+function touch(user: object): void {
+    const prev = sessions.get(user);
+    sessions.set(user, { lastSeen: prev ? prev.lastSeen + 1 : 1 });
+}
+```
+
+- 不可遍历：没有 `.keys()` / `.size` / 迭代器，这是弱引用语义的必然结果（不然会暴露即将被回收的 key）；
+- 对比 C++ `std::weak_ptr`：都不阻止对象销毁，但实现机制不同——`WeakMap` 是**弱键哈希表**，不是引用计数；JS 里不用担心循环引用，交给 GC 处理；
+- `WeakSet` 同理，常用来标记“已访问 / 已处理”的对象集合，避免强引用导致内存泄漏；
+- 类内部优先用原生私有字段 `#field`（更安全、不污染实例），库代码要给**外部传入的不可控对象**挂数据时才用 `WeakMap`。
+
+### 9.3 同步 Generator 与 Iterator 协议
+
+`function*` 生成的是**惰性序列**：调用函数体不执行，只有每次 `.next()` 或 `for...of` 迭代时才推进到下一个 `yield`：
+
+```ts
+function* range(start: number, end: number): Generator<number> {
+    for (let i = start; i < end; i++) {
+        yield i;
+    }
+}
+
+for (const n of range(0, 3)) {
+    console.log(n); // 0 1 2
+}
+
+// 可以像管道一样组合，每一步都惰性求值
+function* map<T, U>(source: Iterable<T>, fn: (x: T) => U): Generator<U> {
+    for (const x of source) yield fn(x);
+}
+
+function* take<T>(source: Iterable<T>, count: number): Generator<T> {
+    let i = 0;
+    for (const x of source) {
+        if (i++ >= count) return;
+        yield x;
+    }
+}
+```
+
+- **协议**：任何实现 `[Symbol.iterator]()` 返回 `{ next(): { value, done } }` 的对象都能被 `for...of` 遍历；`Generator` 自带这个协议，所以写 `Iterable` 很简单；
+- 惰性意味着可以表示**无限序列**（配合 `take` 截断），也避免一次性分配大数组；`yield*` 可以委托给另一个迭代器；
+- `for...of` 被 `break` / `throw` / `return` 提前中断时，引擎会调用迭代器的 `.return()`，generator 内的 `finally` 会执行——相当于 2.7 的 `using` 在迭代器层面的自动清理；
+- 5.3 的 `async function*` 是它的异步版本，`for await...of` 消费；
+- C++ 类比：C++20 的协程 + `std::views` 的惰性 range（`range` / `map` / `take` 几乎一一对应）。
+
+### 9.4 `Error` 子类化与 `AggregateError`
+
+```ts
+class AppError extends Error {
+    constructor(
+        message: string,
+        readonly code: string,
+        options?: ErrorOptions,
+    ) {
+        super(message, options);   // options.cause 保留底层原始错误
+        this.name = new.target.name;
+    }
+}
+
+try {
+    throw new AppError('timeout', 'E_TIMEOUT', { cause: timeoutErr });
+} catch (err: unknown) {
+    if (err instanceof AppError) {
+        console.error(err.code, err.message, err.cause);
+    }
+}
+```
+
+- ES2022 的 `ErrorOptions.cause` 是官方错误链写法（5.5 已经推荐过）；`AggregateError` 用于打包多个错误（`Promise.any` 全部失败时抛的就是它）：
+  ```ts
+  const agg = new AggregateError([err1, err2], 'all failed');
+  agg.errors; // [err1, err2]
+  ```
+- `this.name = new.target.name` 让子类自动获得正确名称，无需每个子类手写；
+- 继承原生 `Error` 在 ES5 目标是的历史坑（原型链断开导致 `instanceof` 失效），现代 `target: es2022` 以上无需担心；
+- 为什么不直接 `throw new Error('...')`：自定义错误类能配合 `instanceof` 做精准捕获和错误码判断，比字符串匹配消息可靠得多。
+
+### 9.5 动态 `import()` 与按需加载
+
+```ts
+async function loadParser(): Promise<(input: string) => unknown> {
+    const mod = await import('./parser.js');
+    return mod.parse;
+}
+
+// 模块命名空间的类型与静态 import 完全一致
+type ParserModule = typeof import('./parser');
+```
+
+- `import()` 返回 `Promise<ModuleNamespace>`，可用于：路由级代码分割、按需加载大依赖（如 PDF 解析器）、可选功能开关、打破模块循环依赖；
+- 类型系统和静态 `import` 完全共享，不需要额外声明（`typeof import('./parser')` 也是 8.2 里提到的手写 `.d.ts` 技巧）；
+- 失败（网络错误、模块不存在）会让 Promise reject，记得 `try/catch`（5.5）；
+- 在 `moduleResolution: "nodenext"` 下，动态导入的相对路径也要带 `.js` 后缀，与静态导入规则一致（6.2）；
+- C++ 类比：类似 `dlopen` / 延迟链接，但由打包器统一管理依赖图并自动拆分 chunk。
