@@ -569,7 +569,7 @@ r2.admin.auth;         // ✅ TS 明确知道 r2.admin 是 { path: string; auth:
   比如 `interface User { id: number; name: string }`，那么 `keyof User` 就是 `'id' | 'name'`。
 - `K extends keyof T`：意思是“类型参数 `K` 必须被限制在 `T` 的属性名范围内”（即 `K` 只能是 `'id'` 或 `'name'`，不能乱传一个 `'age'` 进来）。
 - `A extends B ? X : Y`（条件类型）：这里的 `extends` 相当于 `if` 判断——“如果 `A` 能赋值给 `B`（`A` 符合 `B` 的要求），结果就是 `X`，否则是 `Y`”。
-- **泛型约束**：`T extends U` 表示类型参数 `T` 必须是类型 `U` 的子类型或兼容类型。在使用时遇到字面量类型，可以使用 `const T extends U` 这种方式来限制类型参数的范围，比如传入一个 `string[]`，可以把这个数组的元素类型保留 / 限制为某个特定的字面量类型。
+- **泛型约束**：`T extends U` 表示类型参数 `T` 必须是类型 `U` 的子类型或兼容类型。在使用时遇到字面量类型，可以使用 `<const T extends U>` 这种 `const` 类型参数写法（见 7.6）来保留字面量并限制类型参数的范围，比如传入一个 `readonly string[]` 时，可以把元素类型保留为具体的字面量元组。
 
 ### 4.3 映射类型与 `-?`
 
@@ -1182,7 +1182,7 @@ type Split<S extends string, Sep extends string> =
 type Parts = Split<'a/b/c', '/'>; // ['a', 'b', 'c']
 ```
 
-> 注意递归深度有上限（TS 默认约 1000 层，5.x 有调整），处理超长字符串或超大联合时会触发 “Type instantiation is excessively deep” 报错。
+> 注意递归深度有上限：TS 对**尾递归条件类型**（带累加器参数）默认支持约 1000 层，而像上面 `CamelCase`、`Split` 这类**非尾递归**写法，实际在约 45～50 层左右就会触发 “Type instantiation is excessively deep”（`TS2589`）报错。处理超长字符串或超大联合时应尽量改写为尾递归或控制输入规模。
 
 ### 7.6 `const` 类型参数与推导式类型谓词
 
@@ -1586,7 +1586,7 @@ try {
   agg.errors; // [err1, err2]
   ```
 - `this.name = new.target.name` 让子类自动获得正确名称，无需每个子类手写；
-- 继承原生 `Error` 在 ES5 目标是的历史坑（原型链断开导致 `instanceof` 失效），现代 `target: es2022` 以上无需担心；
+- 继承原生 `Error` 在 ES5 目标下是历史坑（原型链断开导致 `instanceof` 失效），从 `target: es2015`（ES6 原生 `class`）起就已无需担心；现代项目选 `es2022` 以上主要是为了使用 `ErrorOptions.cause`（ES2022）和 `AggregateError`（ES2021）等标准库特性；
 - 为什么不直接 `throw new Error('...')`：自定义错误类能配合 `instanceof` 做精准捕获和错误码判断，比字符串匹配消息可靠得多。
 
 ### 9.5 动态 `import()` 与按需加载
