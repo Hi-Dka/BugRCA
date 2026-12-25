@@ -455,6 +455,25 @@ parseShape<User>(shape);
 
    - `<T>` 只是用来规定返回值的类型，它甚至没出现在参数 `(value: unknown, path: string)` 里。
    - 当有人写下 `parseString` 时，`T` 就已经被锁定为 `string` 了，这个函数实际上已经变成了：`(value: unknown, path: string) => string`（它本身就是一个普通的两参数函数，根本不接收 `<T>`）。
+
+   **而写法 B（真正的泛型函数）则完全相反**：`<T>` 的决定权交给**每次调用方**，而不是定义函数类型时锁死：
+
+   | 对比维度                    | 写法 A：`type Parser<T> = (...) => T`                    | 写法 B：`type GenericFn = <T>(...) => T`                                |
+   | :-------------------------- | :--------------------------------------------------------- | :------------------------------------------------------------------------ |
+   | `<T>` 确定时机            | 声明变量 / 标注类型时（如 `Parser<string>`）             | **每次调用函数时**（如 `fn<number>(...)` 或由实参推导）           |
+   | 同一个函数能否换 `T` 调用 | 不能，已锁死                                               | **可以**，每次调用互不干扰                                          |
+   | 类比 C++                    | `template<typename T> struct Fn { T operator()(...); };` | `struct Fn { template<typename T> T operator()(...); };`（泛型 lambda） |
+
+
+   ```ts
+   type Identity = <T>(x: T) => T;
+   const id: Identity = (x) => x; // 声明时不写死 T
+   const a = id<number>(123);     // 本次调用 T = number
+   const b = id('hello');         // 本次调用 T 自动推导为 'hello'
+   ```
+
+   > 注意：写法 B 里如果像上面的 `GenericFn` 那样 `T` **只出现在返回值、不出现在任何参数里**，实战中属于反模式——函数仅凭 `unknown` 无法真正保证返回调用方任意指定的 `T`，内部只能靠不安全的 `as T` 强转；健康的写法 B 通常靠入参推导返回值（例如 5.2 的 `withLock: <T>(key: string, task: () => Promise<T>) => Promise<T>`）。
+   >
 2. **在 `parseShape` 里为什么变成了 `unknown`？**
 
    再看 `parseShape` 内部这几行：
@@ -1232,11 +1251,11 @@ function upper(value: unknown): string {
 
 三种签名写法对比：
 
-| 写法 | 返回值 | 调用后收窄范围 |
-| :--- | :--- | :--- |
-| `(x: unknown): x is T` | `boolean` | 仅在 `if` / 三目 / `&&` 分支 |
-| `(x: unknown): asserts x is T` | `void`（失败抛异常） | 调用点之后的整个作用域 |
-| `(x: unknown): asserts x` | `void`（失败抛异常） | 断言为真值（排除 `null` / `undefined` / `0` / `''`） |
+| 写法                             | 返回值                 | 调用后收窄范围                                               |
+| :------------------------------- | :--------------------- | :----------------------------------------------------------- |
+| `(x: unknown): x is T`         | `boolean`            | 仅在 `if` / 三目 / `&&` 分支                             |
+| `(x: unknown): asserts x is T` | `void`（失败抛异常） | 调用点之后的整个作用域                                       |
+| `(x: unknown): asserts x`      | `void`（失败抛异常） | 断言为真值（排除 `null` / `undefined` / `0` / `''`） |
 
 - 必须写成带显式类型标注的 `function` 声明或已标注类型的变量，不能让编译器自动推断，否则调用点无法收窄；
 - 只在直接调用时生效，`arr.forEach(assertIsString)` 这类传引用的场景不会收窄 `arr` 元素类型。
