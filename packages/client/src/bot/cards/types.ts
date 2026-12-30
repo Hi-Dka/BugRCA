@@ -12,7 +12,7 @@ export const REPORT_COLLAPSE_MIN_CHARS = 380;
 export const REPORT_COLLAPSE_MIN_LINES = 8;
 export const BRIEF_REPORT_MAX_CHARS = 240;
 export const BRIEF_REPORT_MAX_LINES = 4;
-export const MAX_BUG_HEADER_TITLE_CHARS = 38;
+export const MAX_BUG_HEADER_TITLE_CHARS = 45;
 
 /**
  * Represents a labeled key-value field rendered in the metadata section of a Feishu bug card.

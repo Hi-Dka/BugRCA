@@ -450,6 +450,7 @@ export async function downloadDingTalkFile(
                 }
 
                 await persistStorageState(context, options.storageStatePath);
+                await options.onQrVerified?.();
 
                 // Scanning QR often redirects/reloads the share page, clearing the password input.
                 const postQrPasswordInput = await waitForVisibleLocator(
@@ -487,6 +488,9 @@ export async function downloadDingTalkFile(
                     log.info('Re-clicking DingTalk Drive download button after QR authentication');
                     await retryBtn.click();
                 }
+            } else {
+                await persistStorageState(context, options.storageStatePath);
+                await options.onQrVerified?.();
             }
         }
 

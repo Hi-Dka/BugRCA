@@ -305,6 +305,18 @@ export async function prepareBugLogDirectory(
                             resolveQrCard = maybeResolver;
                         }
                     };
+                    dlOptions.onQrVerified = async () => {
+                        if (!resolveQrCard) {
+                            return;
+                        }
+                        await Promise.resolve(resolveQrCard({ status: 'verified' })).catch(
+                            (patchErr: unknown) => {
+                                log.warn(
+                                    `Failed updating DingTalk QR card right after scan for bug #${options.bugId}: ${formatErrorMessage(patchErr)}`,
+                                );
+                            },
+                        );
+                    };
                 }
 
                 const dlResult = await runSerialized(() => downloadDingTalk(dlOptions));

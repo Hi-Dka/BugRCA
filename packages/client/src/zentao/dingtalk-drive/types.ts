@@ -34,6 +34,7 @@ export interface DownloadDingTalkFileOptions {
     destDir?: string;
     password?: string;
     onQrCode?: DingTalkQrCodeHandler;
+    onQrVerified?: () => void | Promise<void>;
     qrCodeSavePath?: string;
     storageStatePath?: string;
     executablePath?: string;

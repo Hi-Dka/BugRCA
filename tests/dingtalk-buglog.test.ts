@@ -212,6 +212,7 @@ test('prepareBugLogDirectory downloads deduplicated DingTalk archive, extracts n
                     pageUrl: opts.url,
                     pageTitle: 'DingTalk',
                 });
+                await opts.onQrVerified?.();
                 const destPath = path.join(opts.destDir!, 'dingtalk-bundle.zip');
                 await copyFile(fixtureZip, destPath);
                 return {
@@ -242,7 +243,10 @@ test('prepareBugLogDirectory downloads deduplicated DingTalk archive, extracts n
         assert.equal(calls[0]?.password, 'JxfU');
         assert.equal(qrEvents.length, 1);
         assert.equal(qrEvents[0]?.bugId, 465836);
-        assert.deepEqual(qrResolutions, [{ status: 'verified', filename: 'dingtalk-bundle.zip' }]);
+        assert.deepEqual(qrResolutions, [
+            { status: 'verified' },
+            { status: 'verified', filename: 'dingtalk-bundle.zip' },
+        ]);
         assert.equal(result.extractedArchives.length, 1);
         assert.equal(
             await readFile(path.join(result.mediaDir, 'repro.mp4'), 'utf8'),
