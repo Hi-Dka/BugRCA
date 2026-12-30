@@ -1,0 +1,8 @@
+node_modules/
+dist/
+packages/*/dist/
+*.tsbuildinfo
+bugrca.config.ts
+bugrca.gateway.config.ts
+data/
+docs/Note.md

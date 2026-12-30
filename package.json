@@ -1,0 +1,39 @@
+{
+  "name": "bugrca",
+  "version": "1.0.0",
+  "private": true,
+  "description": "",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "tsx --conditions=development watch packages/client/src/index.ts",
+    "start": "tsx --conditions=development packages/client/src/index.ts",
+    "gateway": "tsx --conditions=development packages/gateway/src/index.ts",
+    "build": "tsc -b packages/shared/tsconfig.build.json packages/gateway/tsconfig.build.json packages/client/tsconfig.build.json && node scripts/fix-esm-imports.mjs",
+    "clean": "tsc -b --clean packages/shared/tsconfig.build.json packages/gateway/tsconfig.build.json packages/client/tsconfig.build.json",
+    "start:dist": "node packages/client/dist/index.js",
+    "gateway:dist": "node packages/gateway/dist/index.js",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc --noEmit",
+    "lint": "eslint packages tests",
+    "test": "node --conditions=development --import tsx --test tests/*.test.ts"
+  },
+  "keywords": [],
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.6",
+    "@types/ws": "^8.18.2",
+    "eslint": "^10.14.0",
+    "eslint-config-prettier": "^10.1.8",
+    "prettier": "^3.9.10",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.72.1",
+    "yaml": "^2.9.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "protobufjs@7.6.6": true
+  }
+}

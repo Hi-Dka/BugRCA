@@ -1,0 +1,66 @@
+schema: spec-driven
+
+context: |
+  TypeScript & Code Conventions:
+  - Strictly follow `docs/TypeScript-conventions.md` (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`).
+  - Never use `any`; treat all external I/O (HTTP, WebSocket, SQLite, config files, subprocesses) as `unknown` and validate at boundaries.
+  - Under `exactOptionalPropertyTypes`, never write `prop?: T | undefined` on DTOs/models; when assembling objects with 3+ optional fields, create the base object first and assign optional fields with `if (x !== undefined)` instead of chaining conditional spreads.
+  - Reuse `packages/shared/src/utils/parse.ts` (`Parser<T>`, `parseShape`, `optional`, `parseArray`, `parseEnum`, `parseId`) and branded IDs instead of writing ad-hoc `assertNonEmptyString` / `assertPositiveInt` helpers in feature modules.
+  - Reuse shared formatting/string/time helpers in `@bugrca/shared` instead of duplicating UTF-16 truncation, backtick stripping, or `YYYY-MM-DD HH:mm` date formatting across modules.
+
+  Architecture & Module Boundaries (3-package npm workspaces, zero-build `tsx` exports pointing to `./src/index.ts`):
+  - Keep modules cleanly separated into `client/` (transport), `modules/` or handlers (actions), `parsers/` (validation), `cards/` or views (formatting), and `types/`.
+  - Unidirectional package & module dependency layering:
+    - `@bugrca/shared` (`packages/shared/src/`): leaf utilities (`utils/`), `storage/`, `errors/` (`ConfigError`), and SDK-free Feishu protocol/client primitives (`feishu/`: types, `CardBuilder`, Card V2 Markdown adaptation, mention helpers, WS `protocol/`, `GatewayClient`); MUST NOT depend on `@larksuiteoapi/node-sdk`, `@agentclientprotocol/sdk`, `playwright`, `@bugrca/gateway`, or `@bugrca/client`.
+    - `@bugrca/gateway` (`packages/gateway/src/`): standalone Feishu proxy gateway server (`control/`, `server/`, `store/`, `config*`) and sole `@larksuiteoapi/node-sdk` adapter (`sdk/`); MUST NOT import from `@bugrca/client`.
+    - `@bugrca/client` (`packages/client/src/`): `session/` (`buglog/`, `report/`, `prompts/`, `store/`, `errors/`, `types/`), `bot/` (`cards/`, `permission/`, `router/`, `commandParser.ts`, `types.ts`), `zentao/` (including `dingtalk-drive/`), `agent/`, `config/`, `git/`, `archive/`, `workspace/`, `app.ts`, and `index.ts`; holds the sole `@agentclientprotocol/sdk` and `playwright` dependencies.
+    - Inside `@bugrca/client`: `session/` MUST NOT import from `bot/` (enforced by ESLint `no-restricted-imports`); inside `bot/`, keep card templates in `bot/cards/`, approval flows in `bot/permission/`, and routing/handlers in `bot/router/`, avoiding circular `./index` imports within a subdirectory.
+    - Feishu Card V2 dialect adaptation (table conversion, fence/backtick sanitization) belongs in `@bugrca/shared` (`packages/shared/src/feishu/message/`), never inside `packages/client/src/session/`.
+  - File size budget: target 100-300 LOC per source file, with a hard ceiling of ~400 LOC. Never pile new handlers or card templates into an already-large file; extract a focused submodule first.
+  - No dead code or migration fossils: delete superseded helpers, unused SQLite tables/columns, and legacy compatibility branches in the same change.
+  - Comments & JSDoc: write all code comments in English. Add JSDoc blocks to functions, arrow-function constants, interfaces, classes, and class methods following the project style (third-person summary sentence, optional invariant line, blank ` *` line, `@param name - Description.` in order, and `@returns Description.` for non-void functions; description-only for interfaces and classes). Keep inline comments concise and focused on non-obvious invariants.
+
+rules:
+  proposal:
+    - "Explicitly state out-of-scope items to prevent feature creep."
+    - "Identify any existing capabilities, tables, or legacy code paths that
+      this change supersedes and will remove."
+  specs:
+    - "Keep requirements behavioral and concise; avoid coupling spec scenarios
+      to internal regex heuristics when structural contracts (such as file
+      output or explicit delimiters) are cleaner."
+  design:
+    - "Include a 'Reuse & Cleanup Plan' listing (1) existing `@bugrca/shared`
+      (`packages/shared/src/utils/`) parsers and helpers to reuse, and (2)
+      dead/superseded functions, types, or schema fossils to delete."
+    - "List every file to be created or modified with its responsibility and
+      ensure no touched source file exceeds ~400 LOC (specify the extraction
+      split if touching an oversized file such as `routerDelivery.ts`,
+      `CardBuilder.ts`, `git.ts`, or `extractor.ts`)."
+    - "Verify no reverse imports are introduced between `@bugrca/gateway` and
+      `@bugrca/client`, or between `packages/client/src/session/` and
+      `packages/client/src/bot/`."
+  tasks:
+    - "Group tasks into small, reviewable increments so a human maintainer can
+      easily read each diff."
+    - "Include explicit cleanup tasks for deleting superseded code and tests
+      rather than only adding new files."
+    - "End with `npm run typecheck`, `npm run lint`, and full `npm test`
+      verification."
+
+operations:
+  apply:
+    guidance:
+      - "Before writing a new validation, string-slicing, or timestamp helper,
+        search `packages/shared/src/utils/` (`@bugrca/shared`) and reuse or
+        extend existing utilities."
+      - "Respect the ~400 LOC ceiling per source file; split cohesive submodules
+        rather than growing monolith classes."
+      - "Always run `npm run typecheck`, `npm run lint`, and relevant tests
+        (`npm test` or `node --import tsx --test <file>`) before marking tasks
+        complete."
+  archive:
+    guidance:
+      - "Summarize both added capabilities and removed legacy code/debt before
+        finishing."
+skillsScope: project

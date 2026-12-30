@@ -1,0 +1,25 @@
+{
+  "name": "@bugrca/gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "start": "tsx --conditions=development src/index.ts",
+    "start:dist": "node dist/index.js",
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b --clean tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@bugrca/shared": "*",
+    "@larksuiteoapi/node-sdk": "^1.76.0",
+    "ws": "^8.23.3"
+  }
+}

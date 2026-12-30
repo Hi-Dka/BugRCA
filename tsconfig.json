@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "tests/**/*.ts",
+    "bugrca.config.example.ts",
+    "bugrca.gateway.config.example.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "bugrca.config.ts",
+    "bugrca.gateway.config.ts"
+  ]
+}
