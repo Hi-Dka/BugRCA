@@ -194,6 +194,22 @@ export function buildDirectClaimCard(
 }
 
 /**
+ * Extracts a human-readable connection state label from a Lark SDK `WSConnectionStatus` object or raw string.
+ *
+ * @param wsState - Raw WebSocket connection state object or string.
+ * @returns Normalized state label string.
+ */
+function formatWsStateLabel(wsState: GatewayRuntimeStats['wsState']): string {
+    if (typeof wsState === 'string') {
+        return wsState;
+    }
+    if (typeof wsState === 'object' && wsState !== null && 'state' in wsState) {
+        return String(wsState.state);
+    }
+    return 'UNKNOWN';
+}
+
+/**
  * Builds the `/gateway` operational status card summarizing WebSocket state, tenant pinning, online clients, active routes, and rejection/timeout counters.
  *
  * @param createCard - Factory returning a fresh `CardBuilder` instance.
@@ -210,6 +226,16 @@ export function buildGatewayStatusCard(
     },
 ): CardBuilder {
     const { stats, pinnedTenantKey, activeBindingsCount, usersCount } = params;
+    const wsStateLabel = formatWsStateLabel(stats.wsState);
+    const normalizedWsState = wsStateLabel.toLowerCase();
+    const wsTagColor =
+        normalizedWsState === 'connected'
+            ? 'green'
+            : normalizedWsState.includes('disconnect') || normalizedWsState === 'closed'
+              ? 'red'
+              : normalizedWsState.includes('connect')
+                ? 'orange'
+                : 'blue';
     const connLines =
         stats.connections.length > 0
             ? stats.connections.map(
@@ -222,7 +248,7 @@ export function buildGatewayStatusCard(
         .setTitle('BugRCA 网关运行状态', 'wathet')
         .setIcon('setting_outlined', 'wathet')
         .setWidthMode('fill')
-        .addHeaderTag(String(stats.wsState), 'blue')
+        .addHeaderTag(wsStateLabel, wsTagColor)
         .addKpiRow([
             { label: '在线用户', value: stats.uniqueOnlineUsers },
             { label: '在线连接', value: stats.onlineConnections },
